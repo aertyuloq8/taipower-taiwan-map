@@ -7,22 +7,29 @@
 let PMTilesClass = null;
 let PbfClass = null;
 let VectorTileClass = null;
+let depsPromise = null;
 
 async function ensureDeps() {
   if (PMTilesClass && PbfClass && VectorTileClass) return;
-  try {
-    const [pmMod, pbfMod, vtMod] = await Promise.all([
-      import("https://esm.sh/pmtiles@3.2.0"),
-      import("https://esm.sh/pbf@3.3.0"),
-      import("https://esm.sh/@mapbox/vector-tile@1.3.1")
-    ]);
-    PMTilesClass = pmMod.PMTiles || pmMod.default?.PMTiles || pmMod.default;
-    PbfClass = pbfMod.default || pbfMod.Pbf || pbfMod;
-    VectorTileClass = vtMod.VectorTile || vtMod.default?.VectorTile || vtMod.default;
-  } catch (err) {
-    console.error("載入 PMTiles / Pbf / VectorTile 失敗：", err);
-    throw err;
+  if (!depsPromise) {
+    depsPromise = (async () => {
+      try {
+        const [pmMod, pbfMod, vtMod] = await Promise.all([
+          import("https://esm.sh/pmtiles@3.2.0"),
+          import("https://esm.sh/pbf@3.3.0"),
+          import("https://esm.sh/@mapbox/vector-tile@1.3.1")
+        ]);
+        PMTilesClass = pmMod.PMTiles || pmMod.default?.PMTiles || pmMod.default;
+        PbfClass = pbfMod.default || pbfMod.Pbf || pbfMod;
+        VectorTileClass = vtMod.VectorTile || vtMod.default?.VectorTile || vtMod.default;
+      } catch (err) {
+        depsPromise = null;
+        console.error("載入 PMTiles / Pbf / VectorTile 失敗：", err);
+        throw err;
+      }
+    })();
   }
+  return depsPromise;
 }
 
 function hashText(value) {
@@ -34,13 +41,19 @@ function hashText(value) {
   return hash;
 }
 
+const prefixColorCache = new Map();
+
 function colorForPrefix(prefix) {
   if (!prefix || prefix === "未分類") return "#64748b";
+  let cached = prefixColorCache.get(prefix);
+  if (cached) return cached;
   const h = hashText(prefix);
   const hue = (h * 137.508) % 360;
   const sat = 58 + (h % 22);
   const lit = 30 + (h % 16);
-  return `hsl(${hue.toFixed(0)}, ${sat}%, ${lit}%)`;
+  cached = `hsl(${hue.toFixed(0)}, ${sat}%, ${lit}%)`;
+  prefixColorCache.set(prefix, cached);
+  return cached;
 }
 
 function extractPrefix(name) {
@@ -78,57 +91,66 @@ export function createPMTilesLayer(pmtilesUrl, options = {}) {
   }
 
   const tileCache = new Map();
+  const inflightTiles = new Map();
   const CACHE_LIMIT = 200;
 
   async function getTileFeatures(z, x, y) {
     const key = `${z}_${x}_${y}`;
     if (tileCache.has(key)) return tileCache.get(key);
+    if (inflightTiles.has(key)) return inflightTiles.get(key);
 
-    try {
-      const pm = await getPMTilesInstance();
-      const resp = await pm.getZxy(z, x, y);
-      if (!resp || !resp.data) {
-        tileCache.set(key, []);
-        return [];
-      }
-
-      const pbf = new PbfClass(resp.data);
-      const vt = new VectorTileClass(pbf);
-      const layer = vt.layers["poles"];
-      if (!layer) {
-        tileCache.set(key, []);
-        return [];
-      }
-
-      const feats = [];
-      for (let i = 0; i < layer.length; i++) {
-        const f = layer.feature(i);
-        const geom = f.loadGeometry();
-        if (geom && geom[0] && geom[0][0]) {
-          const pt = geom[0][0];
-          feats.push({
-            px: pt.x,
-            py: pt.y,
-            name: f.properties.name || "",
-            code: f.properties.code || "",
-            city: f.properties.city || "",
-            area: f.properties.area || "",
-            type: f.properties.type || "",
-            id: f.properties.id || i
-          });
+    const task = (async () => {
+      try {
+        const pm = await getPMTilesInstance();
+        const resp = await pm.getZxy(z, x, y);
+        if (!resp || !resp.data) {
+          tileCache.set(key, []);
+          return [];
         }
-      }
 
-      if (tileCache.size >= CACHE_LIMIT) {
-        const oldest = tileCache.keys().next().value;
-        tileCache.delete(oldest);
+        const pbf = new PbfClass(resp.data);
+        const vt = new VectorTileClass(pbf);
+        const layer = vt.layers["poles"];
+        if (!layer) {
+          tileCache.set(key, []);
+          return [];
+        }
+
+        const feats = [];
+        for (let i = 0; i < layer.length; i++) {
+          const f = layer.feature(i);
+          const geom = f.loadGeometry();
+          if (geom && geom[0] && geom[0][0]) {
+            const pt = geom[0][0];
+            feats.push({
+              px: pt.x,
+              py: pt.y,
+              name: f.properties.name || "",
+              code: f.properties.code || "",
+              city: f.properties.city || "",
+              area: f.properties.area || "",
+              type: f.properties.type || "",
+              id: f.properties.id || i
+            });
+          }
+        }
+
+        if (tileCache.size >= CACHE_LIMIT) {
+          const oldest = tileCache.keys().next().value;
+          tileCache.delete(oldest);
+        }
+        tileCache.set(key, feats);
+        return feats;
+      } catch (err) {
+        console.warn(`PMTiles fetch error (${z}/${x}/${y}):`, err);
+        return [];
+      } finally {
+        inflightTiles.delete(key);
       }
-      tileCache.set(key, feats);
-      return feats;
-    } catch (err) {
-      console.warn(`PMTiles fetch error (${z}/${x}/${y}):`, err);
-      return [];
-    }
+    })();
+
+    inflightTiles.set(key, task);
+    return task;
   }
 
   // 建立自訂 Leaflet GridLayer
@@ -367,27 +389,62 @@ export function createPMTilesLayer(pmtilesUrl, options = {}) {
     if (zoom < 12) return null;
 
     const zNative = Math.min(zoom, 13);
-    const tileCoord = latLng2Tile(latlng.lat, latlng.lng, zNative);
-    const features = await getTileFeatures(zNative, tileCoord.x, tileCoord.y);
+    const n = Math.pow(2, zNative);
+    const worldX = ((latlng.lng + 180) / 360) * n;
+    const rad = latlng.lat * Math.PI / 180;
+    const worldY = ((1 - Math.log(Math.tan(rad) + 1 / Math.cos(rad)) / Math.PI) / 2) * n;
+    const baseTx = Math.floor(worldX);
+    const baseTy = Math.floor(worldY);
+    const localPx = (worldX - baseTx) * 256;
+    const localPy = (worldY - baseTy) * 256;
+    const tileMarginPx = maxPixelDist / Math.pow(2, Math.max(0, zoom - zNative));
 
-    if (!features || features.length === 0) return null;
+    const dxList = [0];
+    if (localPx < tileMarginPx) dxList.push(-1);
+    else if (localPx > 256 - tileMarginPx) dxList.push(1);
 
+    const dyList = [0];
+    if (localPy < tileMarginPx) dyList.push(-1);
+    else if (localPy > 256 - tileMarginPx) dyList.push(1);
+
+    const tilesToCheck = [];
+    for (const dx of dxList) {
+      for (const dy of dyList) {
+        const tx = baseTx + dx;
+        const ty = baseTy + dy;
+        if (tx >= 0 && ty >= 0 && tx < n && ty < n) {
+          tilesToCheck.push({ tx, ty });
+        }
+      }
+    }
+
+    const tileFeatureSets = await Promise.all(
+      tilesToCheck.map(async ({ tx, ty }) => ({
+        tx,
+        ty,
+        features: await getTileFeatures(zNative, tx, ty)
+      }))
+    );
+
+    const clickPoint = map.latLngToContainerPoint(latlng);
     let closest = null;
     let minD = Infinity;
 
-    for (const f of features) {
-      const poleLatLng = tilePoint2LatLng(tileCoord.x, tileCoord.y, zNative, f.px, f.py);
-      const polePoint = map.latLngToContainerPoint([poleLatLng.lat, poleLatLng.lng]);
-      const clickPoint = map.latLngToContainerPoint(latlng);
-      const dist = Math.hypot(polePoint.x - clickPoint.x, polePoint.y - clickPoint.y);
+    for (const { tx, ty, features } of tileFeatureSets) {
+      if (!features || features.length === 0) continue;
+      for (const f of features) {
+        const poleLatLng = tilePoint2LatLng(tx, ty, zNative, f.px, f.py);
+        const polePoint = map.latLngToContainerPoint([poleLatLng.lat, poleLatLng.lng]);
+        const dist = Math.hypot(polePoint.x - clickPoint.x, polePoint.y - clickPoint.y);
 
-      if (dist <= maxPixelDist && dist < minD) {
-        minD = dist;
-        closest = {
-          ...f,
-          lat: poleLatLng.lat,
-          lng: poleLatLng.lng
-        };
+        if (dist <= maxPixelDist && dist < minD) {
+          minD = dist;
+          closest = {
+            ...f,
+            lat: poleLatLng.lat,
+            lng: poleLatLng.lng
+          };
+        }
       }
     }
 

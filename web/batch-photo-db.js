@@ -230,7 +230,8 @@
         : ("p" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6));
       const createdAt = Number(meta.createdAt) || Date.now();
 
-      const mergedMeta = { ...meta, uid, custNo, type: slotKey, createdAt };
+      const { skipAutoRefresh, ...cleanMeta } = meta || {};
+      const mergedMeta = { ...cleanMeta, uid, custNo, type: slotKey, createdAt };
       const processed = await compressAndWatermark(fileOrBlob, mergedMeta);
       mergedMeta.timeStr = processed.timeStr;
 

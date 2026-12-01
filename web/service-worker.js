@@ -1,8 +1,8 @@
-const CACHE_NAME = "equipment-map-photo-edition-r58";
+const CACHE_NAME = "equipment-map-photo-edition-r59";
 const TILE_CACHE_NAME = "equipment-map-tiles-v1";
 const TILE_CACHE_MAX = 5000;
 const TILE_CACHE_TRIM = 4000;
-const APP_SHELLS = ["./index.html"];
+const APP_SHELLS = ["./index.html", "./"];
 const STATIC_ASSETS = [
   ...APP_SHELLS,
   "./manifest.json",
@@ -13,13 +13,12 @@ const STATIC_ASSETS = [
   "./cadastre.css",
   "./address-search.js",
   "./sync.js",
-  "./batch-photo-db.js",
   "./batch-meter.js",
   "./batch-meter.css",
   "./archive-worker.js",
   // points.json 不預快取：由 Worker 以 networkFirst 載入，避免舊檔卡住
   "../data/meta.json",
-  "../data/cadastral-dropdowns-tw.json",
+  "./cadastral-dropdowns-tw.json",
 ];
 const REMOTE_ASSETS = [
   "https://unpkg.com/leaflet@1.9.4/dist/leaflet.js",
@@ -64,12 +63,12 @@ self.addEventListener("fetch", (event) => {
   if (request.method !== "GET") return;
   const reqUrl = new URL(request.url);
   if (reqUrl.port === "5173" || reqUrl.hostname === "localhost" || reqUrl.hostname === "127.0.0.1") return;
-  const isV2Navigation = request.mode === "navigate"
-    && (/\/index\.html$|\/indexV2\.html$/).test(new URL(request.url).pathname);
   const url = new URL(request.url);
+  const isV2Navigation = request.mode === "navigate"
+    && (/\/$|\/index\.html$|\/indexV2\.html$/).test(url.pathname);
   const isMetaData = /\/data\/meta\.json$/.test(url.pathname);
   const isPointsData = /\/data\/points\.json$/.test(url.pathname);
-  const isDropdownData = /\/data\/cadastral-dropdowns-tw\.json$/.test(url.pathname);
+  const isDropdownData = /\/cadastral-dropdowns-tw\.json$/.test(url.pathname);
   const isCadastreAsset = /\/cadastre(-config)?\.(js|css)$/.test(url.pathname);
   const isSyncAsset = /\/sync\.js$/.test(url.pathname);
   const isBatchAsset = /\/(batch-meter\.(js|css)|batch-photo-db\.js)$/.test(url.pathname);
@@ -82,7 +81,7 @@ self.addEventListener("fetch", (event) => {
   if (!isV2Navigation && !isMetaData && !isPointsData && !isDropdownData && !isCadastreAsset && !isSyncAsset && !isBatchAsset && !isArchiveWorker && !isRemoteAsset && !isTileRequest && !isSrcAsset) return;
 
   // stale-while-revalidate：快取命中立刻回傳 + 背景更新；未命中則等網路並寫入快取
-  const staleWhileRevalidate = (req) => caches.open(CACHE_NAME).then(cache => cache.match(req.url).then(cached => {
+  const staleWhileRevalidate = (req) => caches.open(CACHE_NAME).then(cache => cache.match(req, { ignoreSearch: true }).then(cached => {
     const networkUpdate = fetch(req).then((response) => {
       if (response && response.ok) {
         const copy = response.clone();
@@ -110,7 +109,7 @@ self.addEventListener("fetch", (event) => {
             }
             return response;
           })
-          .catch(() => caches.match(request).then(cached => cached || caches.match("./index.html")))
+          .catch(() => caches.match(request, { ignoreSearch: true }).then(cached => cached || caches.match("./index.html")))
       : isPointsData
         // points.json：networkFirst + cacheFallback（Worker 載入用，確保拿最新）
         // 8 秒拿不到就用快取：弱網時不用乾等瀏覽器預設超時
@@ -125,7 +124,7 @@ self.addEventListener("fetch", (event) => {
               }
               return response;
             })
-            .catch(() => caches.match(request.url))
+            .catch(() => caches.match(request, { ignoreSearch: true }))
         : (isMetaData || isDropdownData || isCadastreAsset || isSyncAsset || isBatchAsset || isArchiveWorker)
         ? fetch(request, { cache: "no-store" })
             .then((response) => {
@@ -138,7 +137,7 @@ self.addEventListener("fetch", (event) => {
               }
               return response;
             })
-            .catch(() => caches.match(request.url))
+            .catch(() => caches.match(request, { ignoreSearch: true }))
         : isTileRequest
           ? caches.open(TILE_CACHE_NAME)
               .then(cache => cache.match(request.url))
@@ -154,7 +153,7 @@ self.addEventListener("fetch", (event) => {
                 }))
           : isSrcAsset
           ? staleWhileRevalidate(request)
-          : caches.match(request.url).then(cached => cached || fetch(request).then(response => {
+          : caches.match(request, { ignoreSearch: true }).then(cached => cached || fetch(request).then(response => {
               if (response && response.ok) {
                 const copy = response.clone();
                 event.waitUntil(
@@ -167,7 +166,12 @@ self.addEventListener("fetch", (event) => {
   );
 });
 
+let _lastTrimTime = 0;
+
 function trimTileCache(cache) {
+  const now = Date.now();
+  if (now - _lastTrimTime < 30000) return;
+  _lastTrimTime = now;
   cache.keys().then((keys) => {
     if (keys.length <= TILE_CACHE_MAX) return;
     // keys 依插入順序，前面的最舊；保留最新的 TRIM 個，刪掉其餘舊的

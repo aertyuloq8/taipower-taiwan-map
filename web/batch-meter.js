@@ -236,7 +236,8 @@
         : ("p" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6));
       const createdAt = Number(meta.createdAt) || Date.now();
 
-      const mergedMeta = { ...meta, uid, custNo, type: slotKey, createdAt };
+      const { skipAutoRefresh, ...cleanMeta } = meta || {};
+      const mergedMeta = { ...cleanMeta, uid, custNo, type: slotKey, createdAt };
       const processed = await compressAndWatermark(fileOrBlob, mergedMeta);
       mergedMeta.timeStr = processed.timeStr;
 
@@ -259,13 +260,15 @@
         const tx = db.transaction(STORE_NAME, "readwrite");
         tx.objectStore(STORE_NAME).put(record);
         tx.oncomplete = async () => {
-          try {
-            if (typeof window.__refreshBatchPhotoSlots === "function") {
-              await window.__refreshBatchPhotoSlots(uid);
-            } else if (typeof refreshBatchPhotoSlotsForUid === "function") {
-              await refreshBatchPhotoSlotsForUid(uid);
-            }
-          } catch (e) {}
+          if (!skipAutoRefresh) {
+            try {
+              if (typeof window.__refreshBatchPhotoSlots === "function") {
+                await window.__refreshBatchPhotoSlots(uid);
+              } else if (typeof refreshBatchPhotoSlotsForUid === "function") {
+                await refreshBatchPhotoSlotsForUid(uid);
+              }
+            } catch (e) {}
+          }
           resolve(record);
         };
         tx.onerror = () => reject(tx.error);
@@ -1413,7 +1416,6 @@
       if (controls.toggleLabelsBtn) {
         controls.toggleLabelsBtn.title = `批次地址標籤：視野裁切運作中（視窗內 ${inViewCount} 點 / 視窗外裁切 ${culledCount} 點）`;
       }
-      console.log(`⚡ [地圖標籤視野裁切 Viewport Culling] 視窗內渲染: ${inViewCount} 點 / 視窗外裁切: ${culledCount} 點 (省去 DOM 節點: ${culledCount * 2} 個)`);
     }
   }
 
@@ -1836,6 +1838,7 @@
     // 多線程並行隊列（兼顧速度與官方防爬蟲限制，提速 3~4 倍）
     const CONCURRENCY = 3;
     let nextIndex = 0;
+    let poleApiUnavailable = false;
 
     async function processNextRecord(workerId) {
       if (workerId > 0) {
@@ -1950,10 +1953,12 @@
             r.pole = localPt.name;
           } else if (poleSearchCache.has(r.code)) {
             r.pole = poleSearchCache.get(r.code);
-          } else {
+          } else if (!poleApiUnavailable) {
             try {
               const resp = await fetch(`/api/search?q=${encodeURIComponent(r.code)}&limit=1`);
-              if (resp.ok) {
+              if (resp.status === 404 || resp.status === 405) {
+                poleApiUnavailable = true;
+              } else if (resp.ok) {
                 const data = await resp.json();
                 if (Array.isArray(data) && data.length > 0 && data[0].name) {
                   r.pole = data[0].name;
@@ -2494,10 +2499,12 @@
         showToast("📥 公版 Excel 範本下載成功，已同時複製標準格式至剪貼簿！");
       } catch (err) {
         const blob = new Blob(["\uFEFF" + templateData.map(r => r.join(",")).join("\n")], { type: "text/csv;charset=utf-8" });
+        const url = URL.createObjectURL(blob);
         const a = document.createElement("a");
-        a.href = URL.createObjectURL(blob);
+        a.href = url;
         a.download = "批次電表_公版標準範本.csv";
         a.click();
+        setTimeout(() => URL.revokeObjectURL(url), 10000);
         showToast("📥 公版 CSV 範本下載成功，已同時複製標準格式至剪貼簿！");
       }
     } catch (e) {
@@ -2588,7 +2595,8 @@
         code: record.code,
         pole: record.pole,
         gps: gpsStr,
-        type
+        type,
+        skipAutoRefresh: true
       };
       await window.BatchPhotoDB.savePhoto(uid, record.custNo, type, file, meta);
       const savedList = await window.BatchPhotoDB.getPhotoListForUid(uid);
@@ -3119,10 +3127,12 @@
       const dateStr = new Date().toISOString().slice(0, 10);
       const downloadName = `現場拍照存證_${dateStr}_共${relevantPhotos.length}張.zip`;
       
+      const zipUrl = URL.createObjectURL(zipBlob);
       const a = document.createElement("a");
-      a.href = URL.createObjectURL(zipBlob);
+      a.href = zipUrl;
       a.download = downloadName;
       a.click();
+      setTimeout(() => URL.revokeObjectURL(zipUrl), 60000);
       showToast(`✅ ZIP 壓縮檔打包完成（共 ${relevantPhotos.length} 張照片）！`);
     } catch (e) {
       console.error("ZIP 打包失敗：", e);

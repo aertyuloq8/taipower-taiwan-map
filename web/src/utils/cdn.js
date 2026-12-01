@@ -15,7 +15,11 @@ export function loadScript(src, integrity) {
     if (integrity) s.integrity = integrity;
     s.crossOrigin = "anonymous";
     s.onload = () => resolve();
-    s.onerror = () => reject(new Error("CDN 載入失敗：" + src));
+    s.onerror = () => {
+      delete cdnCache[src];
+      s.remove();
+      reject(new Error("CDN 載入失敗：" + src));
+    };
     document.head.appendChild(s);
   });
   return cdnCache[src];

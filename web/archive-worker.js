@@ -16,9 +16,11 @@ self.onmessage = async (event) => {
   try {
     const zip = new JSZip();
     for (const f of files) {
-      // f.data is Blob (from main thread) - JSZip can handle Blob directly
-      // For string data, it will be Blob with text type, also handled
-      zip.file(f.path, f.data);
+      // 圖片與已壓縮檔直接使用 STORE，免除冗餘 DEFLATE 演算耗時
+      const isCompressed = /\.(jpe?g|png|webp|gif|mp4|webm|zip)$/i.test(f.path);
+      zip.file(f.path, f.data, isCompressed
+        ? { compression: "STORE" }
+        : { compression: "DEFLATE", compressionOptions: { level: 6 } });
     }
     const blob = await zip.generateAsync(
       { type: "blob", compression: "DEFLATE", compressionOptions: { level: 6 } },

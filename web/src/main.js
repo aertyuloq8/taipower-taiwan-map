@@ -2271,7 +2271,7 @@ window.__appBooted = true;
           const verLink = document.createElement("a");
           verLink.id = "systemVersionLink";
           verLink.href = "javascript:void(0)";
-          verLink.textContent = "系統版本：v2.8.9-tw";
+          verLink.textContent = "系統版本：v2.8.10-tw";
           verLink.style.cssText = "color:#0f766e; font-size:11px; font-weight:700; text-decoration:none; cursor:pointer;";
           verLink.title = "點擊切換至【臺南區處專用地圖】";
           verLink.addEventListener("click", (e) => {
@@ -5137,6 +5137,18 @@ window.__appBooted = true;
           records: archiveRecords,
         }, null, 2);
         await addArchiveFile(manifestFiles, archiveFiles, "records.json", recordsJson, "application/json");
+        try {
+          let cadastreBM = [], addressBM = [];
+          if (window.__bookmarkDB) {
+            try { cadastreBM = await window.__bookmarkDB.loadBookmarks("cadastre") || []; } catch {}
+            try { addressBM = await window.__bookmarkDB.loadBookmarks("address") || []; } catch {}
+          } else {
+            cadastreBM = JSON.parse(localStorage.getItem("tp_cadastre_bookmarks_v1") || "[]");
+            addressBM = JSON.parse(localStorage.getItem("tp_address_bookmarks_v1") || "[]");
+          }
+          await addArchiveFile(manifestFiles, archiveFiles, "cadastre-bookmarks.json", JSON.stringify(cadastreBM, null, 2), "application/json");
+          await addArchiveFile(manifestFiles, archiveFiles, "address-bookmarks.json", JSON.stringify(addressBM, null, 2), "application/json");
+        } catch {}
 
         await addArchiveFile(manifestFiles, archiveFiles, INSPECTION_CARD_FILE, createInspectionCardHtml(inspectionCards, folders), "text/html");
         inspectionCards.forEach(card => {
@@ -5188,7 +5200,12 @@ window.__appBooted = true;
         } catch (e) {
           console.warn("Worker 產生 ZIP 失敗，改用主線程：", e);
           const zip = new JSZip();
-          for (const f of archiveFiles) zip.file(f.path, f.data);
+          for (const f of archiveFiles) {
+            const isCompressed = /\.(jpe?g|png|webp|gif|mp4|webm|zip)$/i.test(f.path);
+            zip.file(f.path, f.data, isCompressed
+              ? { compression: "STORE" }
+              : { compression: "DEFLATE", compressionOptions: { level: 6 } });
+          }
           blob = await zip.generateAsync({ type: "blob", compression: "DEFLATE", compressionOptions: { level: 6 } });
         }
         return {
@@ -6213,6 +6230,7 @@ window.__appBooted = true;
             const downloadResp = await driveFetch("https://www.googleapis.com/drive/v3/files/" + pickedId + "?alt=media");
             let downloaded = null;
             let restoredPhotosCount = 0;
+            let pendingPhotoEntries = [];
 
             if (file && file.name && file.name.toLowerCase().endsWith(".zip")) {
               try {
@@ -6223,9 +6241,8 @@ window.__appBooted = true;
                 if (recordsFile) {
                   downloaded = JSON.parse(await recordsFile.async("string"));
                 }
-                // 還原 photos/
-                if (window.BatchPhotoDB) {
-                  const photoEntries = [];
+                // 先解析 photos/，待使用者確認合併或覆蓋後再寫入資料庫
+                if (type === "batch" && window.BatchPhotoDB) {
                   const photoFiles = zip.file(/^photos\//);
                   for (const pf of photoFiles) {
                     if (pf.dir) continue;
@@ -6237,13 +6254,13 @@ window.__appBooted = true;
                       try { meta = JSON.parse(await metaFile.async("string")); } catch {}
                     }
                     const parts = pId.split("_");
-                    const type = parts.pop();
+                    const pType = parts.pop();
                     const uid = parts.join("_");
-                    photoEntries.push({
+                    pendingPhotoEntries.push({
                       id: pId,
                       uid,
                       custNo: meta.custNo || "",
-                      type: type || "meter",
+                      type: pType || "meter",
                       blob: pBlob,
                       width: 1600,
                       height: 1200,
@@ -6252,9 +6269,6 @@ window.__appBooted = true;
                       timeStr: meta.timeStr || "",
                       meta
                     });
-                  }
-                  if (photoEntries.length > 0) {
-                    restoredPhotosCount = await window.BatchPhotoDB.importPhotoEntries(photoEntries);
                   }
                 }
               } catch (zipErr) {
@@ -6337,13 +6351,20 @@ window.__appBooted = true;
               bookmarkAdded = downloaded.length;
             }
 
-            // 寫入 localStorage 專屬鍵值
-            localStorage.setItem("tp_batch_meter_bookmarks_v1", JSON.stringify(mergedBookmarks));
-            if (cfg.lsKey && cfg.lsKey !== "tp_batch_meter_bookmarks_v1") {
+            // 僅寫入對應模組專屬 localStorage 鍵值，避免污染其他模組資料
+            if (cfg.lsKey) {
               localStorage.setItem(cfg.lsKey, JSON.stringify(mergedBookmarks));
             }
             if (cfg.dbType && window.__bookmarkDB) {
               try { await window.__bookmarkDB.saveBookmarks(cfg.dbType, mergedBookmarks); } catch {}
+            }
+            if (type === "batch" && window.BatchPhotoDB) {
+              if (bookmarkMode === "replace" && typeof window.BatchPhotoDB.clearAllPhotos === "function") {
+                try { await window.BatchPhotoDB.clearAllPhotos(); } catch {}
+              }
+              if (pendingPhotoEntries.length > 0) {
+                restoredPhotosCount = await window.BatchPhotoDB.importPhotoEntries(pendingPhotoEntries);
+              }
             }
 
             if (type === "batch") {
@@ -6585,6 +6606,18 @@ window.__appBooted = true;
       async function restoreBackupData(parsed, photoEntries = [], replacePhotos = true, extra = {}) {
         if (!parsed || !Array.isArray(parsed.folders) || !Array.isArray(parsed.records)) throw new Error("備份格式錯誤");
         if (replacePhotos) await replacePhotoStore(photoEntries);
+        try {
+          const lsKeys = window.__BOOKMARK_LS_KEYS || { cadastre: "tp_cadastre_bookmarks_v1", address: "tp_address_bookmarks_v1", batch: "tp_batch_meter_bookmarks_v1" };
+          if (Array.isArray(extra.cadastreBookmarks)) {
+            localStorage.setItem(lsKeys.cadastre, JSON.stringify(extra.cadastreBookmarks));
+            if (window.__bookmarkDB) await window.__bookmarkDB.saveBookmarks("cadastre", extra.cadastreBookmarks);
+          }
+          if (Array.isArray(extra.addressBookmarks)) {
+            localStorage.setItem(lsKeys.address, JSON.stringify(extra.addressBookmarks));
+            if (window.__bookmarkDB) await window.__bookmarkDB.saveBookmarks("address", extra.addressBookmarks);
+          }
+          try { window.dispatchEvent(new CustomEvent("bookmarksRestored")); } catch {}
+        } catch {}
 
         state.folders = parsed.folders;
         state.records = parsed.records;
@@ -6668,7 +6701,25 @@ window.__appBooted = true;
         refreshStorageStatus();
         const folderSelect = document.getElementById("sidebar-folder");
         if (folderSelect) folderSelect.innerHTML = getFolderOptionsHtml(state.lastFolderId);
-        return { folderCount: newFolders.length, recordCount: newRecords.length, photoMergedRecords, photoAdded, photoSkipped, bookmarksAdded: 0 };
+        let bookmarksAdded = 0;
+        const lsKeys = window.__BOOKMARK_LS_KEYS || { cadastre: "tp_cadastre_bookmarks_v1", address: "tp_address_bookmarks_v1", batch: "tp_batch_meter_bookmarks_v1" };
+        for (const [bmType, bmKey] of [["cadastreBookmarks", lsKeys.cadastre], ["addressBookmarks", lsKeys.address]]) {
+          const remoteBm = imported[bmType];
+          if (!Array.isArray(remoteBm) || !remoteBm.length) continue;
+          let localBm = [];
+          try { localBm = JSON.parse(localStorage.getItem(bmKey) || "[]"); } catch {}
+          const localIds = new Set(localBm.map(b => b.id || b.address || JSON.stringify(b)));
+          const newBm = remoteBm.filter(b => !localIds.has(b.id || b.address || JSON.stringify(b)));
+          if (newBm.length) {
+            localBm.push(...newBm);
+            bookmarksAdded += newBm.length;
+            localStorage.setItem(bmKey, JSON.stringify(localBm));
+            const bmTypeShort = bmKey.includes("cadastre") ? "cadastre" : "address";
+            if (window.__bookmarkDB) await window.__bookmarkDB.saveBookmarks(bmTypeShort, localBm);
+          }
+        }
+        if (bookmarksAdded) window.dispatchEvent(new CustomEvent("bookmarksRestored"));
+        return { folderCount: newFolders.length, recordCount: newRecords.length, photoMergedRecords, photoAdded, photoSkipped, bookmarksAdded };
       }
 
       async function verifyZipManifest(zip, manifest) {
@@ -6831,7 +6882,9 @@ window.__appBooted = true;
           ? "<br><strong style='color:#b91c1c'>警告：照片預估容量超過目前可用空間，請先清理部分舊紀錄或瀏覽器資料後再還原。</strong>"
           : "";
         const photoProfile = summary.profile === "compressed" ? "高畫質版" : summary.profile === "original" ? "原圖" : "未標示";
-        const bmPreview = "";
+        const bmPreview = (imported.cadastreBookmarks?.length || imported.addressBookmarks?.length)
+          ? `<br>收藏：${imported.cadastreBookmarks?.length || 0} 筆地籍、${imported.addressBookmarks?.length || 0} 筆門牌`
+          : "";
         GlobalModal.show({
           title: "還原前資料預覽",
           content: `<strong>${escapeHtml(fileName)}</strong><br><br>
