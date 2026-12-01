@@ -201,28 +201,55 @@
     };
   }
 
+  function sortBatchPhotos(list) {
+    return [...(list || [])].sort((a, b) => {
+      const ta = Number(a?.createdAt || a?.meta?.createdAt || 0);
+      const tb = Number(b?.createdAt || b?.meta?.createdAt || 0);
+      if (ta !== tb) return ta - tb;
+      const rank = (t) => (t === "meter" ? 0 : t === "scene" ? 1 : 2);
+      const ra = rank(a?.type);
+      const rb = rank(b?.type);
+      if (ra !== rb) return ra - rb;
+      return String(a?.id || "").localeCompare(String(b?.id || ""));
+    });
+  }
+
+  function resolveBatchPhotoUid(photo) {
+    if (photo && photo.uid) return photo.uid;
+    const parts = String(photo?.id || "").split("_");
+    parts.pop();
+    return parts.join("_");
+  }
+
   // 模組公開 API
   const BatchPhotoDB = {
-    // 儲存照片 (支援電表照 "meter" 或現場照 "scene")
+    sortPhotos: sortBatchPhotos,
+    resolveUid: resolveBatchPhotoUid,
+
+    // 儲存照片 (相容舊版 "meter"/"scene" 並支援多張拍照自動編號)
     async savePhoto(uid, custNo, type, fileOrBlob, meta = {}) {
       if (!uid) throw new Error("缺少唯一識別碼 (UID)");
-      if (!type || (type !== "meter" && type !== "scene")) {
-        throw new Error("照片類別必須為 'meter' 或 'scene'");
-      }
+      const rawType = String(type || "auto").trim();
+      const isLegacy = rawType === "meter" || rawType === "scene";
+      const slotKey = isLegacy
+        ? rawType
+        : ("p" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6));
+      const createdAt = Number(meta.createdAt) || Date.now();
 
-      const mergedMeta = { ...meta, uid, custNo, type };
+      const mergedMeta = { ...meta, uid, custNo, type: slotKey, createdAt };
       const processed = await compressAndWatermark(fileOrBlob, mergedMeta);
+      mergedMeta.timeStr = processed.timeStr;
 
       const record = {
-        id: `${uid}_${type}`,
+        id: `${uid}_${slotKey}`,
         uid,
         custNo: custNo || "",
-        type,
+        type: slotKey,
         blob: processed.blob,
         width: processed.width,
         height: processed.height,
         size: processed.size,
-        createdAt: Date.now(),
+        createdAt,
         timeStr: processed.timeStr,
         meta: mergedMeta
       };
@@ -245,26 +272,50 @@
       });
     },
 
-    // 取得單張照片
-    async getPhoto(uid, type) {
-      if (!uid || !type) return null;
+    // 取得單張照片 (支援完整 id 或舊版 slot type)
+    async getPhoto(uid, idOrType) {
+      if (!idOrType) return null;
+      const key = String(idOrType);
+      const targetId = (uid && !key.startsWith(`${uid}_`)) ? `${uid}_${key}` : key;
       const db = await getDb();
       return new Promise((resolve, reject) => {
         const tx = db.transaction(STORE_NAME, "readonly");
-        const req = tx.objectStore(STORE_NAME).get(`${uid}_${type}`);
+        const req = tx.objectStore(STORE_NAME).get(targetId);
         req.onsuccess = () => resolve(req.result || null);
         req.onerror = () => reject(req.error);
       });
     },
 
-    // 取得指定電表之雙槽照片 { meter: record|null, scene: record|null }
+    // 依拍照時間排序取得指定電表的所有照片陣列
+    async getPhotoListForUid(uid) {
+      if (!uid) return [];
+      const db = await getDb();
+      return new Promise((resolve, reject) => {
+        const tx = db.transaction(STORE_NAME, "readonly");
+        const store = tx.objectStore(STORE_NAME);
+        if (store.indexNames.contains("uid")) {
+          const req = store.index("uid").getAll(uid);
+          req.onsuccess = () => resolve(sortBatchPhotos(req.result || []));
+          req.onerror = () => reject(req.error);
+        } else {
+          const req = store.getAll();
+          req.onsuccess = () => {
+            const list = (req.result || []).filter(p => resolveBatchPhotoUid(p) === uid);
+            resolve(sortBatchPhotos(list));
+          };
+          req.onerror = () => reject(req.error);
+        }
+      });
+    },
+
+    // 相容舊版介面：取得指定電表照片 { meter, scene, list }
     async getPhotosForUid(uid) {
-      if (!uid) return { meter: null, scene: null };
-      const [meter, scene] = await Promise.all([
-        this.getPhoto(uid, "meter"),
-        this.getPhoto(uid, "scene")
-      ]);
-      return { meter, scene };
+      const list = await this.getPhotoListForUid(uid);
+      return {
+        meter: list.find(p => p.type === "meter") || list[0] || null,
+        scene: list.find(p => p.type === "scene") || list[1] || null,
+        list
+      };
     },
 
     // 取得資料庫中全部照片記錄清單
@@ -278,18 +329,20 @@
       });
     },
 
-    // 刪除指定照片
-    async deletePhoto(uid, type) {
-      if (!uid || !type) return;
+    // 刪除指定照片 (支援完整 id 或舊版 slot type)
+    async deletePhoto(uid, idOrType) {
+      if (!idOrType) return;
+      const key = String(idOrType);
+      const targetId = (uid && !key.startsWith(`${uid}_`)) ? `${uid}_${key}` : key;
       const db = await getDb();
       return new Promise((resolve, reject) => {
         const tx = db.transaction(STORE_NAME, "readwrite");
-        tx.objectStore(STORE_NAME).delete(`${uid}_${type}`);
+        tx.objectStore(STORE_NAME).delete(targetId);
         tx.oncomplete = async () => {
           try {
-            if (typeof window.__refreshBatchPhotoSlots === "function") {
+            if (uid && typeof window.__refreshBatchPhotoSlots === "function") {
               await window.__refreshBatchPhotoSlots(uid);
-            } else if (typeof refreshBatchPhotoSlotsForUid === "function") {
+            } else if (uid && typeof refreshBatchPhotoSlotsForUid === "function") {
               await refreshBatchPhotoSlotsForUid(uid);
             }
           } catch (e) {}
@@ -299,13 +352,26 @@
       });
     },
 
-    // 刪除指定電表之所有照片
+    // 刪除指定電表之所有照片（不限張數）
     async deletePhotosForUid(uid) {
       if (!uid) return;
-      await Promise.all([
-        this.deletePhoto(uid, "meter"),
-        this.deletePhoto(uid, "scene")
-      ]);
+      const list = await this.getPhotoListForUid(uid);
+      if (!list.length) return;
+      const db = await getDb();
+      return new Promise((resolve, reject) => {
+        const tx = db.transaction(STORE_NAME, "readwrite");
+        const store = tx.objectStore(STORE_NAME);
+        list.forEach(p => store.delete(p.id));
+        tx.oncomplete = async () => {
+          try {
+            if (typeof window.__refreshBatchPhotoSlots === "function") {
+              await window.__refreshBatchPhotoSlots(uid);
+            }
+          } catch (e) {}
+          resolve();
+        };
+        tx.onerror = () => reject(tx.error);
+      });
     },
 
     // 清空批次照片資料庫全部內容
@@ -2041,27 +2107,8 @@
         ${chips.length > 0 ? `<div class="v2-batch-chips-row" style="margin-top:3px;">${chips.join("")}</div>` : ""}
         ${popupCollapseHtml}
         ${!state.isReadOnlyShare ? `
-        <!-- 雙相片槽：拍照存證 -->
-        <div class="batch-card-photo-actions" data-photo-uid="${r.uid}">
-          <div class="batch-photo-slot" data-slot="meter">
-            <button type="button" class="batch-photo-btn" id="photo_btn_${r.uid}_meter" onclick="event.stopPropagation(); window.__triggerBatchPhoto('${r.uid}', 'meter');" title="拍攝照片存證">
-              📷 拍照
-            </button>
-            <div class="batch-photo-thumb-wrap" id="photo_thumb_${r.uid}_meter" style="display:none;" onclick="event.stopPropagation(); window.__previewBatchPhoto('${r.uid}', 'meter');">
-              <img class="batch-photo-thumb-img" id="photo_img_${r.uid}_meter" alt="照片1" />
-              <button type="button" class="batch-photo-thumb-del" onclick="event.stopPropagation(); window.__deleteBatchPhoto('${r.uid}', 'meter');" title="刪除此相片">×</button>
-            </div>
-          </div>
-          <div class="batch-photo-slot" data-slot="scene">
-            <button type="button" class="batch-photo-btn" id="photo_btn_${r.uid}_scene" onclick="event.stopPropagation(); window.__triggerBatchPhoto('${r.uid}', 'scene');" title="拍攝照片存證">
-              📷 拍照
-            </button>
-            <div class="batch-photo-thumb-wrap" id="photo_thumb_${r.uid}_scene" style="display:none;" onclick="event.stopPropagation(); window.__previewBatchPhoto('${r.uid}', 'scene');">
-              <img class="batch-photo-thumb-img" id="photo_img_${r.uid}_scene" alt="照片2" />
-              <button type="button" class="batch-photo-thumb-del" onclick="event.stopPropagation(); window.__deleteBatchPhoto('${r.uid}', 'scene');" title="刪除此相片">×</button>
-            </div>
-          </div>
-        </div>
+        <!-- 多張拍照存證 -->
+        ${buildBatchPhotoActionsHtml(r)}
         ` : ""}
         <!-- 每戶卡片底部專屬操作：已跑隱藏、導航與移除按鈕 (手機排版適應) -->
         <div class="batch-popup-item-actions">
@@ -2088,9 +2135,7 @@
       if (!allPhotos || !allPhotos.length) return;
       const countMap = new Map();
       allPhotos.forEach(p => {
-        const parts = p.id.split("_");
-        parts.pop();
-        const uid = parts.join("_");
+        const uid = window.BatchPhotoDB.resolveUid(p);
         countMap.set(uid, (countMap.get(uid) || 0) + 1);
       });
       state.records.forEach(r => {
@@ -2353,27 +2398,8 @@
           ${chips.length > 0 ? `<div class="v2-batch-chips-row">${chips.join("")}</div>` : ""}
           ${cardCollapseHtml}
           ${!state.isReadOnlyShare ? `
-          <!-- 雙相片槽：拍照存證 -->
-          <div class="batch-card-photo-actions" data-photo-uid="${r.uid}">
-            <div class="batch-photo-slot" data-slot="meter">
-              <button type="button" class="batch-photo-btn" id="photo_btn_${r.uid}_meter" onclick="event.stopPropagation(); window.__triggerBatchPhoto('${r.uid}', 'meter');" title="拍攝照片存證">
-                📷 拍照
-              </button>
-              <div class="batch-photo-thumb-wrap" id="photo_thumb_${r.uid}_meter" style="display:none;" onclick="event.stopPropagation(); window.__previewBatchPhoto('${r.uid}', 'meter');">
-                <img class="batch-photo-thumb-img" id="photo_img_${r.uid}_meter" alt="照片1" />
-                <button type="button" class="batch-photo-thumb-del" onclick="event.stopPropagation(); window.__deleteBatchPhoto('${r.uid}', 'meter');" title="刪除此相片">×</button>
-              </div>
-            </div>
-            <div class="batch-photo-slot" data-slot="scene">
-              <button type="button" class="batch-photo-btn" id="photo_btn_${r.uid}_scene" onclick="event.stopPropagation(); window.__triggerBatchPhoto('${r.uid}', 'scene');" title="拍攝照片存證">
-                📷 拍照
-              </button>
-              <div class="batch-photo-thumb-wrap" id="photo_thumb_${r.uid}_scene" style="display:none;" onclick="event.stopPropagation(); window.__previewBatchPhoto('${r.uid}', 'scene');">
-                <img class="batch-photo-thumb-img" id="photo_img_${r.uid}_scene" alt="照片2" />
-                <button type="button" class="batch-photo-thumb-del" onclick="event.stopPropagation(); window.__deleteBatchPhoto('${r.uid}', 'scene');" title="刪除此相片">×</button>
-              </div>
-            </div>
-          </div>
+          <!-- 多張拍照存證 -->
+          ${buildBatchPhotoActionsHtml(r)}
           ` : ""}
           <div class="v2-batch-item-footer">
             <button type="button" class="batch-item-act-btn is-inspect ${r.inspected ? 'is-done' : ''}" data-act-uid="${r.uid}" onclick="event.stopPropagation(); window.__toggleBatchInspected?.('${r.uid}');" title="${r.inspected ? '點擊取消已跑並恢復顯示' : '標記此點已巡檢並隱藏'}">
@@ -2500,7 +2526,18 @@
     return input;
   }
 
-  window.__triggerBatchPhoto = function(uid, type) {
+  function buildBatchPhotoActionsHtml(r) {
+    return `
+      <div class="batch-card-photo-actions" data-photo-uid="${escapeHtml(r.uid)}">
+        <button type="button" class="batch-photo-btn batch-photo-add-btn" id="photo_btn_${escapeHtml(r.uid)}" onclick="event.stopPropagation(); window.__triggerBatchPhoto('${escapeHtml(r.uid)}');" title="拍攝照片存證（支援多張連拍）">
+          📷 拍照
+        </button>
+        <div class="batch-photo-thumbs-grid" id="photo_thumbs_${escapeHtml(r.uid)}" style="display:none;"></div>
+      </div>
+    `;
+  }
+
+  window.__triggerBatchPhoto = function(uid, type = "auto") {
     if (state.isReadOnlyShare) {
       showToast("此地圖為唯讀巡查模式，不支援拍照存證功能！", "dup");
       return;
@@ -2509,7 +2546,7 @@
       showToast("批次相片資料庫模組載入中，請稍候重試", "error");
       return;
     }
-    _activePhotoTarget = { uid, type };
+    _activePhotoTarget = { uid, type: type || "auto" };
     const input = ensureCameraInput();
     input.value = "";
     input.click();
@@ -2554,13 +2591,14 @@
         type
       };
       await window.BatchPhotoDB.savePhoto(uid, record.custNo, type, file, meta);
+      const savedList = await window.BatchPhotoDB.getPhotoListForUid(uid);
       const rec = state.records.find(r => r.uid === uid);
       if (rec) {
         releaseEditingHold(uid);
         rec._keepVisibleWhileEditing = Boolean(state.hideInspected !== false);
-        rec._photoCount = (rec._photoCount || 0) + 1;
+        rec._photoCount = savedList.length;
         updateRecordMarkerLabel(rec);
-        // 智慧判斷：拍照即代表已現場查驗，自動標記為已跑，同時保留目前操作中的標籤與卡片以利續拍第2張或刪照
+        // 智慧判斷：拍照即代表已現場查驗，自動標記為已跑，同時保留目前操作中的標籤與卡片以利續拍或刪照
         setRecordInspectedState(rec, true);
       }
       showToast(rec && rec._keepVisibleWhileEditing
@@ -2596,15 +2634,18 @@
     updateSummaryBadges();
   }
 
+  const _batchThumbUrlsByUid = new Map();
+  let _lightboxPreviewUrl = null;
+  let _lightboxState = { list: [], idx: 0 };
+
   async function refreshBatchPhotoSlotsForUid(uid) {
     if (!window.BatchPhotoDB) return;
     try {
-      const { meter, scene } = await window.BatchPhotoDB.getPhotosForUid(uid);
-      updateSlotUI(uid, "meter", meter);
-      updateSlotUI(uid, "scene", scene);
+      const photos = await window.BatchPhotoDB.getPhotoListForUid(uid);
+      updateSlotUI(uid, photos);
 
-      // 智慧連動判定：根據剩餘相片數自動判定是否已跑 (1張或2張皆為已跑，0張自動恢復為未跑)
-      const photoCount = (meter ? 1 : 0) + (scene ? 1 : 0);
+      // 智慧連動判定：根據剩餘相片數自動判定是否已跑 (有照片皆為已跑，0張自動恢復為未跑)
+      const photoCount = photos.length;
       const rec = state.records.find(r => r.uid === uid);
       if (rec) {
         rec._photoCount = photoCount;
@@ -2644,26 +2685,49 @@
     } catch (e) {}
   }
 
-  function updateSlotUI(uid, type, photoRecord) {
-    const btns = document.querySelectorAll(`[id="photo_btn_${uid}_${type}"]`);
-    const wraps = document.querySelectorAll(`[id="photo_thumb_${uid}_${type}"]`);
-    const imgs = document.querySelectorAll(`[id="photo_img_${uid}_${type}"]`);
+  function updateSlotUI(uid, photoList) {
+    const photos = Array.isArray(photoList) ? photoList : [];
+    const btns = document.querySelectorAll(`[id="photo_btn_${uid}"]`);
+    const grids = document.querySelectorAll(`[id="photo_thumbs_${uid}"]`);
 
-    if (photoRecord && photoRecord.blob) {
-      const url = URL.createObjectURL(photoRecord.blob);
+    const prevUrls = _batchThumbUrlsByUid.get(uid) || [];
+    prevUrls.forEach(u => { try { URL.revokeObjectURL(u); } catch {} });
+
+    if (photos.length > 0) {
+      const nextUrls = [];
+      const thumbsHtml = photos.map((photo, idx) => {
+        const url = photo?.blob ? URL.createObjectURL(photo.blob) : "";
+        if (url) nextUrls.push(url);
+        const safeUid = escapeHtml(uid);
+        const safePhotoId = escapeHtml(photo.id);
+        return `
+          <div class="batch-photo-thumb-wrap" onclick="event.stopPropagation(); window.__previewBatchPhoto('${safeUid}', '${safePhotoId}');" title="第 ${idx + 1} 張（點擊放大預覽）">
+            <span class="batch-photo-thumb-badge">#${idx + 1}</span>
+            <img class="batch-photo-thumb-img" src="${url}" alt="照片${idx + 1}" />
+            <button type="button" class="batch-photo-thumb-del" onclick="event.stopPropagation(); window.__deleteBatchPhoto('${safeUid}', '${safePhotoId}');" title="刪除此相片">×</button>
+          </div>
+        `;
+      }).join("");
+      _batchThumbUrlsByUid.set(uid, nextUrls);
+
       btns.forEach(b => {
         b.classList.add("has-photo");
-        b.innerHTML = "📷 拍照 ✓";
+        b.innerHTML = `📷 ＋拍照 (${photos.length} 張)`;
       });
-      wraps.forEach(w => { w.style.display = "block"; });
-      imgs.forEach(i => { i.src = url; });
+      grids.forEach(g => {
+        g.style.display = "grid";
+        g.innerHTML = thumbsHtml;
+      });
     } else {
+      _batchThumbUrlsByUid.delete(uid);
       btns.forEach(b => {
         b.classList.remove("has-photo");
         b.innerHTML = "📷 拍照";
       });
-      wraps.forEach(w => { w.style.display = "none"; });
-      imgs.forEach(i => { i.src = ""; });
+      grids.forEach(g => {
+        g.style.display = "none";
+        g.innerHTML = "";
+      });
     }
   }
 
@@ -2673,37 +2737,60 @@
       const allPhotos = await window.BatchPhotoDB.getAllPhotos();
       state.records.forEach(r => { r._photoCount = 0; });
       const validUids = new Set(state.records.map(r => r.uid));
-      const photoMap = new Map();
+      const photosByUid = new Map();
       allPhotos.forEach(p => {
-        const parts = p.id.split("_");
-        parts.pop();
-        const pUid = parts.join("_");
+        const pUid = window.BatchPhotoDB.resolveUid(p);
         if (validUids.has(pUid)) {
-          photoMap.set(p.id, p);
-          const r = state.records.find(rec => rec.uid === pUid);
-          if (r) r._photoCount = (r._photoCount || 0) + 1;
+          if (!photosByUid.has(pUid)) photosByUid.set(pUid, []);
+          photosByUid.get(pUid).push(p);
         }
       });
 
       state.records.forEach(r => {
-        const meter = photoMap.get(`${r.uid}_meter`) || null;
-        const scene = photoMap.get(`${r.uid}_scene`) || null;
-        updateSlotUI(r.uid, "meter", meter);
-        updateSlotUI(r.uid, "scene", scene);
+        const list = window.BatchPhotoDB.sortPhotos(photosByUid.get(r.uid) || []);
+        r._photoCount = list.length;
+        updateSlotUI(r.uid, list);
       });
     } catch (e) {
       console.warn("批量刷新照片失敗：", e);
     }
   }
 
-  window.__previewBatchPhoto = async function(uid, type) {
-    if (!window.BatchPhotoDB) return;
-    const photo = await window.BatchPhotoDB.getPhoto(uid, type);
-    if (!photo || !photo.blob) {
-      showToast("找不到此照片檔案", "error");
-      return;
+  function renderBatchLightboxFrame() {
+    const modal = document.getElementById("batchPhotoLightboxModal");
+    if (!modal || !_lightboxState.list.length) return;
+    const total = _lightboxState.list.length;
+    const idx = ((_lightboxState.idx % total) + total) % total;
+    _lightboxState.idx = idx;
+    const photo = _lightboxState.list[idx];
+    if (_lightboxPreviewUrl) {
+      try { URL.revokeObjectURL(_lightboxPreviewUrl); } catch {}
+      _lightboxPreviewUrl = null;
     }
-    const url = URL.createObjectURL(photo.blob);
+    _lightboxPreviewUrl = URL.createObjectURL(photo.blob);
+    const imgEl = modal.querySelector("#batchPhotoLightboxImg");
+    if (imgEl) imgEl.src = _lightboxPreviewUrl;
+    const navBar = modal.querySelector("#batchPhotoLightboxNav");
+    const counterEl = modal.querySelector("#batchPhotoLightboxCounter");
+    if (navBar) navBar.style.display = total > 1 ? "flex" : "none";
+    if (counterEl) counterEl.textContent = `第 ${idx + 1} / ${total} 張`;
+  }
+
+  window.__previewBatchPhoto = async function(uid, idOrType) {
+    if (!window.BatchPhotoDB) return;
+    const list = await window.BatchPhotoDB.getPhotoListForUid(uid);
+    let idx = list.findIndex(p => p.id === idOrType || p.type === idOrType);
+    if (idx < 0) {
+      const single = await window.BatchPhotoDB.getPhoto(uid, idOrType);
+      if (!single || !single.blob) {
+        showToast("找不到此照片檔案", "error");
+        return;
+      }
+      _lightboxState = { list: [single], idx: 0 };
+    } else {
+      _lightboxState = { list, idx };
+    }
+
     let modal = document.getElementById("batchPhotoLightboxModal");
     if (!modal) {
       modal = document.createElement("div");
@@ -2712,24 +2799,42 @@
       modal.onclick = (e) => {
         if (e.target === modal || e.target.classList.contains("batch-photo-lightbox-close")) {
           modal.style.display = "none";
+          if (_lightboxPreviewUrl) {
+            try { URL.revokeObjectURL(_lightboxPreviewUrl); } catch {}
+            _lightboxPreviewUrl = null;
+          }
         }
       };
       modal.innerHTML = `
         <img class="batch-photo-lightbox-img" id="batchPhotoLightboxImg" src="" alt="放大存證照片" />
+        <div class="batch-photo-lightbox-nav" id="batchPhotoLightboxNav" style="display:none;">
+          <button type="button" class="batch-photo-lightbox-nav-btn" id="batchPhotoLightboxPrev">◀ 上一張</button>
+          <span class="batch-photo-lightbox-counter" id="batchPhotoLightboxCounter"></span>
+          <button type="button" class="batch-photo-lightbox-nav-btn" id="batchPhotoLightboxNext">下一張 ▶</button>
+        </div>
         <button type="button" class="batch-photo-lightbox-close">✕ 關閉預覽</button>
       `;
       document.body.appendChild(modal);
+      modal.querySelector("#batchPhotoLightboxPrev")?.addEventListener("click", (e) => {
+        e.stopPropagation();
+        _lightboxState.idx -= 1;
+        renderBatchLightboxFrame();
+      });
+      modal.querySelector("#batchPhotoLightboxNext")?.addEventListener("click", (e) => {
+        e.stopPropagation();
+        _lightboxState.idx += 1;
+        renderBatchLightboxFrame();
+      });
     }
-    const imgEl = modal.querySelector("#batchPhotoLightboxImg");
-    if (imgEl) imgEl.src = url;
+    renderBatchLightboxFrame();
     modal.style.display = "flex";
   };
 
-  window.__deleteBatchPhoto = async function(uid, type) {
+  window.__deleteBatchPhoto = async function(uid, idOrType) {
     if (!window.BatchPhotoDB) return;
     if (!confirm("確定要刪除此相片嗎？此動作無法復原。")) return;
     try {
-      await window.BatchPhotoDB.deletePhoto(uid, type);
+      await window.BatchPhotoDB.deletePhoto(uid, idOrType);
       showToast("已刪除相片");
       await refreshBatchPhotoSlotsForUid(uid);
     } catch (e) {
@@ -2742,50 +2847,80 @@
 
   function buildA4ReportPagesHtml(records, resolveImgSrcs) {
     const todayStr = new Date().toLocaleDateString("zh-TW", { year: "numeric", month: "2-digit", day: "2-digit" });
-    return records.map((r, idx) => {
-      const { meterSrc, sceneSrc } = resolveImgSrcs(r) || {};
+    const pages = [];
+    records.forEach((r) => {
+      const resolved = resolveImgSrcs(r);
+      let srcList = [];
+      if (Array.isArray(resolved)) {
+        srcList = resolved.map(x => (typeof x === "string" ? x : x?.src)).filter(Boolean);
+      } else if (resolved && typeof resolved === "object") {
+        if (resolved.meterSrc) srcList.push(resolved.meterSrc);
+        if (resolved.sceneSrc) srcList.push(resolved.sceneSrc);
+      }
+
+      if (srcList.length === 0) {
+        pages.push({ record: r, chunk: [], subPageIndex: 0, totalSubPages: 1, totalPhotos: 0 });
+      } else {
+        const totalSubPages = Math.ceil(srcList.length / 2);
+        for (let sub = 0; sub < totalSubPages; sub++) {
+          pages.push({
+            record: r,
+            chunk: srcList.slice(sub * 2, sub * 2 + 2),
+            subPageIndex: sub,
+            totalSubPages,
+            totalPhotos: srcList.length
+          });
+        }
+      }
+    });
+
+    const totalPages = pages.length;
+    return pages.map((pageItem, globalIdx) => {
+      const { record: r, chunk, subPageIndex, totalSubPages, totalPhotos } = pageItem;
       const formattedCustNo = formatCustNo(r.custNo);
-      const meterImgHtml = meterSrc ? `<img class="batch-a4-photo-img" src="${meterSrc}" alt="照片1" />` : "";
-      const sceneImgHtml = sceneSrc ? `<img class="batch-a4-photo-img" src="${sceneSrc}" alt="照片2" />` : "";
 
       let photosRowHtml = "";
-      if (!meterSrc && !sceneSrc) {
+      if (chunk.length === 0) {
         photosRowHtml = `
           <div class="batch-a4-photos-row is-single">
             <div class="batch-a4-photo-box is-empty-status" style="flex-direction: column; justify-content: center; align-items: center; background: #f8fafc; gap: 8px; text-align: center;">
-              <div style="font-size: 16pt; font-weight: 700; color: #0f766e;">✓ 現場合格</div>
-              <div style="font-size: 12pt; color: #64748b;">本戶現場查對完成，無相片紀錄</div>
+              <div style="font-size: 16pt; font-weight: 700; color: #64748b;">無拍照記錄</div>
             </div>
           </div>
         `;
-      } else if (meterSrc && sceneSrc) {
+      } else if (chunk.length === 1) {
+        const photoNum = subPageIndex * 2 + 1;
         photosRowHtml = `
-          <div class="batch-a4-photos-row">
+          <div class="batch-a4-photos-row is-single">
             <div class="batch-a4-photo-box">
-              <div class="batch-a4-photo-img-wrap">${meterImgHtml}</div>
-            </div>
-            <div class="batch-a4-photo-box">
-              <div class="batch-a4-photo-img-wrap">${sceneImgHtml}</div>
+              <div class="batch-a4-photo-img-wrap"><img class="batch-a4-photo-img" src="${chunk[0]}" alt="照片${photoNum}" /></div>
             </div>
           </div>
         `;
       } else {
-        // 只有 1 張照片：單格置中放大滿版
-        const singleImg = meterImgHtml || sceneImgHtml;
+        const num1 = subPageIndex * 2 + 1;
+        const num2 = subPageIndex * 2 + 2;
         photosRowHtml = `
-          <div class="batch-a4-photos-row is-single">
+          <div class="batch-a4-photos-row">
             <div class="batch-a4-photo-box">
-              <div class="batch-a4-photo-img-wrap">${singleImg}</div>
+              <div class="batch-a4-photo-img-wrap"><img class="batch-a4-photo-img" src="${chunk[0]}" alt="照片${num1}" /></div>
+            </div>
+            <div class="batch-a4-photo-box">
+              <div class="batch-a4-photo-img-wrap"><img class="batch-a4-photo-img" src="${chunk[1]}" alt="照片${num2}" /></div>
             </div>
           </div>
         `;
       }
 
+      const subPageBadge = totalSubPages > 1
+        ? ` <span style="font-size: 11pt; font-weight: 600; color: #475569;">（第 ${subPageIndex + 1}/${totalSubPages} 頁，共 ${totalPhotos} 張）</span>`
+        : "";
+
       return `
         <div class="batch-a4-page">
           <div class="batch-a4-header">
             <div>
-              <div class="batch-a4-title">現場拍照 #${r.seqNo}</div>
+              <div class="batch-a4-title">現場拍照 #${r.seqNo}${subPageBadge}</div>
               <div class="batch-a4-meta-row" style="margin-top: 1.5mm;">
                 <span>電號：<strong>${escapeHtml(formattedCustNo || "--")}</strong></span>
                 <span>用電地址：<strong>${escapeHtml(r.addr || "--")}</strong></span>
@@ -2794,7 +2929,7 @@
             </div>
             <div style="text-align: right; font-size: 10pt; color: #475569;">
               <div>日期：<strong>${todayStr}</strong></div>
-              <div style="font-size: 9pt; color: #64748b; margin-top: 1mm;">第 ${idx + 1} 頁 / 共 ${records.length} 頁</div>
+              <div style="font-size: 9pt; color: #64748b; margin-top: 1mm;">第 ${globalIdx + 1} 頁 / 共 ${totalPages} 頁</div>
             </div>
           </div>
 
@@ -2854,8 +2989,12 @@
     if (window.BatchPhotoDB) {
       try { allPhotos = await window.BatchPhotoDB.getAllPhotos(); } catch {}
     }
-    const photoMap = new Map();
-    allPhotos.forEach(p => photoMap.set(p.id, p));
+    const photosByUid = new Map();
+    allPhotos.forEach(p => {
+      const pUid = window.BatchPhotoDB.resolveUid(p);
+      if (!photosByUid.has(pUid)) photosByUid.set(pUid, []);
+      photosByUid.get(pUid).push(p);
+    });
 
     let printContainer = document.getElementById("batchA4PrintContainer");
     if (!printContainer) {
@@ -2866,30 +3005,32 @@
 
     const resolvedUrls = new Map();
     await Promise.all(state.records.map(async (r) => {
-      const meterPhoto = photoMap.get(`${r.uid}_meter`);
-      const scenePhoto = photoMap.get(`${r.uid}_scene`);
-      const isDual = Boolean(meterPhoto?.blob && scenePhoto?.blob);
-      const targetOrientation = isDual ? "portrait" : "landscape";
-      const resolveOne = async (photo) => {
-        if (!photo || !photo.blob) return "";
-        let targetBlob = photo.blob;
-        if (state.a4AutoRotate) {
-          try {
-            const rotated = await rotatePhotoBlobForSlot(photo.blob, targetOrientation);
-            if (rotated) targetBlob = rotated;
-          } catch (rotErr) {
-            console.warn("報表照片智慧轉向失敗，改用原圖:", rotErr);
+      const recPhotos = window.BatchPhotoDB.sortPhotos(photosByUid.get(r.uid) || []).filter(p => p && p.blob);
+      const urls = [];
+      for (let i = 0; i < recPhotos.length; i += 2) {
+        const chunk = recPhotos.slice(i, i + 2);
+        const isDual = chunk.length >= 2;
+        const targetOrientation = isDual ? "portrait" : "landscape";
+        const chunkUrls = await Promise.all(chunk.map(async (photo) => {
+          let targetBlob = photo.blob;
+          if (state.a4AutoRotate) {
+            try {
+              const rotated = await rotatePhotoBlobForSlot(photo.blob, targetOrientation);
+              if (rotated) targetBlob = rotated;
+            } catch (rotErr) {
+              console.warn("報表照片智慧轉向失敗，改用原圖:", rotErr);
+            }
           }
-        }
-        const u = URL.createObjectURL(targetBlob);
-        _printBlobUrls.push(u);
-        return u;
-      };
-      const [meterSrc, sceneSrc] = await Promise.all([resolveOne(meterPhoto), resolveOne(scenePhoto)]);
-      resolvedUrls.set(r.uid, { meterSrc, sceneSrc });
+          const u = URL.createObjectURL(targetBlob);
+          _printBlobUrls.push(u);
+          return u;
+        }));
+        urls.push(...chunkUrls);
+      }
+      resolvedUrls.set(r.uid, urls);
     }));
 
-    const pagesHtml = buildA4ReportPagesHtml(state.records, (r) => resolvedUrls.get(r.uid));
+    const pagesHtml = buildA4ReportPagesHtml(state.records, (r) => resolvedUrls.get(r.uid) || []);
 
     printContainer.innerHTML = pagesHtml;
 
@@ -2922,7 +3063,7 @@
       await ensureJSZip();
       const allPhotos = await window.BatchPhotoDB.getAllPhotos();
       const validUids = new Set(state.records.map(r => r.uid));
-      const relevantPhotos = (allPhotos || []).filter(p => validUids.has(p.uid));
+      const relevantPhotos = (allPhotos || []).filter(p => validUids.has(window.BatchPhotoDB.resolveUid(p)));
 
       if (!relevantPhotos || !relevantPhotos.length) {
         showToast("💡 目前這批電表尚未拍攝任何照片！您可先在卡片上拍照存證，或直接點「📥 匯出 Excel」。", "dup");
@@ -2931,33 +3072,44 @@
 
       // 自動清理 IndexedDB 歷史殘留的孤兒幽靈相片
       if (allPhotos.length > relevantPhotos.length) {
-        allPhotos.filter(p => !validUids.has(p.uid)).forEach(p => {
-          try { window.BatchPhotoDB.deletePhoto(p.uid, p.type); } catch {}
+        allPhotos.filter(p => !validUids.has(window.BatchPhotoDB.resolveUid(p))).forEach(p => {
+          try { window.BatchPhotoDB.deletePhoto(window.BatchPhotoDB.resolveUid(p), p.id); } catch {}
         });
       }
 
       showToast(`📦 正在打包 ${relevantPhotos.length} 張存證照片與 A4 離線報告...`, "dup");
       const zip = new JSZip();
       const photosFolder = zip.folder("photos");
-      const photoMap = new Map();
-      relevantPhotos.forEach(p => photoMap.set(p.id, p));
+      const photosByUid = new Map();
+      relevantPhotos.forEach(p => {
+        const pUid = window.BatchPhotoDB.resolveUid(p);
+        if (!photosByUid.has(pUid)) photosByUid.set(pUid, []);
+        photosByUid.get(pUid).push(p);
+      });
+      photosByUid.forEach((arr, k) => photosByUid.set(k, window.BatchPhotoDB.sortPhotos(arr)));
 
       const photoCsvRows = [["序號", "電號", "地址", "圖號座標", "桿名", "照片類別", "照片檔名", "拍攝時間"]];
-      
-      relevantPhotos.forEach(photo => {
-        const record = state.records.find(r => r.uid === photo.uid) || {};
+      const archivedFileMap = new Map();
+
+      state.records.forEach(record => {
+        const list = photosByUid.get(record.uid) || [];
+        if (!list.length) return;
         const seq = record.seqNo || "";
         const custNo = record.custNo || "無電號";
-        const typeNum = photo.type === "meter" ? "01" : "02";
-        const typeLabel = photo.type === "meter" ? "照片1" : "照片2";
         const cleanAddr = (record.addr || record.code || "無地址").replace(/[\\/:*?"<>|#]/g, "_");
-        const fileName = `${seq}_${custNo}_${typeNum}_${cleanAddr}.jpg`;
-        
-        photosFolder.file(fileName, photo.blob);
-        photoCsvRows.push([seq, custNo, record.addr || "", record.code || "", record.pole || "", typeLabel, fileName, photo.timeStr || ""]);
+        const srcUrls = [];
+        list.forEach((photo, pIdx) => {
+          const typeNum = String(pIdx + 1).padStart(2, "0");
+          const typeLabel = `照片${pIdx + 1}`;
+          const fileName = `${seq}_${custNo}_${typeNum}_${cleanAddr}.jpg`;
+          photosFolder.file(fileName, photo.blob);
+          photoCsvRows.push([seq, custNo, record.addr || "", record.code || "", record.pole || "", typeLabel, fileName, photo.timeStr || ""]);
+          srcUrls.push("photos/" + encodeURIComponent(fileName));
+        });
+        archivedFileMap.set(record.uid, srcUrls);
       });
 
-      const offlineHtml = generateOfflineHtmlReport(state.records, photoMap);
+      const offlineHtml = generateOfflineHtmlReport(state.records, archivedFileMap);
       zip.file("現場拍照存證報告.html", offlineHtml);
 
       const csvContent = "\uFEFF" + photoCsvRows.map(row => row.map(cell => `"${String(cell).replace(/"/g, '""')}"`).join(",")).join("\n");
@@ -2978,17 +3130,12 @@
     }
   }
 
-  function generateOfflineHtmlReport(records, photoMap) {
+  function generateOfflineHtmlReport(records, archivedFileMap) {
     const pagesHtml = buildA4ReportPagesHtml(records, (r) => {
-      const meterPhoto = photoMap.get(`${r.uid}_meter`);
-      const scenePhoto = photoMap.get(`${r.uid}_scene`);
-      const seq = r.seqNo;
-      const custNo = r.custNo || "無電號";
-      const cleanAddr = (r.addr || r.code || "無地址").replace(/[\\/:*?"<>|#]/g, "_");
-      return {
-        meterSrc: meterPhoto ? "photos/" + encodeURIComponent(`${seq}_${custNo}_01_${cleanAddr}.jpg`) : "",
-        sceneSrc: scenePhoto ? "photos/" + encodeURIComponent(`${seq}_${custNo}_02_${cleanAddr}.jpg`) : ""
-      };
+      if (archivedFileMap instanceof Map) {
+        return archivedFileMap.get(r.uid) || [];
+      }
+      return [];
     });
 
     return `<!DOCTYPE html>

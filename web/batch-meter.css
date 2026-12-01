@@ -1247,10 +1247,10 @@
 }
 
 
-/* --- 批次巡檢卡片拍照雙槽樣式 --- */
+/* --- 批次巡檢卡片多張拍照存證樣式 --- */
 .batch-card-photo-actions {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
+  display: flex;
+  flex-direction: column;
   gap: 6px;
   margin-top: 6px;
   padding: 6px;
@@ -1259,10 +1259,50 @@
   border: 1px dashed #cbd5e1;
   box-sizing: border-box;
 }
-.batch-photo-slot {
+.batch-photo-add-btn {
+  width: 100%;
+}
+.batch-photo-thumbs-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+.batch-photo-thumb-badge {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  background: rgba(15, 23, 42, 0.72);
+  color: #ffffff;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1.2;
+  padding: 1px 5px;
+  border-radius: 3px;
+  pointer-events: none;
+}
+.batch-photo-lightbox-nav {
   display: flex;
-  flex-direction: column;
-  gap: 4px;
+  align-items: center;
+  gap: 12px;
+  margin-top: 10px;
+}
+.batch-photo-lightbox-nav-btn {
+  padding: 6px 14px;
+  background: #1e293b;
+  color: #fff;
+  border: 1px solid #64748b;
+  border-radius: 6px;
+  font-size: 13px;
+  font-weight: 700;
+  cursor: pointer;
+}
+.batch-photo-lightbox-nav-btn:hover {
+  background: #334155;
+}
+.batch-photo-lightbox-counter {
+  color: #e2e8f0;
+  font-size: 13px;
+  font-weight: 700;
 }
 .batch-photo-btn {
   display: flex;

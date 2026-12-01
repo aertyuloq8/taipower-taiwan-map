@@ -195,28 +195,55 @@
     };
   }
 
+  function sortBatchPhotos(list) {
+    return [...(list || [])].sort((a, b) => {
+      const ta = Number(a?.createdAt || a?.meta?.createdAt || 0);
+      const tb = Number(b?.createdAt || b?.meta?.createdAt || 0);
+      if (ta !== tb) return ta - tb;
+      const rank = (t) => (t === "meter" ? 0 : t === "scene" ? 1 : 2);
+      const ra = rank(a?.type);
+      const rb = rank(b?.type);
+      if (ra !== rb) return ra - rb;
+      return String(a?.id || "").localeCompare(String(b?.id || ""));
+    });
+  }
+
+  function resolveBatchPhotoUid(photo) {
+    if (photo && photo.uid) return photo.uid;
+    const parts = String(photo?.id || "").split("_");
+    parts.pop();
+    return parts.join("_");
+  }
+
   // 模組公開 API
   const BatchPhotoDB = {
-    // 儲存照片 (支援電表照 "meter" 或現場照 "scene")
+    sortPhotos: sortBatchPhotos,
+    resolveUid: resolveBatchPhotoUid,
+
+    // 儲存照片 (相容舊版 "meter"/"scene" 並支援多張拍照自動編號)
     async savePhoto(uid, custNo, type, fileOrBlob, meta = {}) {
       if (!uid) throw new Error("缺少唯一識別碼 (UID)");
-      if (!type || (type !== "meter" && type !== "scene")) {
-        throw new Error("照片類別必須為 'meter' 或 'scene'");
-      }
+      const rawType = String(type || "auto").trim();
+      const isLegacy = rawType === "meter" || rawType === "scene";
+      const slotKey = isLegacy
+        ? rawType
+        : ("p" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6));
+      const createdAt = Number(meta.createdAt) || Date.now();
 
-      const mergedMeta = { ...meta, uid, custNo, type };
+      const mergedMeta = { ...meta, uid, custNo, type: slotKey, createdAt };
       const processed = await compressAndWatermark(fileOrBlob, mergedMeta);
+      mergedMeta.timeStr = processed.timeStr;
 
       const record = {
-        id: `${uid}_${type}`,
+        id: `${uid}_${slotKey}`,
         uid,
         custNo: custNo || "",
-        type,
+        type: slotKey,
         blob: processed.blob,
         width: processed.width,
         height: processed.height,
         size: processed.size,
-        createdAt: Date.now(),
+        createdAt,
         timeStr: processed.timeStr,
         meta: mergedMeta
       };
@@ -230,26 +257,50 @@
       });
     },
 
-    // 取得單張照片
-    async getPhoto(uid, type) {
-      if (!uid || !type) return null;
+    // 取得單張照片 (支援完整 id 或舊版 slot type)
+    async getPhoto(uid, idOrType) {
+      if (!idOrType) return null;
+      const key = String(idOrType);
+      const targetId = (uid && !key.startsWith(`${uid}_`)) ? `${uid}_${key}` : key;
       const db = await getDb();
       return new Promise((resolve, reject) => {
         const tx = db.transaction(STORE_NAME, "readonly");
-        const req = tx.objectStore(STORE_NAME).get(`${uid}_${type}`);
+        const req = tx.objectStore(STORE_NAME).get(targetId);
         req.onsuccess = () => resolve(req.result || null);
         req.onerror = () => reject(req.error);
       });
     },
 
-    // 取得指定電表之雙槽照片 { meter: record|null, scene: record|null }
+    // 依拍照時間排序取得指定電表的所有照片陣列
+    async getPhotoListForUid(uid) {
+      if (!uid) return [];
+      const db = await getDb();
+      return new Promise((resolve, reject) => {
+        const tx = db.transaction(STORE_NAME, "readonly");
+        const store = tx.objectStore(STORE_NAME);
+        if (store.indexNames.contains("uid")) {
+          const req = store.index("uid").getAll(uid);
+          req.onsuccess = () => resolve(sortBatchPhotos(req.result || []));
+          req.onerror = () => reject(req.error);
+        } else {
+          const req = store.getAll();
+          req.onsuccess = () => {
+            const list = (req.result || []).filter(p => resolveBatchPhotoUid(p) === uid);
+            resolve(sortBatchPhotos(list));
+          };
+          req.onerror = () => reject(req.error);
+        }
+      });
+    },
+
+    // 相容舊版介面：取得指定電表照片 { meter, scene, list }
     async getPhotosForUid(uid) {
-      if (!uid) return { meter: null, scene: null };
-      const [meter, scene] = await Promise.all([
-        this.getPhoto(uid, "meter"),
-        this.getPhoto(uid, "scene")
-      ]);
-      return { meter, scene };
+      const list = await this.getPhotoListForUid(uid);
+      return {
+        meter: list.find(p => p.type === "meter") || list[0] || null,
+        scene: list.find(p => p.type === "scene") || list[1] || null,
+        list
+      };
     },
 
     // 取得資料庫中全部照片記錄清單
@@ -263,25 +314,33 @@
       });
     },
 
-    // 刪除指定照片
-    async deletePhoto(uid, type) {
-      if (!uid || !type) return;
+    // 刪除指定照片 (支援完整 id 或舊版 slot type)
+    async deletePhoto(uid, idOrType) {
+      if (!idOrType) return;
+      const key = String(idOrType);
+      const targetId = (uid && !key.startsWith(`${uid}_`)) ? `${uid}_${key}` : key;
       const db = await getDb();
       return new Promise((resolve, reject) => {
         const tx = db.transaction(STORE_NAME, "readwrite");
-        tx.objectStore(STORE_NAME).delete(`${uid}_${type}`);
+        tx.objectStore(STORE_NAME).delete(targetId);
         tx.oncomplete = () => resolve();
         tx.onerror = () => reject(tx.error);
       });
     },
 
-    // 刪除指定電表之所有照片
+    // 刪除指定電表之所有照片（不限張數）
     async deletePhotosForUid(uid) {
       if (!uid) return;
-      await Promise.all([
-        this.deletePhoto(uid, "meter"),
-        this.deletePhoto(uid, "scene")
-      ]);
+      const list = await this.getPhotoListForUid(uid);
+      if (!list.length) return;
+      const db = await getDb();
+      return new Promise((resolve, reject) => {
+        const tx = db.transaction(STORE_NAME, "readwrite");
+        const store = tx.objectStore(STORE_NAME);
+        list.forEach(p => store.delete(p.id));
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
     },
 
     // 清空批次照片資料庫全部內容
