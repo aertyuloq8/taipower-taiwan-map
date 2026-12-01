@@ -3603,7 +3603,7 @@
   function restoreBatchJson(file) {
     if (!file) return;
     const reader = new FileReader();
-    reader.onload = (e) => {
+    reader.onload = async (e) => {
       try {
         const text = e.target.result;
         const parsed = JSON.parse(text);
@@ -3615,7 +3615,44 @@
           showToast("備份檔為空資料！", "dup");
           return;
         }
-        state.records = normalizeImportedRecords(parsed);
+        const incoming = normalizeImportedRecords(parsed);
+        let finalRecords = incoming;
+        let mode = "replace";
+        if (state.records.length > 0 && window.GlobalModal && window.GlobalModal.show) {
+          mode = await new Promise((resolve) => {
+            window.GlobalModal.show({
+              title: "選擇還原方式",
+              content: `備份檔有 <strong>${incoming.length}</strong> 筆，本機目前已有 <strong>${state.records.length}</strong> 筆批次電表。請選擇還原方式（點取消不會異動本機資料）：`,
+              type: "confirm",
+              confirmText: "合併到現有",
+              discardText: "完全取代覆蓋",
+              cancelText: "取消",
+              onConfirm: () => resolve("merge"),
+              onDiscard: () => resolve("replace"),
+              onCancel: () => resolve("cancel")
+            });
+          });
+          if (mode === "cancel") return;
+        }
+        if (mode === "merge") {
+          const getKey = (r) => r.uid || (r.custNo ? `c_${r.custNo}` : (r.addr ? `a_${r.addr}` : JSON.stringify(r)));
+          const incomingMap = new Map();
+          incoming.forEach(r => incomingMap.set(getKey(r), r));
+          const merged = state.records.map(r => {
+            const k = getKey(r);
+            const match = incomingMap.get(k);
+            if (match && match.inspected !== undefined) {
+              return { ...r, inspected: Boolean(match.inspected) };
+            }
+            return r;
+          });
+          const existKeys = new Set(merged.map(getKey));
+          const newItems = incoming.filter(r => !existKeys.has(getKey(r)));
+          finalRecords = [...merged, ...newItems];
+        } else if (state.records.length > 0 && window.BatchPhotoDB && typeof window.BatchPhotoDB.clearAllPhotos === "function") {
+          try { await window.BatchPhotoDB.clearAllPhotos(); } catch {}
+        }
+        state.records = finalRecords;
         state.activeFilters = {};
         localStorage.setItem("tp_batch_meter_bookmarks_v1", JSON.stringify(state.records));
         hideBackgroundPoleLabels();
@@ -3629,7 +3666,9 @@
           const bounds = getBatchRecordsBounds();
           if (bounds && bounds.isValid()) map.fitBounds(bounds, { padding: [50, 50], maxZoom: 18 });
         }
-        showToast(`📂 成功還原 ${state.records.length} 筆電表標記！`);
+        showToast(mode === "merge"
+          ? `📂 已合併匯入批次電表，目前共 ${state.records.length} 筆！`
+          : `📂 成功還原 ${state.records.length} 筆電表標記！`);
       } catch (err) {
         showToast("解析備份檔失敗：" + err.message, "error");
       }

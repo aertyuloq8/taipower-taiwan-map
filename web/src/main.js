@@ -2271,7 +2271,7 @@ window.__appBooted = true;
           const verLink = document.createElement("a");
           verLink.id = "systemVersionLink";
           verLink.href = "javascript:void(0)";
-          verLink.textContent = "系統版本：v2.8.10-tw";
+          verLink.textContent = "系統版本：v2.8.11-tw";
           verLink.style.cssText = "color:#0f766e; font-size:11px; font-weight:700; text-decoration:none; cursor:pointer;";
           verLink.title = "點擊切換至【臺南區處專用地圖】";
           verLink.addEventListener("click", (e) => {
@@ -5493,8 +5493,8 @@ window.__appBooted = true;
         window.__v2DriveResume = null;
         const run = () => {
           if (resume.subType === "batch") {
-            const p = document.getElementById("v2BatchPanel");
-            if (p && !p.classList.contains("is-open")) document.getElementById("v2BatchToggle")?.click();
+            const p = document.getElementById("v2BatchMeterPanel");
+            if (p && !p.classList.contains("is-open")) document.getElementById("v2BatchMeterToggle")?.click();
           } else if (resume.subType === "address") {
             const p = document.getElementById("v2AddressPanel");
             if (p && !p.classList.contains("is-open")) document.getElementById("v2AddressToggle")?.click();
@@ -5679,13 +5679,36 @@ window.__appBooted = true;
           init.send(JSON.stringify(metadata));
         });
       }
-      async function listDriveBackups() {
-        const query = encodeURIComponent("(name contains '巡檢紀錄備份' or name contains '設備地圖備份' or name contains '巡視紀錄') and not (name contains '收藏_' or name contains '批次') and trashed = false");
+      async function listDriveBackups(trashed = false) {
+        const query = encodeURIComponent(
+          "(name contains '巡檢紀錄備份' or name contains '設備地圖備份' or name contains '巡視紀錄' or name contains '批次匯出') " +
+          "and not (name contains '收藏_' or name contains '批次電表') " +
+          "and trashed = " + (trashed ? "true" : "false")
+        );
         const resp = await driveFetch(
           "https://www.googleapis.com/drive/v3/files?q=" + query +
-          "&orderBy=createdTime desc&pageSize=20&fields=files(id,name,size,createdTime,description)"
+          "&orderBy=createdTime desc&pageSize=100&fields=files(id,name,size,createdTime,description)"
         );
         return (await resp.json()).files || [];
+      }
+      async function trashDriveFile(fileId) {
+        await driveFetch("https://www.googleapis.com/drive/v3/files/" + fileId, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ trashed: true }),
+        });
+      }
+      async function untrashDriveFile(fileId) {
+        await driveFetch("https://www.googleapis.com/drive/v3/files/" + fileId, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ trashed: false }),
+        });
+      }
+      async function permanentlyDeleteDriveFile(fileId) {
+        await driveFetch("https://www.googleapis.com/drive/v3/files/" + fileId, {
+          method: "DELETE",
+        });
       }
       async function downloadDriveFile(fileId, onProgress = null) {
         const token = await getDriveAccessToken();
@@ -5736,12 +5759,22 @@ window.__appBooted = true;
           button.textContent = "☁️ 上傳中（" + formatStorageBytes(archive.blob.size) + "）";
           backupProgressUpdate(62, "上傳中（" + formatStorageBytes(archive.blob.size) + "）…");
           const fileName = driveBackupFileName();
+          let cadastreBM = [], addressBM = [];
+          if (window.__bookmarkDB) {
+            try { cadastreBM = await window.__bookmarkDB.loadBookmarks("cadastre") || []; } catch {}
+            try { addressBM = await window.__bookmarkDB.loadBookmarks("address") || []; } catch {}
+          } else {
+            const lsKeys = window.__BOOKMARK_LS_KEYS || { cadastre: "tp_cadastre_bookmarks_v1", address: "tp_address_bookmarks_v1", batch: "tp_batch_meter_bookmarks_v1" };
+            cadastreBM = JSON.parse(localStorage.getItem(lsKeys.cadastre) || "[]");
+            addressBM = JSON.parse(localStorage.getItem(lsKeys.address) || "[]");
+          }
           await uploadZipToDrive(archive.blob, fileName, (pct) => backupProgressUpdate(62 + Math.round(pct * 0.36), "上傳 " + pct + "%…"), "application/zip",
             driveContentDescription([
               `資料夾${state.folders.length}個`,
               `紀錄${state.records.length}筆`,
               `照片${archive.photoCount}張`,
               profileLabel,
+              (cadastreBM.length + addressBM.length > 0) ? `收藏${cadastreBM.length}地籍${addressBM.length}門牌` : "",
               note ? `備註：${note}` : "",
             ]));
           backupProgressUpdate(100, "完成");
@@ -5755,9 +5788,10 @@ window.__appBooted = true;
             formatVersion: BACKUP_FORMAT_VERSION,
             manifestHash: archive.manifestHash,
           });
+          const bmInfo = (cadastreBM.length + addressBM.length > 0) ? "<br>收藏：" + cadastreBM.length + " 筆地籍、" + addressBM.length + " 筆門牌" : "";
           GlobalModal.alert("已備份巡檢紀錄與照片至個人 Google 雲端硬碟：<strong>" + escapeHtml(fileName) + "</strong><br>" +
-            state.records.length + " 筆巡檢紀錄、" + archive.photoCount + " 張照片（" + profileLabel + "，" + formatStorageBytes(archive.blob.size) + "）。<br>" +
-            "其他裝置可在巡檢面板「☁️ 從 Drive 還原」選取此檔。<br><small style='color:#64748b;'>備份檔未加密，請勿放入機密照片。地籍與門牌收藏各有其專屬雲端備份，不受影響。</small>");
+            state.records.length + " 筆巡檢紀錄、" + archive.photoCount + " 張照片（" + profileLabel + "，" + formatStorageBytes(archive.blob.size) + "）。" + bmInfo + "<br>" +
+            "其他裝置可在巡檢面板「☁️ 從 Drive 還原」選取此檔。<br><small style='color:#64748b;'>備份檔未加密，請勿放入機密照片。</small>");
         } catch (error) {
           console.error("Drive 備份失敗：", error);
           if (!/已取消/.test(error.message)) GlobalModal.alert("Drive 備份失敗：" + error.message);
@@ -5789,21 +5823,40 @@ window.__appBooted = true;
         try {
           const files = await listDriveBackups();
           if (!files.length) {
-            GlobalModal.alert("個人雲端硬碟目前沒有「設備地圖備份」或匯出（批次匯出／巡視紀錄）開頭的檔案。");
+            const openTrash = await new Promise(resolve => {
+              GlobalModal.show({
+                title: "查無雲端備份",
+                content: "個人雲端硬碟目前沒有可用的巡檢紀錄或批次匯出備份檔。<br><br><small style='color:#64748b;'>若曾誤刪備份，可至「♻️ 雲端垃圾桶」救回 30 天內的檔案。</small>",
+                type: "confirm",
+                confirmText: "♻️ 查看雲端垃圾桶",
+                cancelText: "關閉",
+                onConfirm: () => resolve(true),
+                onCancel: () => resolve(false),
+              });
+            });
+            if (openTrash) await openInspectionDriveTrash(true);
             return;
           }
           const rows = driveBackupRows(files);
           let downloadOnlyId = "";
+          let openTrashRequested = false;
           window.__v2DriveDownloadOnly = () => {
             const checked = document.querySelector('input[name="driveBackupPick"]:checked');
             downloadOnlyId = checked ? checked.value : "";
+            document.getElementById("gmCancelBtn").click();
+          };
+          window.__v2DriveOpenTrash = () => {
+            openTrashRequested = true;
             document.getElementById("gmCancelBtn").click();
           };
           const pickedId = await new Promise(resolve => {
             GlobalModal.show({
               title: "☁️ 選擇雲端巡檢紀錄備份",
               content: rows + '<div style="margin-top:8px; font-size:12px; color:#64748b;">ZIP 備份可下載並還原；「僅下載檔案」可將任何雲端檔案（ZIP 或 Excel）存到本機。</div>' +
-                '<button type="button" style="margin-top:8px; width:100%; padding:6px 8px; border:1px solid #cbd5e1; border-radius:5px; background:#fff; color:#334155; font-size:12px; cursor:pointer;" onclick="window.__v2DriveDownloadOnly()">⬇️ 僅下載檔案（不還原）</button>',
+                '<div style="display:flex; gap:6px; margin-top:8px;">' +
+                '<button type="button" style="flex:1; padding:6px 8px; border:1px solid #cbd5e1; border-radius:5px; background:#fff; color:#334155; font-size:12px; cursor:pointer;" onclick="window.__v2DriveDownloadOnly()">⬇️ 僅下載檔案</button>' +
+                '<button type="button" style="flex:1; padding:6px 8px; border:1px solid #86efac; border-radius:5px; background:#f0fdf4; color:#166534; font-size:12px; font-weight:700; cursor:pointer;" onclick="window.__v2DriveOpenTrash()">♻️ 查看雲端垃圾桶</button>' +
+                '</div>',
               type: "confirm",
               confirmText: "下載並還原",
               cancelText: "取消",
@@ -5814,6 +5867,10 @@ window.__appBooted = true;
               onCancel: () => resolve(""),
             });
           });
+          if (openTrashRequested) {
+            await openInspectionDriveTrash(true);
+            return;
+          }
           if (!pickedId && !downloadOnlyId) return;
           const picked = files.find((f) => f.id === (downloadOnlyId || pickedId));
           if (downloadOnlyId) {
@@ -5845,15 +5902,18 @@ window.__appBooted = true;
             backupProgressHide();
             const mode = await new Promise(resolve => {
               GlobalModal.show({
-                title: "還原方式",
-                content: "目前已有 <strong>" + state.records.length + "</strong> 筆紀錄。選擇還原方式：",
+                title: "選擇還原方式",
+                content: "目前本機已有 <strong>" + state.records.length + "</strong> 筆巡檢紀錄。請選擇還原方式（點取消不會異動本機資料）：",
                 type: "confirm",
                 confirmText: "合併到現有",
-                cancelText: "完全取代現有",
+                discardText: "完全取代現有",
+                cancelText: "取消",
                 onConfirm: () => resolve("merge"),
-                onCancel: () => resolve("replace"),
+                onDiscard: () => resolve("replace"),
+                onCancel: () => resolve("cancel"),
               });
             });
+            if (mode === "cancel") return;
             if (mode === "merge") {
               backupProgressUpdate(5, "合併備份中…");
               const result = await mergeZipBackup(new File([blob], picked.name, { type: "application/zip" }));
@@ -5892,20 +5952,37 @@ window.__appBooted = true;
         button.textContent = "🗑 讀取雲端備份";
         try {
           backupProgressUpdate(5, "讀取雲端備份清單…");
-          const files = await listDriveBackups();
+          const files = await listDriveBackups(false);
           if (!files.length) {
             backupProgressHide();
-            GlobalModal.alert("個人雲端硬碟目前沒有「設備地圖備份」開頭的檔案。");
+            const openTrash = await new Promise(resolve => {
+              GlobalModal.show({
+                title: "查無雲端備份",
+                content: "個人雲端硬碟目前沒有可刪除的巡檢紀錄備份。<br><br><small style='color:#64748b;'>若想救回誤刪檔案或永久清空，請點擊下方開啟「♻️ 雲端垃圾桶」。</small>",
+                type: "confirm",
+                confirmText: "♻️ 查看雲端垃圾桶",
+                cancelText: "關閉",
+                onConfirm: () => resolve(true),
+                onCancel: () => resolve(false),
+              });
+            });
+            if (openTrash) await openInspectionDriveTrash(true);
             return;
           }
-          backupProgressUpdate(30, "請確認要刪除的備份…");
+          backupProgressUpdate(30, "請確認要移至垃圾桶的備份…");
           const rows = driveBackupRows(files, true);
+          let openTrashRequested = false;
+          window.__v2DriveOpenTrash = () => {
+            openTrashRequested = true;
+            document.getElementById("gmCancelBtn").click();
+          };
           const pickedIds = await new Promise(resolve => {
             GlobalModal.show({
-              title: "🗑 選擇要刪除的雲端巡檢備份",
-              content: rows + '<div style="margin-top:8px; font-size:12px; color:#64748b;">可勾選多個備份一次刪除，刪除後無法從雲端還原，本機資料不受影響。</div>',
+              title: "🗑 選擇要移至垃圾桶的雲端巡檢備份",
+              content: rows + '<div style="margin-top:8px; font-size:12px; color:#64748b;">可勾選多個備份移至雲端垃圾桶（30 天內皆可於本網頁救回，本機資料不受影響）。</div>' +
+                '<button type="button" style="margin-top:8px; width:100%; padding:6px 8px; border:1px solid #86efac; border-radius:5px; background:#f0fdf4; color:#166534; font-size:12px; font-weight:700; cursor:pointer;" onclick="window.__v2DriveOpenTrash()">♻️ 查看雲端垃圾桶（救回誤刪檔案）</button>',
               type: "confirm",
-              confirmText: "刪除",
+              confirmText: "移至垃圾桶",
               cancelText: "取消",
               onConfirm: () => {
                 const checked = [...document.querySelectorAll('input[name="driveBackupPick"]:checked')];
@@ -5914,6 +5991,11 @@ window.__appBooted = true;
               onCancel: () => resolve([]),
             });
           });
+          if (openTrashRequested) {
+            backupProgressHide();
+            await openInspectionDriveTrash(true);
+            return;
+          }
           if (!pickedIds.length) {
             backupProgressHide();
             return;
@@ -5921,19 +6003,19 @@ window.__appBooted = true;
           const pickedList = files.filter((f) => pickedIds.includes(f.id));
           const confirmed = await new Promise(resolve => {
             GlobalModal.confirm(
-              "確定刪除所選的 <strong>" + pickedList.length + "</strong> 個備份？<br>此操作無法復原（本機資料不受影響）。",
+              "確定將所選的 <strong>" + pickedList.length + "</strong> 個備份移至雲端垃圾桶？<br>30 天內皆可於本網頁「♻️ 雲端垃圾桶」救回（本機資料不受影響）。",
               () => resolve(true),
               () => resolve(false)
             );
           });
           if (!confirmed) return;
-          button.textContent = "🗑 刪除中";
+          button.textContent = "🗑 移至垃圾桶中";
           for (let i = 0; i < pickedList.length; i++) {
-            backupProgressUpdate(40 + Math.round((i / Math.max(1, pickedList.length)) * 55), "刪除中 " + (i + 1) + " / " + pickedList.length + "…");
-            await driveFetch("https://www.googleapis.com/drive/v3/files/" + pickedList[i].id, { method: "DELETE" });
+            backupProgressUpdate(40 + Math.round((i / Math.max(1, pickedList.length)) * 55), "移至垃圾桶 " + (i + 1) + " / " + pickedList.length + "…");
+            await trashDriveFile(pickedList[i].id);
           }
           backupProgressUpdate(100, "完成");
-          GlobalModal.alert("已刪除 " + pickedList.length + " 個雲端備份。");
+          GlobalModal.alert("已將 " + pickedList.length + " 個雲端備份移至垃圾桶（30 天內可於網頁內「♻️ 雲端垃圾桶」救回）。");
         } catch (error) {
           console.error("Drive 刪除失敗：", error);
           if (!/已取消/.test(error.message)) GlobalModal.alert("Drive 刪除失敗：" + error.message);
@@ -5942,6 +6024,73 @@ window.__appBooted = true;
           backupProgressHide();
           button.disabled = false;
           button.textContent = originalText;
+        }
+      }
+
+      async function openInspectionDriveTrash(reuseToken = false) {
+        try {
+          if (!reuseToken) await getDriveAccessToken();
+          backupProgressUpdate(10, "讀取雲端垃圾桶…");
+          const trashFiles = await listDriveBackups(true);
+          backupProgressHide();
+          if (!trashFiles.length) {
+            GlobalModal.alert("雲端垃圾桶目前沒有巡檢紀錄備份檔。");
+            return;
+          }
+          const rows = driveBackupRows(trashFiles, true);
+          const result = await new Promise(resolve => {
+            GlobalModal.show({
+              title: "♻️ 雲端垃圾桶（巡檢紀錄備份）",
+              content: rows + '<div style="margin-top:8px; font-size:12px; color:#64748b;">垃圾桶檔案由 Google 保留 30 天。勾選檔案可一鍵救回雲端清單，或選擇永久刪除。</div>',
+              type: "confirm",
+              confirmText: "♻️ 救回至雲端",
+              discardText: "🗑️ 永久刪除",
+              cancelText: "關閉",
+              onConfirm: () => {
+                const checked = [...document.querySelectorAll('input[name="driveBackupPick"]:checked')];
+                resolve({ action: "restore", ids: checked.map(c => c.value) });
+              },
+              onDiscard: () => {
+                const checked = [...document.querySelectorAll('input[name="driveBackupPick"]:checked')];
+                resolve({ action: "purge", ids: checked.map(c => c.value) });
+              },
+              onCancel: () => resolve({ action: "cancel", ids: [] }),
+            });
+          });
+          if (result.action === "cancel") return;
+          if (!result.ids.length) {
+            GlobalModal.alert("未勾選任何檔案。");
+            return;
+          }
+          if (result.action === "restore") {
+            let restored = 0;
+            for (const id of result.ids) {
+              await untrashDriveFile(id);
+              restored++;
+            }
+            GlobalModal.alert("已救回 <strong>" + restored + "</strong> 個備份檔至雲端！<br>您現在可在「☁️ 從 Drive 還原」重新選取。");
+          } else if (result.action === "purge") {
+            const confirmed = await new Promise(resolve => {
+              GlobalModal.confirm(
+                "確定永久刪除所選的 <strong>" + result.ids.length + "</strong> 個檔案？<br>永久刪除後將無法再復原！",
+                () => resolve(true),
+                () => resolve(false)
+              );
+            });
+            if (!confirmed) return;
+            let purged = 0;
+            for (const id of result.ids) {
+              await permanentlyDeleteDriveFile(id);
+              purged++;
+            }
+            GlobalModal.alert("已永久刪除 <strong>" + purged + "</strong> 個雲端備份。");
+          }
+        } catch (err) {
+          console.error("雲端垃圾桶操作失敗：", err);
+          if (!/已取消/.test(err.message)) GlobalModal.alert("雲端垃圾桶操作失敗：" + err.message);
+        } finally {
+          backupProgressHide();
+          if (!reuseToken) clearDriveAccessToken();
         }
       }
 
@@ -6013,6 +6162,29 @@ window.__appBooted = true;
           if (action === "delete") return document.getElementById("batchDriveDeleteBtn");
         }
         return null;
+      }
+
+      function filterBookmarkDriveFiles(allFiles, type) {
+        const list = Array.isArray(allFiles) ? allFiles : [];
+        if (type === "batch") {
+          return list.filter(f =>
+            /批次電表|設備地圖收藏_批次電表|batch/i.test(f.name) &&
+            !/^批次匯出|巡檢紀錄|設備地圖備份|巡視紀錄|地籍|cadastre|門牌|address/i.test(f.name)
+          );
+        }
+        if (type === "address") {
+          return list.filter(f =>
+            /門牌收藏|設備地圖收藏_門牌|門牌|地址|address/i.test(f.name) &&
+            !/地籍|cadastre|批次電表|批次匯出|巡檢紀錄|設備地圖備份|巡視紀錄/i.test(f.name)
+          );
+        }
+        if (type === "cadastre") {
+          return list.filter(f =>
+            /地籍收藏|設備地圖收藏_地籍|地籍|cadastre/i.test(f.name) &&
+            !/門牌|address|批次電表|批次匯出|巡檢紀錄|設備地圖備份|巡視紀錄/i.test(f.name)
+          );
+        }
+        return list.filter(f => f.name && f.name.includes(type));
       }
 
       const bookmarkDrive = {
@@ -6095,13 +6267,23 @@ window.__appBooted = true;
                   photoCount = validPhotos.length;
                   await ensureJSZip();
                   const zip = new JSZip();
-                  zip.file("records.json", JSON.stringify(bookmarks, null, 2));
+                  zip.file("records.json", JSON.stringify(bookmarks, null, 2), { compression: "DEFLATE", compressionOptions: { level: 6 } });
                   const pFolder = zip.folder("photos");
                   validPhotos.forEach(p => {
-                    pFolder.file(p.id + ".jpg", p.blob);
-                    zip.file("meta_" + p.id + ".json", JSON.stringify({ ...(p.meta || {}), createdAt: p.createdAt || p.meta?.createdAt || Date.now(), timeStr: p.timeStr || p.meta?.timeStr || "" }));
+                    pFolder.file(p.id + ".jpg", p.blob, { compression: "STORE" });
+                    zip.file(
+                      "meta_" + p.id + ".json",
+                      JSON.stringify({
+                        ...(p.meta || {}),
+                        width: Number(p.width) || 0,
+                        height: Number(p.height) || 0,
+                        createdAt: p.createdAt || p.meta?.createdAt || Date.now(),
+                        timeStr: p.timeStr || p.meta?.timeStr || ""
+                      }),
+                      { compression: "DEFLATE", compressionOptions: { level: 6 } }
+                    );
                   });
-                  blob = await zip.generateAsync({ type: "blob" });
+                  blob = await zip.generateAsync({ type: "blob", compression: "DEFLATE", compressionOptions: { level: 6 } });
                   fileName = `${cfg.prefix}${timeStr}_${bookmarks.length}只_${photoCount}照.zip`;
                   mimeType = "application/zip";
                 }
@@ -6147,36 +6329,24 @@ window.__appBooted = true;
             const query = encodeURIComponent("((name contains '.json') or (name contains '.zip')) and trashed = false");
             const resp = await driveFetch(
               "https://www.googleapis.com/drive/v3/files?q=" + query +
-              "&orderBy=createdTime desc&pageSize=50&fields=files(id,name,size,createdTime,description)"
+              "&orderBy=createdTime desc&pageSize=100&fields=files(id,name,size,createdTime,description)"
             );
             const allFiles = (await resp.json()).files || [];
-
-            if (!allFiles.length) {
-              GlobalModal.alert(`個人 Google 雲端硬碟中沒有找到任何 JSON 備份檔。`);
-              return;
-            }
-
-            // 依模組在前端進行安全精準匹配
-            let files = [];
-            if (type === "batch") {
-              files = allFiles.filter(f => /批次|電表|batch/i.test(f.name));
-              // 若無完全符合批次關鍵字的檔案，但有包含「收藏」或「備份」的 JSON 檔，放寬顯示供使用者選擇
-              if (!files.length) {
-                files = allFiles.filter(f => !/地籍|cadastre/i.test(f.name));
-              }
-            } else if (type === "address") {
-              files = allFiles.filter(f => /門牌|地址|address/i.test(f.name));
-              if (!files.length) {
-                files = allFiles.filter(f => !/地籍|cadastre/i.test(f.name));
-              }
-            } else if (type === "cadastre") {
-              files = allFiles.filter(f => /地籍|cadastre/i.test(f.name));
-            } else {
-              files = allFiles;
-            }
+            const files = filterBookmarkDriveFiles(allFiles, type);
 
             if (!files.length) {
-              GlobalModal.alert(`個人 Google 雲端硬碟目前沒有「${cfg.label}」專屬備份檔。<br><small style="color:#64748b;">（檔名需包含「${type === "batch" ? "批次」或「電表" : (type === "address" ? "門牌」或「地址" : "地籍")}」）</small>`);
+              const openTrash = await new Promise(resolve => {
+                GlobalModal.show({
+                  title: `查無雲端「${cfg.label}」備份`,
+                  content: `個人 Google 雲端硬碟目前沒有「${cfg.label}」專屬備份檔。<br><small style="color:#64748b;">若曾誤刪備份，可至「♻️ 雲端垃圾桶」救回 30 天內的檔案。</small>`,
+                  type: "confirm",
+                  confirmText: "♻️ 查看雲端垃圾桶",
+                  cancelText: "關閉",
+                  onConfirm: () => resolve(true),
+                  onCancel: () => resolve(false),
+                });
+              });
+              if (openTrash) await bookmarkDrive.openTrash(type, true);
               return;
             }
 
@@ -6208,10 +6378,16 @@ window.__appBooted = true;
                 '</span></label>';
             }).join("");
 
+            let openTrashRequested = false;
+            window.__v2BmDriveOpenTrash = () => {
+              openTrashRequested = true;
+              document.getElementById("gmCancelBtn").click();
+            };
             const pickedId = await new Promise(resolve => {
               GlobalModal.show({
                 title: `☁️ 選擇雲端「${cfg.label}」備份`,
-                content: `<div style="font-size:13px; color:#334155; margin-bottom:8px;">本機目前已有 <strong>${currentBookmarks.length}</strong> 筆「${cfg.label}」。請選擇要還原的檔案：</div>` + fileRows,
+                content: `<div style="font-size:13px; color:#334155; margin-bottom:8px;">本機目前已有 <strong>${currentBookmarks.length}</strong> 筆「${cfg.label}」。請選擇要還原的檔案：</div>` + fileRows +
+                  '<button type="button" style="margin-top:8px; width:100%; padding:6px 8px; border:1px solid #86efac; border-radius:5px; background:#f0fdf4; color:#166534; font-size:12px; font-weight:700; cursor:pointer;" onclick="window.__v2BmDriveOpenTrash()">♻️ 查看雲端垃圾桶</button>',
                 type: "confirm",
                 confirmText: "下載並還原",
                 cancelText: "取消",
@@ -6223,6 +6399,10 @@ window.__appBooted = true;
               });
             });
 
+            if (openTrashRequested) {
+              await bookmarkDrive.openTrash(type, true);
+              return;
+            }
             if (!pickedId) return;
 
             if (button) button.textContent = "⬇️ 下載中…";
@@ -6262,8 +6442,8 @@ window.__appBooted = true;
                       custNo: meta.custNo || "",
                       type: pType || "meter",
                       blob: pBlob,
-                      width: 1600,
-                      height: 1200,
+                      width: Number(meta.width) || 1600,
+                      height: Number(meta.height) || 1200,
                       size: pBlob.size,
                       createdAt: Number(meta.createdAt) || Date.now(),
                       timeStr: meta.timeStr || "",
@@ -6307,15 +6487,18 @@ window.__appBooted = true;
               const mode = await new Promise(resolve => {
                 GlobalModal.show({
                   title: "選擇還原方式",
-                  content: `雲端備份有 <strong>${downloaded.length}</strong> 筆，本機目前已有 <strong>${currentBookmarks.length}</strong> 筆「${cfg.label}」。選擇還原方式：`,
+                  content: `雲端備份有 <strong>${downloaded.length}</strong> 筆，本機目前已有 <strong>${currentBookmarks.length}</strong> 筆「${cfg.label}」。請選擇還原方式（點取消不會異動本機資料）：`,
                   type: "confirm",
                   confirmText: "合併到現有",
-                  cancelText: "完全取代覆蓋",
+                  discardText: "完全取代覆蓋",
+                  cancelText: "取消",
                   onConfirm: () => resolve("merge"),
-                  onCancel: () => resolve("replace"),
+                  onDiscard: () => resolve("replace"),
+                  onCancel: () => resolve("cancel"),
                 });
               });
 
+              if (mode === "cancel") return;
               if (mode === "replace") {
                 mergedBookmarks = downloaded;
                 bookmarkAdded = downloaded.length;
@@ -6406,30 +6589,31 @@ window.__appBooted = true;
             const query = encodeURIComponent("((name contains '.json') or (name contains '.zip')) and trashed = false");
             const resp = await driveFetch(
               "https://www.googleapis.com/drive/v3/files?q=" + query +
-              "&orderBy=createdTime desc&pageSize=50&fields=files(id,name,size,createdTime,description)"
+              "&orderBy=createdTime desc&pageSize=100&fields=files(id,name,size,createdTime,description)"
             );
             const allFiles = (await resp.json()).files || [];
-
-            let files = [];
-            if (type === "batch") {
-              files = allFiles.filter(f => /批次|電表|batch/i.test(f.name));
-            } else if (type === "address") {
-              files = allFiles.filter(f => /門牌|地址|address/i.test(f.name));
-            } else if (type === "cadastre") {
-              files = allFiles.filter(f => /地籍|cadastre/i.test(f.name));
-            } else {
-              files = allFiles;
-            }
+            const files = filterBookmarkDriveFiles(allFiles, type);
 
             if (!files.length) {
-              GlobalModal.alert(`個人 Google 雲端硬碟目前沒有「${cfg.label}」專屬備份檔。`);
+              const openTrash = await new Promise(resolve => {
+                GlobalModal.show({
+                  title: `查無雲端「${cfg.label}」備份`,
+                  content: `個人 Google 雲端硬碟目前沒有可刪除的「${cfg.label}」備份檔。<br><small style="color:#64748b;">若想救回誤刪檔案或永久清空，可查看「♻️ 雲端垃圾桶」。</small>`,
+                  type: "confirm",
+                  confirmText: "♻️ 查看雲端垃圾桶",
+                  cancelText: "關閉",
+                  onConfirm: () => resolve(true),
+                  onCancel: () => resolve(false),
+                });
+              });
+              if (openTrash) await bookmarkDrive.openTrash(type, true);
               return;
             }
 
             const rows = files.map((f) => {
               const isShareFile = f.name.startsWith("[分享]");
               const shareBadge = isShareFile
-                ? '<span style="background:#fee2e2;color:#991b1b;border:1px solid #fca5a5;padding:1px 5px;border-radius:4px;font-size:10px;font-weight:700;margin-right:4px;">🔗 分享網址 (刪除即作廢)</span>'
+                ? '<span style="background:#fee2e2;color:#991b1b;border:1px solid #fca5a5;padding:1px 5px;border-radius:4px;font-size:10px;font-weight:700;margin-right:4px;">🔗 分享網址 (移至垃圾桶即失效)</span>'
                 : '<span style="background:#f0fdf4;color:#166534;border:1px solid #bbf7d0;padding:1px 5px;border-radius:4px;font-size:10px;font-weight:700;margin-right:4px;">💾 備份檔</span>';
               const desc = f.description ? `<br><span style="color:#0f766e;font-size:11px;">📋 ${escapeHtml(f.description)}</span>` : "";
               return '<label style="display:block; padding:8px 4px; border-bottom:1px solid #e2e8f0; cursor:pointer;">' +
@@ -6442,12 +6626,18 @@ window.__appBooted = true;
                 '</span></label>';
             }).join("");
 
+            let openTrashRequested = false;
+            window.__v2BmDriveOpenTrash = () => {
+              openTrashRequested = true;
+              document.getElementById("gmCancelBtn").click();
+            };
             const pickedIds = await new Promise(resolve => {
               GlobalModal.show({
-                title: `🗑 選擇要刪除的雲端「${cfg.label}」備份`,
-                content: rows + `<div style="margin-top:8px; font-size:12px; color:#64748b;">可勾選多個備份一次刪除。刪除後無法自雲端還原，本機「${cfg.label}」不受任何影響。</div>`,
+                title: `🗑 選擇要移至垃圾桶的「${cfg.label}」備份`,
+                content: rows + `<div style="margin-top:8px; font-size:12px; color:#64748b;">可勾選多個備份移至雲端垃圾桶（30 天內皆可於本網頁救回，本機「${cfg.label}」不受任何影響）。</div>` +
+                  '<button type="button" style="margin-top:8px; width:100%; padding:6px 8px; border:1px solid #86efac; border-radius:5px; background:#f0fdf4; color:#166534; font-size:12px; font-weight:700; cursor:pointer;" onclick="window.__v2BmDriveOpenTrash()">♻️ 查看雲端垃圾桶（救回誤刪檔案）</button>',
                 type: "confirm",
-                confirmText: "刪除所選備份",
+                confirmText: "移至垃圾桶",
                 cancelText: "取消",
                 onConfirm: () => {
                   const checked = [...document.querySelectorAll('input[name="bookmarkDriveDeletePick"]:checked')];
@@ -6457,11 +6647,15 @@ window.__appBooted = true;
               });
             });
 
+            if (openTrashRequested) {
+              await bookmarkDrive.openTrash(type, true);
+              return;
+            }
             if (!pickedIds.length) return;
 
             const confirmed = await new Promise(resolve => {
               GlobalModal.confirm(
-                `確定刪除所選的 <strong>${pickedIds.length}</strong> 個「${cfg.label}」雲端備份？<br>此操作無法復原（本機資料不受影響）。`,
+                `確定將所選的 <strong>${pickedIds.length}</strong> 個「${cfg.label}」雲端備份移至垃圾桶？<br>30 天內皆可於本網頁「♻️ 雲端垃圾桶」救回（本機資料不受影響）。`,
                 () => resolve(true),
                 () => resolve(false)
               );
@@ -6471,11 +6665,11 @@ window.__appBooted = true;
             let deleted = 0;
             for (const id of pickedIds) {
               try {
-                await driveFetch("https://www.googleapis.com/drive/v3/files/" + id, { method: "DELETE" });
+                await trashDriveFile(id);
                 deleted++;
               } catch {}
             }
-            GlobalModal.alert(`已成功刪除 <strong>${deleted}</strong> 個雲端「${cfg.label}」備份。`);
+            GlobalModal.alert(`已將 <strong>${deleted}</strong> 個雲端「${cfg.label}」備份移至垃圾桶（30 天內可於網頁內救回）。`);
           } catch (e) {
             console.error(`${cfg.label} 刪除失敗：`, e);
             if (!e.message.includes("已取消")) {
@@ -6484,6 +6678,92 @@ window.__appBooted = true;
           } finally {
             clearDriveAccessToken();
             if (button) { button.disabled = false; button.textContent = originalText; }
+          }
+        },
+
+        async openTrash(type, reuseToken = false) {
+          const cfg = getBookmarkModuleConfig(type);
+          try {
+            if (!reuseToken) await getDriveAccessToken();
+            const query = encodeURIComponent("((name contains '.json') or (name contains '.zip')) and trashed = true");
+            const resp = await driveFetch(
+              "https://www.googleapis.com/drive/v3/files?q=" + query +
+              "&orderBy=createdTime desc&pageSize=100&fields=files(id,name,size,createdTime,description)"
+            );
+            const allFiles = (await resp.json()).files || [];
+            const files = filterBookmarkDriveFiles(allFiles, type);
+            if (!files.length) {
+              GlobalModal.alert(`雲端垃圾桶目前沒有「${cfg.label}」備份檔。`);
+              return;
+            }
+            const rows = files.map((f) => {
+              const desc = f.description ? `<br><span style="color:#0f766e;font-size:11px;">📋 ${escapeHtml(f.description)}</span>` : "";
+              return '<label style="display:block; padding:8px 4px; border-bottom:1px solid #e2e8f0; cursor:pointer;">' +
+                '<input type="checkbox" name="bookmarkDriveTrashPick" value="' + f.id + '"> ' +
+                '<strong>' + escapeHtml(f.name) + '</strong><br>' +
+                '<span style="font-size:12px; color:#64748b; margin-left:20px;">' +
+                (f.createdTime ? new Date(f.createdTime).toLocaleString("zh-TW") : "") +
+                (f.size ? " · " + formatStorageBytes(Number(f.size)) : "") + desc +
+                '</span></label>';
+            }).join("");
+            const result = await new Promise(resolve => {
+              GlobalModal.show({
+                title: `♻️ 雲端垃圾桶（${cfg.label}）`,
+                content: rows + '<div style="margin-top:8px; font-size:12px; color:#64748b;">垃圾桶檔案保留 30 天。勾選檔案可一鍵救回雲端清單，或選擇永久刪除。</div>',
+                type: "confirm",
+                confirmText: "♻️ 救回至雲端",
+                discardText: "🗑️ 永久刪除",
+                cancelText: "關閉",
+                onConfirm: () => {
+                  const checked = [...document.querySelectorAll('input[name="bookmarkDriveTrashPick"]:checked')];
+                  resolve({ action: "restore", ids: checked.map(c => c.value) });
+                },
+                onDiscard: () => {
+                  const checked = [...document.querySelectorAll('input[name="bookmarkDriveTrashPick"]:checked')];
+                  resolve({ action: "purge", ids: checked.map(c => c.value) });
+                },
+                onCancel: () => resolve({ action: "cancel", ids: [] }),
+              });
+            });
+            if (result.action === "cancel") return;
+            if (!result.ids.length) {
+              GlobalModal.alert("未勾選任何檔案。");
+              return;
+            }
+            if (result.action === "restore") {
+              let restored = 0;
+              for (const id of result.ids) {
+                try {
+                  await untrashDriveFile(id);
+                  restored++;
+                } catch {}
+              }
+              GlobalModal.alert(`已救回 <strong>${restored}</strong> 個「${cfg.label}」備份檔至雲端！<br>您現在可在「☁️ 雲端還原」重新選取。`);
+            } else if (result.action === "purge") {
+              const confirmed = await new Promise(resolve => {
+                GlobalModal.confirm(
+                  `確定永久刪除所選的 <strong>${result.ids.length}</strong> 個「${cfg.label}」檔案？<br>永久刪除後將無法再復原！`,
+                  () => resolve(true),
+                  () => resolve(false)
+                );
+              });
+              if (!confirmed) return;
+              let purged = 0;
+              for (const id of result.ids) {
+                try {
+                  await permanentlyDeleteDriveFile(id);
+                  purged++;
+                } catch {}
+              }
+              GlobalModal.alert(`已永久刪除 <strong>${purged}</strong> 個「${cfg.label}」雲端備份。`);
+            }
+          } catch (e) {
+            console.error(`${cfg.label} 雲端垃圾桶操作失敗：`, e);
+            if (!e.message.includes("已取消")) {
+              GlobalModal.alert(`「${cfg.label}」雲端垃圾桶操作失敗：${e.message}`);
+            }
+          } finally {
+            if (!reuseToken) clearDriveAccessToken();
           }
         },
 
