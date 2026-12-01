@@ -111,26 +111,15 @@
     return lines;
   }
 
-  // 壓縮圖片並壓製現場防偽浮水印（自動依畫寬折行，確保長地址與經緯度完整顯示不裁切）
-  async function compressAndWatermark(fileOrBlob, meta = {}) {
-    const img = await loadImage(fileOrBlob);
-    const maxSide = 1600; // 存檔與報表輸出之高畫質尺寸 (足供 13x18cm 巨幅列印)
-    const srcW = img.naturalWidth || img.width;
-    const srcH = img.naturalHeight || img.height;
+  function normalizeWatermarkMode(mode) {
+    return (mode === "extend" || mode === "off" || mode === "overlay") ? mode : "overlay";
+  }
 
-    const scale = Math.min(1, maxSide / Math.max(srcW, srcH));
-    const targetW = Math.max(1, Math.round(srcW * scale));
-    const targetH = Math.max(1, Math.round(srcH * scale));
+  function isBatchPhotoClean(photo) {
+    return Boolean(photo && (photo.watermarked === false || photo.meta?.watermarked === false));
+  }
 
-    const canvas = document.createElement("canvas");
-    canvas.width = targetW;
-    canvas.height = targetH;
-    const ctx = canvas.getContext("2d");
-
-    // 繪製原始影像
-    ctx.drawImage(img, 0, 0, targetW, targetH);
-
-    // 浮水印參數設定（電號統一套用 '-' 分段格式，地址與「圖號 / 設備 / GPS」分開獨立成行）
+  function buildWatermarkLayout(ctx, targetW, meta = {}) {
     const formattedCust = formatCustNo(meta.custNo);
     const custNoText = formattedCust ? `電號: ${formattedCust}` : "";
     const timeText = meta.timeStr || formatNowTime();
@@ -139,7 +128,6 @@
     const poleText = meta.pole ? `設備: ${meta.pole}` : "";
     const gpsText = meta.gps ? `GPS: ${meta.gps}` : "";
 
-    // 依照畫布大小自適應字體尺寸與安全邊距
     const fontSize = Math.max(13, Math.round(targetW * 0.022));
     const subFontSize = Math.max(12, Math.round(fontSize * 0.88));
     const lineHeight1 = Math.round(fontSize * 1.38);
@@ -159,35 +147,66 @@
     const lines2 = [...addrLines, ...equipLines];
 
     const boxH = padding * 2 + lines1.length * lineHeight1 + lines2.length * lineHeight2;
-    const boxTop = Math.max(0, targetH - boxH);
+    return {
+      timeText,
+      font1,
+      font2,
+      lineHeight1,
+      lineHeight2,
+      padding,
+      lines1,
+      lines2,
+      boxH
+    };
+  }
 
-    // 半透明黑底遮罩
-    ctx.fillStyle = "rgba(0, 0, 0, 0.68)";
-    ctx.fillRect(0, boxTop, targetW, targetH - boxTop);
+  function drawWatermarkBar(ctx, targetW, baseImgH, mode, layout) {
+    const isExtend = mode === "extend";
+    const boxTop = isExtend ? baseImgH : Math.max(0, baseImgH - layout.boxH);
+    const barHeight = isExtend ? layout.boxH : Math.max(0, baseImgH - boxTop);
 
-    // 醒目黃色標示線
+    ctx.fillStyle = isExtend ? "#0f172a" : "rgba(0, 0, 0, 0.68)";
+    ctx.fillRect(0, boxTop, targetW, barHeight);
+
     ctx.fillStyle = "#eab308";
     ctx.fillRect(0, boxTop, targetW, 3);
 
-    // 繪製逐行文字
     ctx.textBaseline = "middle";
-    let curY = boxTop + padding;
+    let curY = boxTop + layout.padding;
 
-    ctx.font = font1;
+    ctx.font = layout.font1;
     ctx.fillStyle = "#ffffff";
-    lines1.forEach((line) => {
-      ctx.fillText(line, padding, curY + lineHeight1 * 0.5);
-      curY += lineHeight1;
+    layout.lines1.forEach((line) => {
+      ctx.fillText(line, layout.padding, curY + layout.lineHeight1 * 0.5);
+      curY += layout.lineHeight1;
     });
 
-    ctx.font = font2;
+    ctx.font = layout.font2;
     ctx.fillStyle = "#f3f4f6";
-    lines2.forEach((line) => {
-      ctx.fillText(line, padding, curY + lineHeight2 * 0.5);
-      curY += lineHeight2;
+    layout.lines2.forEach((line) => {
+      ctx.fillText(line, layout.padding, curY + layout.lineHeight2 * 0.5);
+      curY += layout.lineHeight2;
     });
+  }
 
-    // 轉換為 JPEG Blob (品質 0.85，兼顧清晰度與輕量)
+  // 拍照當下僅壓縮儲存乾淨原圖（1600px），時間/GPS/設備資訊鎖定於 meta
+  async function compressCleanPhoto(fileOrBlob, meta = {}) {
+    const img = await loadImage(fileOrBlob);
+    const maxSide = 1600;
+    const srcW = img.naturalWidth || img.width;
+    const srcH = img.naturalHeight || img.height;
+
+    const scale = Math.min(1, maxSide / Math.max(srcW, srcH));
+    const targetW = Math.max(1, Math.round(srcW * scale));
+    const targetH = Math.max(1, Math.round(srcH * scale));
+
+    const canvas = document.createElement("canvas");
+    canvas.width = targetW;
+    canvas.height = targetH;
+    const ctx = canvas.getContext("2d");
+    ctx.drawImage(img, 0, 0, targetW, targetH);
+
+    const timeText = meta.timeStr || formatNowTime();
     const blob = await new Promise((res) => {
       canvas.toBlob((b) => res(b), "image/jpeg", 0.85);
     });
@@ -198,6 +217,116 @@
       height: targetH,
       size: blob.size,
       timeStr: timeText
+    };
+  }
+
+  // 壓縮圖片並壓製現場防偽浮水印（保留相容介面）
+  async function compressAndWatermark(fileOrBlob, meta = {}) {
+    const img = await loadImage(fileOrBlob);
+    const maxSide = 1600;
+    const srcW = img.naturalWidth || img.width;
+    const srcH = img.naturalHeight || img.height;
+
+    const scale = Math.min(1, maxSide / Math.max(srcW, srcH));
+    const targetW = Math.max(1, Math.round(srcW * scale));
+    const targetH = Math.max(1, Math.round(srcH * scale));
+
+    const canvas = document.createElement("canvas");
+    canvas.width = targetW;
+    canvas.height = targetH;
+    const ctx = canvas.getContext("2d");
+    ctx.drawImage(img, 0, 0, targetW, targetH);
+
+    const layout = buildWatermarkLayout(ctx, targetW, meta);
+    drawWatermarkBar(ctx, targetW, targetH, "overlay", layout);
+
+    const blob = await new Promise((res) => {
+      canvas.toBlob((b) => res(b), "image/jpeg", 0.85);
+    });
+
+    return {
+      blob,
+      width: targetW,
+      height: targetH,
+      size: blob.size,
+      timeStr: layout.timeText
+    };
+  }
+
+  // 單次輸出動態旋轉＋浮水印合成：先轉乾淨底圖，再正向水平壓字；舊版已燒錄照片自動跳過壓字
+  async function renderBatchPhotoVariant(photo, options = {}) {
+    if (!photo || !photo.blob) return null;
+    const mode = normalizeWatermarkMode(options.watermarkMode ?? "overlay");
+    const targetOrientation = options.targetOrientation || null;
+    const shouldWatermark = (mode === "overlay" || mode === "extend") && isBatchPhotoClean(photo);
+    const recMeta = options.recordMeta || {};
+    const pMeta = photo.meta || {};
+    const mergedMeta = {
+      custNo: pMeta.custNo ?? photo.custNo ?? recMeta.custNo ?? "",
+      addr: pMeta.addr ?? recMeta.addr ?? "",
+      code: pMeta.code ?? recMeta.code ?? "",
+      pole: pMeta.pole ?? recMeta.pole ?? "",
+      gps: pMeta.gps ?? "",
+      timeStr: photo.timeStr || pMeta.timeStr || ""
+    };
+
+    const img = await loadImage(photo.blob);
+    const srcW = img.naturalWidth || img.width || Number(photo.width) || 0;
+    const srcH = img.naturalHeight || img.height || Number(photo.height) || 0;
+    if (!srcW || !srcH) {
+      return { blob: photo.blob, width: 0, height: 0, rotated: false, watermarked: false };
+    }
+
+    const needsRotate = targetOrientation === "portrait"
+      ? (srcW > srcH)
+      : (targetOrientation === "landscape" ? (srcH > srcW) : false);
+
+    if (!needsRotate && !shouldWatermark) {
+      return { blob: photo.blob, width: srcW, height: srcH, rotated: false, watermarked: false };
+    }
+
+    const imgW = needsRotate ? srcH : srcW;
+    const imgH = needsRotate ? srcW : srcH;
+
+    let layout = null;
+    let totalH = imgH;
+    if (shouldWatermark) {
+      const measureCanvas = document.createElement("canvas");
+      const measureCtx = measureCanvas.getContext("2d");
+      layout = buildWatermarkLayout(measureCtx, imgW, mergedMeta);
+      if (mode === "extend") {
+        totalH = imgH + layout.boxH;
+      }
+    }
+
+    const canvas = document.createElement("canvas");
+    canvas.width = imgW;
+    canvas.height = totalH;
+    const ctx = canvas.getContext("2d");
+
+    if (needsRotate) {
+      ctx.save();
+      ctx.translate(srcH, 0);
+      ctx.rotate(Math.PI / 2);
+      ctx.drawImage(img, 0, 0, srcW, srcH);
+      ctx.restore();
+    } else {
+      ctx.drawImage(img, 0, 0, srcW, srcH);
+    }
+
+    if (shouldWatermark && layout) {
+      drawWatermarkBar(ctx, imgW, imgH, mode, layout);
+    }
+
+    const blob = await new Promise((res) => {
+      canvas.toBlob((b) => res(b || photo.blob), "image/jpeg", 0.88);
+    });
+    return {
+      blob,
+      width: canvas.width,
+      height: canvas.height,
+      rotated: needsRotate,
+      watermarked: shouldWatermark
     };
   }
 
@@ -225,8 +354,10 @@
   const BatchPhotoDB = {
     sortPhotos: sortBatchPhotos,
     resolveUid: resolveBatchPhotoUid,
+    isPhotoClean: isBatchPhotoClean,
+    renderPhotoVariant: renderBatchPhotoVariant,
 
-    // 儲存照片 (相容舊版 "meter"/"scene" 並支援多張拍照自動編號)
+    // 儲存照片 (相容舊版 "meter"/"scene" 並支援多張拍照自動編號；預設乾淨留底、輸出動態合成浮水印)
     async savePhoto(uid, custNo, type, fileOrBlob, meta = {}) {
       if (!uid) throw new Error("缺少唯一識別碼 (UID)");
       const rawType = String(type || "auto").trim();
@@ -237,8 +368,8 @@
       const createdAt = Number(meta.createdAt) || Date.now();
 
       const { skipAutoRefresh, ...cleanMeta } = meta || {};
-      const mergedMeta = { ...cleanMeta, uid, custNo, type: slotKey, createdAt };
-      const processed = await compressAndWatermark(fileOrBlob, mergedMeta);
+      const mergedMeta = { ...cleanMeta, uid, custNo, type: slotKey, createdAt, watermarked: false };
+      const processed = await compressCleanPhoto(fileOrBlob, mergedMeta);
       mergedMeta.timeStr = processed.timeStr;
 
       const record = {
@@ -252,6 +383,7 @@
         size: processed.size,
         createdAt,
         timeStr: processed.timeStr,
+        watermarked: false,
         meta: mergedMeta
       };
 
@@ -1012,6 +1144,7 @@
 
   // 模組狀態
   const A4_AUTO_ROTATE_LS_KEY = "tp_batch_a4_auto_rotate_v1";
+  const BATCH_WATERMARK_MODE_LS_KEY = "tp_batch_watermark_mode_v1";
   const state = {
     records: [],
     layerGroup: null,
@@ -1021,6 +1154,12 @@
     activeFilters: {},      // 當前多條件篩選狀態: { [colKey]: Set([selectedValues]) }
     hideInspected: true,    // 是否隱藏已跑/已巡檢點位 (符合現場巡檢跑過隱藏之直覺體驗)
     a4AutoRotate: (() => { try { return localStorage.getItem(A4_AUTO_ROTATE_LS_KEY) === "1"; } catch { return false; } })(),
+    watermarkMode: (() => {
+      try {
+        const v = localStorage.getItem(BATCH_WATERMARK_MODE_LS_KEY);
+        return (v === "extend" || v === "off" || v === "overlay") ? v : "overlay";
+      } catch { return "overlay"; }
+    })(),
     isReadOnlyShare: false, // 是否處於唯讀現場巡查分享模式 (他人僅能檢視、導航與標記隱藏，無法刪除)
     shareHash: "",          // 當前載入之分享雜湊標識
   };
@@ -1129,14 +1268,20 @@
     controls.exportZipBtn = document.getElementById("batchExportZipBtn");
     controls.a4AutoRotateWrap = document.getElementById("batchA4AutoRotateWrap");
     controls.a4AutoRotateChk = document.getElementById("batchA4AutoRotateChk");
+    controls.watermarkModeWrap = document.getElementById("batchWatermarkModeWrap");
+    controls.watermarkModeBtns = controls.watermarkModeWrap
+      ? Array.from(controls.watermarkModeWrap.querySelectorAll(".batch-wm-mode-btn"))
+      : [];
     if (controls.a4AutoRotateChk) {
       controls.a4AutoRotateChk.checked = Boolean(state.a4AutoRotate);
       controls.a4AutoRotateWrap?.classList.toggle("is-checked", Boolean(state.a4AutoRotate));
     }
+    updateWatermarkModeUI();
     if (state.isReadOnlyShare) {
       if (controls.a4ReportBtn) controls.a4ReportBtn.style.display = "none";
       if (controls.exportZipBtn) controls.exportZipBtn.style.display = "none";
       if (controls.a4AutoRotateWrap) controls.a4AutoRotateWrap.style.display = "none";
+      if (controls.watermarkModeWrap) controls.watermarkModeWrap.style.display = "none";
     }
     controls.downloadJsonBtn = document.getElementById("batchDownloadJsonBtn");
     controls.restoreJsonBtn = document.getElementById("batchRestoreJsonBtn");
@@ -2644,7 +2789,24 @@
 
   const _batchThumbUrlsByUid = new Map();
   let _lightboxPreviewUrl = null;
-  let _lightboxState = { list: [], idx: 0 };
+  let _lightboxRenderSeq = 0;
+  let _lightboxState = { list: [], idx: 0, record: null };
+
+  function normalizeWatermarkMode(mode) {
+    return (mode === "extend" || mode === "off" || mode === "overlay") ? mode : "overlay";
+  }
+
+  function updateWatermarkModeUI() {
+    const mode = normalizeWatermarkMode(state.watermarkMode);
+    state.watermarkMode = mode;
+    if (Array.isArray(controls.watermarkModeBtns)) {
+      controls.watermarkModeBtns.forEach((btn) => {
+        const active = btn.dataset.wmMode === mode;
+        btn.classList.toggle("is-active", active);
+        btn.setAttribute("aria-pressed", String(active));
+      });
+    }
+  }
 
   async function refreshBatchPhotoSlotsForUid(uid) {
     if (!window.BatchPhotoDB) return;
@@ -2764,28 +2926,45 @@
     }
   }
 
-  function renderBatchLightboxFrame() {
+  async function renderBatchLightboxFrame() {
     const modal = document.getElementById("batchPhotoLightboxModal");
     if (!modal || !_lightboxState.list.length) return;
     const total = _lightboxState.list.length;
     const idx = ((_lightboxState.idx % total) + total) % total;
     _lightboxState.idx = idx;
     const photo = _lightboxState.list[idx];
-    if (_lightboxPreviewUrl) {
-      try { URL.revokeObjectURL(_lightboxPreviewUrl); } catch {}
-      _lightboxPreviewUrl = null;
-    }
-    _lightboxPreviewUrl = URL.createObjectURL(photo.blob);
-    const imgEl = modal.querySelector("#batchPhotoLightboxImg");
-    if (imgEl) imgEl.src = _lightboxPreviewUrl;
+    const seq = ++_lightboxRenderSeq;
+
     const navBar = modal.querySelector("#batchPhotoLightboxNav");
     const counterEl = modal.querySelector("#batchPhotoLightboxCounter");
     if (navBar) navBar.style.display = total > 1 ? "flex" : "none";
     if (counterEl) counterEl.textContent = `第 ${idx + 1} / ${total} 張`;
+
+    let displayBlob = photo.blob;
+    try {
+      const rec = _lightboxState.record || state.records.find(r => r.uid === (photo.uid || window.BatchPhotoDB?.resolveUid(photo))) || null;
+      const rendered = window.BatchPhotoDB?.renderPhotoVariant ? await window.BatchPhotoDB.renderPhotoVariant(photo, {
+        watermarkMode: state.watermarkMode,
+        recordMeta: rec
+      }) : null;
+      if (rendered && rendered.blob) displayBlob = rendered.blob;
+    } catch (e) {
+      console.warn("預覽浮水印合成失敗，改顯示原始圖：", e);
+    }
+    if (seq !== _lightboxRenderSeq) return;
+
+    if (_lightboxPreviewUrl) {
+      try { URL.revokeObjectURL(_lightboxPreviewUrl); } catch {}
+      _lightboxPreviewUrl = null;
+    }
+    _lightboxPreviewUrl = URL.createObjectURL(displayBlob);
+    const imgEl = modal.querySelector("#batchPhotoLightboxImg");
+    if (imgEl) imgEl.src = _lightboxPreviewUrl;
   }
 
   window.__previewBatchPhoto = async function(uid, idOrType) {
     if (!window.BatchPhotoDB) return;
+    const rec = state.records.find(r => r.uid === uid) || null;
     const list = await window.BatchPhotoDB.getPhotoListForUid(uid);
     let idx = list.findIndex(p => p.id === idOrType || p.type === idOrType);
     if (idx < 0) {
@@ -2794,9 +2973,9 @@
         showToast("找不到此照片檔案", "error");
         return;
       }
-      _lightboxState = { list: [single], idx: 0 };
+      _lightboxState = { list: [single], idx: 0, record: rec };
     } else {
-      _lightboxState = { list, idx };
+      _lightboxState = { list, idx, record: rec };
     }
 
     let modal = document.getElementById("batchPhotoLightboxModal");
@@ -3021,13 +3200,15 @@
         const targetOrientation = isDual ? "portrait" : "landscape";
         const chunkUrls = await Promise.all(chunk.map(async (photo) => {
           let targetBlob = photo.blob;
-          if (state.a4AutoRotate) {
-            try {
-              const rotated = await rotatePhotoBlobForSlot(photo.blob, targetOrientation);
-              if (rotated) targetBlob = rotated;
-            } catch (rotErr) {
-              console.warn("報表照片智慧轉向失敗，改用原圖:", rotErr);
-            }
+          try {
+            const rendered = window.BatchPhotoDB?.renderPhotoVariant ? await window.BatchPhotoDB.renderPhotoVariant(photo, {
+              watermarkMode: state.watermarkMode,
+              targetOrientation: state.a4AutoRotate ? targetOrientation : null,
+              recordMeta: r
+            }) : null;
+            if (rendered && rendered.blob) targetBlob = rendered.blob;
+          } catch (renderErr) {
+            console.warn("報表照片排版失敗，改用原圖:", renderErr);
           }
           const u = URL.createObjectURL(targetBlob);
           _printBlobUrls.push(u);
@@ -3099,31 +3280,42 @@
       const photoCsvRows = [["序號", "電號", "地址", "圖號座標", "桿名", "照片類別", "照片檔名", "拍攝時間"]];
       const archivedFileMap = new Map();
 
-      state.records.forEach(record => {
+      for (const record of state.records) {
         const list = photosByUid.get(record.uid) || [];
-        if (!list.length) return;
+        if (!list.length) continue;
         const seq = record.seqNo || "";
         const custNo = record.custNo || "無電號";
         const cleanAddr = (record.addr || record.code || "無地址").replace(/[\\/:*?"<>|#]/g, "_");
         const srcUrls = [];
-        list.forEach((photo, pIdx) => {
+        for (let pIdx = 0; pIdx < list.length; pIdx++) {
+          const photo = list[pIdx];
           const typeNum = String(pIdx + 1).padStart(2, "0");
           const typeLabel = `照片${pIdx + 1}`;
           const fileName = `${seq}_${custNo}_${typeNum}_${cleanAddr}.jpg`;
-          photosFolder.file(fileName, photo.blob);
+          let outBlob = photo.blob;
+          try {
+            const rendered = window.BatchPhotoDB?.renderPhotoVariant ? await window.BatchPhotoDB.renderPhotoVariant(photo, {
+              watermarkMode: state.watermarkMode,
+              recordMeta: record
+            }) : null;
+            if (rendered && rendered.blob) outBlob = rendered.blob;
+          } catch (wmErr) {
+            console.warn("ZIP 浮水印合成失敗，改用原圖:", wmErr);
+          }
+          photosFolder.file(fileName, outBlob, { compression: "STORE" });
           photoCsvRows.push([seq, custNo, record.addr || "", record.code || "", record.pole || "", typeLabel, fileName, photo.timeStr || ""]);
           srcUrls.push("photos/" + encodeURIComponent(fileName));
-        });
+        }
         archivedFileMap.set(record.uid, srcUrls);
-      });
+      }
 
       const offlineHtml = generateOfflineHtmlReport(state.records, archivedFileMap);
-      zip.file("現場拍照存證報告.html", offlineHtml);
+      zip.file("現場拍照存證報告.html", offlineHtml, { compression: "DEFLATE", compressionOptions: { level: 6 } });
 
       const csvContent = "\uFEFF" + photoCsvRows.map(row => row.map(cell => `"${String(cell).replace(/"/g, '""')}"`).join(",")).join("\n");
-      zip.file("現場相片明細清單.csv", csvContent);
+      zip.file("現場相片明細清單.csv", csvContent, { compression: "DEFLATE", compressionOptions: { level: 6 } });
 
-      const zipBlob = await zip.generateAsync({ type: "blob" });
+      const zipBlob = await zip.generateAsync({ type: "blob", compression: "DEFLATE", compressionOptions: { level: 6 } });
       const dateStr = new Date().toISOString().slice(0, 10);
       const downloadName = `現場拍照存證_${dateStr}_共${relevantPhotos.length}張.zip`;
       
@@ -3911,6 +4103,26 @@
         : "🖼️ 已關閉：報表將維持相片原始方向"
       );
     });
+    if (Array.isArray(controls.watermarkModeBtns)) {
+      controls.watermarkModeBtns.forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const nextMode = normalizeWatermarkMode(btn.dataset.wmMode);
+          state.watermarkMode = nextMode;
+          updateWatermarkModeUI();
+          try { localStorage.setItem(BATCH_WATERMARK_MODE_LS_KEY, nextMode); } catch {}
+          const msg = nextMode === "extend"
+            ? "📏 浮水印模式：底部延伸（不遮蓋照片畫面）"
+            : nextMode === "off"
+              ? "🚫 已關閉浮水印：輸出乾淨原圖"
+              : "🖼️ 浮水印模式：內嵌底部";
+          showToast(msg);
+          const lbModal = document.getElementById("batchPhotoLightboxModal");
+          if (lbModal && lbModal.style.display === "flex" && _lightboxState.list.length) {
+            renderBatchLightboxFrame();
+          }
+        });
+      });
+    }
         syncBgLabelsBtnWithMap();
 
     // 監聽標籤/點位圖層切換事件，實現與圖層控制選單雙向即時連動

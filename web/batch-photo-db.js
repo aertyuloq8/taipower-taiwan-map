@@ -231,21 +231,33 @@
       const createdAt = Number(meta.createdAt) || Date.now();
 
       const { skipAutoRefresh, ...cleanMeta } = meta || {};
-      const mergedMeta = { ...cleanMeta, uid, custNo, type: slotKey, createdAt };
-      const processed = await compressAndWatermark(fileOrBlob, mergedMeta);
-      mergedMeta.timeStr = processed.timeStr;
+      const mergedMeta = { ...cleanMeta, uid, custNo, type: slotKey, createdAt, watermarked: false };
+      const img = await loadImage(fileOrBlob);
+      const srcW = img.naturalWidth || img.width;
+      const srcH = img.naturalHeight || img.height;
+      const scale = Math.min(1, 1600 / Math.max(srcW, srcH));
+      const targetW = Math.max(1, Math.round(srcW * scale));
+      const targetH = Math.max(1, Math.round(srcH * scale));
+      const c = document.createElement("canvas");
+      c.width = targetW;
+      c.height = targetH;
+      c.getContext("2d").drawImage(img, 0, 0, targetW, targetH);
+      const cleanBlob = await new Promise((res) => c.toBlob((b) => res(b), "image/jpeg", 0.85));
+      const timeStr = mergedMeta.timeStr || formatNowTime();
+      mergedMeta.timeStr = timeStr;
 
       const record = {
         id: `${uid}_${slotKey}`,
         uid,
         custNo: custNo || "",
         type: slotKey,
-        blob: processed.blob,
-        width: processed.width,
-        height: processed.height,
-        size: processed.size,
+        blob: cleanBlob,
+        width: targetW,
+        height: targetH,
+        size: cleanBlob.size,
         createdAt,
-        timeStr: processed.timeStr,
+        timeStr,
+        watermarked: false,
         meta: mergedMeta
       };
 

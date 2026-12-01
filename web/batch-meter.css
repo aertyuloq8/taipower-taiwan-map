@@ -1494,6 +1494,70 @@
   }
 }
 
+/* --- 批次存證相片浮水印樣式切換（內嵌底部 / 底部延伸不遮圖 / 關閉） --- */
+.batch-wm-mode-wrap {
+  margin-top: 6px;
+  padding: 6px 8px;
+  background: #f8fafc;
+  border: 1px solid #cbd5e1;
+  border-radius: 7px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.batch-wm-mode-label {
+  font-size: 11px;
+  font-weight: 700;
+  color: #334155;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.batch-wm-mode-label small {
+  font-weight: 600;
+  color: #64748b;
+  font-size: 10px;
+}
+.batch-wm-mode-seg {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 4px;
+}
+.batch-wm-mode-btn {
+  appearance: none;
+  border: 1px solid #cbd5e1;
+  background: #ffffff;
+  color: #475569;
+  border-radius: 6px;
+  padding: 5px 4px;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1.25;
+  cursor: pointer;
+  text-align: center;
+  white-space: nowrap;
+  transition: background 0.15s, border-color 0.15s, color 0.15s, box-shadow 0.15s;
+}
+.batch-wm-mode-btn:hover {
+  background: #f1f5f9;
+  border-color: #94a3b8;
+}
+.batch-wm-mode-btn.is-active {
+  background: #f0fdfa;
+  border-color: #0f766e;
+  color: #0f766e;
+  box-shadow: inset 0 0 0 1px #0f766e;
+}
+@media (max-width: 480px) {
+  .batch-wm-mode-wrap {
+    padding: 6px 7px;
+  }
+  .batch-wm-mode-btn {
+    font-size: 10.5px;
+    padding: 6px 2px;
+  }
+}
+
 /* --- 拍照後保留編輯提示列 (供續拍第 2 張或刪照，關閉彈窗或點擊完成後自動收合) --- */
 .batch-editing-hold-bar {
   display: flex;

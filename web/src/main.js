@@ -2271,7 +2271,7 @@ window.__appBooted = true;
           const verLink = document.createElement("a");
           verLink.id = "systemVersionLink";
           verLink.href = "javascript:void(0)";
-          verLink.textContent = "系統版本：v2.8.11-tw";
+          verLink.textContent = "系統版本：v2.8.12-tw";
           verLink.style.cssText = "color:#0f766e; font-size:11px; font-weight:700; text-decoration:none; cursor:pointer;";
           verLink.title = "點擊切換至【臺南區處專用地圖】";
           verLink.addEventListener("click", (e) => {
@@ -6277,6 +6277,7 @@ window.__appBooted = true;
                         ...(p.meta || {}),
                         width: Number(p.width) || 0,
                         height: Number(p.height) || 0,
+                        watermarked: (p.watermarked === false || p.meta?.watermarked === false) ? false : true,
                         createdAt: p.createdAt || p.meta?.createdAt || Date.now(),
                         timeStr: p.timeStr || p.meta?.timeStr || ""
                       }),
@@ -6447,6 +6448,7 @@ window.__appBooted = true;
                       size: pBlob.size,
                       createdAt: Number(meta.createdAt) || Date.now(),
                       timeStr: meta.timeStr || "",
+                      watermarked: meta.watermarked === false ? false : true,
                       meta
                     });
                   }
