@@ -12,7 +12,7 @@
     <link rel="icon" type="image/png" href="icon-192.png">
     <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" integrity="sha384-sHL9NAb7lN7rfvG5lfHpm643Xkcjzp4jFvuavGOndn6pjVqS6ny56CAt3nsEVT4H" crossorigin="anonymous" />
     <link rel="stylesheet" href="cadastre.css" />
-    <link rel="stylesheet" href="batch-meter.css?v=2.8.12" />
+    <link rel="stylesheet" href="batch-meter.css?v=2.8.34" />
     <script src="https://accounts.google.com/gsi/client" async defer></script>
     <script type="module" src="./src/utils/cdn.js"></script>
 
@@ -267,6 +267,10 @@
             <button id="v2CadastreDriveRestore" class="v2-bookmark-drive" type="button" style="background:#fff7ed;color:#c2410c;border:1px dashed #c2410c;border-radius:6px;min-height:28px;padding:4px 10px;font-size:12px;font-weight:800;cursor:pointer;">☁️ 從 Drive 還原</button>
             <button id="v2CadastreDriveDelete" class="v2-bookmark-drive" type="button" style="background:#fef2f2;color:#dc2626;border:1px dashed #dc2626;border-radius:6px;min-height:28px;padding:4px 10px;font-size:12px;font-weight:800;cursor:pointer;">🗑 刪除雲端備份</button>
           </div>
+          <div id="cadastreDriveProgress" class="v2-sync-progress" hidden style="padding:0 12px 6px;">
+            <div class="v2-sync-progress-bar"><div id="cadastreDriveProgressFill" class="v2-sync-progress-fill"></div></div>
+            <span id="cadastreDriveProgressText" class="v2-sync-progress-text"></span>
+          </div>
           <div id="v2CadastreBookmarks" class="v2-bookmark-list"></div>
         </div>
         <p class="v2-cadastre-disclaimer">地籍圖資僅供參考，實際權利範圍與登記資料應以主管機關正式文件為準。</p>
@@ -303,6 +307,10 @@
             <button id="v2AddressDriveUpload" class="v2-bookmark-drive" type="button" style="background:#fff7ed;color:#c2410c;border:1px dashed #c2410c;border-radius:6px;min-height:28px;padding:4px 10px;font-size:12px;font-weight:800;cursor:pointer;">☁️ 上傳到 Drive</button>
             <button id="v2AddressDriveRestore" class="v2-bookmark-drive" type="button" style="background:#fff7ed;color:#c2410c;border:1px dashed #c2410c;border-radius:6px;min-height:28px;padding:4px 10px;font-size:12px;font-weight:800;cursor:pointer;">☁️ 從 Drive 還原</button>
             <button id="v2AddressDriveDelete" class="v2-bookmark-drive" type="button" style="background:#fef2f2;color:#dc2626;border:1px dashed #dc2626;border-radius:6px;min-height:28px;padding:4px 10px;font-size:12px;font-weight:800;cursor:pointer;">🗑 刪除雲端備份</button>
+          </div>
+          <div id="addressDriveProgress" class="v2-sync-progress" hidden style="padding:0 12px 6px;">
+            <div class="v2-sync-progress-bar"><div id="addressDriveProgressFill" class="v2-sync-progress-fill"></div></div>
+            <span id="addressDriveProgressText" class="v2-sync-progress-text"></span>
           </div>
           <div id="v2AddressBookmarks" class="v2-bookmark-list"></div>
         </div>
@@ -371,86 +379,119 @@
 
         <!-- Tab 2: 結果清單與匯出操作 -->
         <div class="v2-tab-pane" data-pane="list" data-panel="batch" hidden>
-          <!-- 統計結果指標列 (三等分對稱徽章) -->
-          <div class="v2-batch-summary">
-            <span class="v2-batch-badge-item">總計 <strong id="batchTotalCount">0</strong> 筆</span>
-            <span class="v2-batch-badge-item is-green">🏠 門牌 <strong id="batchDoorplateCount">0</strong> 筆</span>
-            <span class="v2-batch-badge-item is-blue">⚡ 圖號 <strong id="batchGridCount">0</strong> 筆</span>
-          </div>
-
-          <!-- 折疊卡片 1：地圖視野與匯出管理 (巡視紀錄抽屜風格) -->
-          <details class="panel-fold v2-batch-fold" id="batchViewToolsFold">
-            <summary>🗺️ 地圖視野與匯出管理</summary>
+          <!-- 主控折疊抽屜：收納統計、標籤開關、清除、視野匯出與雲端備份（留給下方電表清單最大可視空間） -->
+          <details class="panel-fold v2-batch-fold v2-batch-master-fold" id="batchToolsMasterFold">
+            <summary class="v2-batch-master-summary">
+              <span>⚙️ 工具・匯出・雲端備份</span>
+              <span class="v2-batch-master-stat">共 <strong id="batchTotalCount">0</strong>（🏠<strong id="batchDoorplateCount">0</strong>·⚡<strong id="batchGridCount">0</strong>）</span>
+            </summary>
             <div class="panel-fold-body">
-              <div class="folder-btn-group" style="margin-bottom:0;">
-                <button id="batchFitBoundsBtn" class="btn-action btn-sync v2-batch-action-btn" type="button" title="將地圖縮放至涵蓋此批次全部標記點位">🔍 全體視野</button>
+              <!-- 第 1 排：地圖視角與清空 -->
+              <div class="v2-batch-trio-row">
+                <button id="batchFitBoundsBtn" class="v2-batch-trio-btn" type="button" title="將地圖縮放至涵蓋此批次全部標記點位，並自動切換為「全部顯示」（已跑＋待跑一併檢視）且隱藏底圖設備標籤">🔍 全體視野</button>
+                <button id="batchToggleBgLabelsBtn" class="v2-batch-trio-btn is-active" type="button" title="點擊切換底圖設備標籤與桿名點位">👁️ 設備標籤</button>
+                <button id="batchClearAllBtn" class="v2-batch-patrol-clear-btn" type="button" title="清空此批次所有定位標記與資料">🗑️ 清空清單</button>
+              </div>
+
+              <!-- 第 2 排：匯出與清單分享 -->
+              <div class="v2-batch-export-grid" id="batchExportGrid">
+                <button id="batchA4ReportBtn" class="btn-action" style="background:#0284c7;color:#fff;font-weight:700;" type="button" title="產出 A4 巡查報告並直接開啟電腦列印 / 另存 PDF">🖨️ A4 巡查報告</button>
+                <button id="batchExportZipBtn" class="btn-action" style="background:#7c3aed;color:#fff;font-weight:700;" type="button" title="整批打包下載全部現場照片 (依電號命名) 與離線互動排版報告 HTML">📦 打包報告 ZIP</button>
                 <button id="batchMeterExportBtn" class="btn-action btn-import-csv" type="button" title="匯出包含定位座標、門牌與電桿之 Excel">📥 匯出 Excel</button>
+                <button id="batchShareBtn" class="btn-action btn-share-link" type="button" title="一鍵產生專屬分享短網址給同仁外出拍照（雲端可隨時作廢）">🔗 清單分享</button>
               </div>
-              <div class="folder-btn-group" style="margin-top:6px;margin-bottom:0;">
-                <button id="batchA4ReportBtn" class="btn-action" style="background:#0284c7;color:#fff;font-weight:700;" type="button" title="產出 A4 橫式 13x18cm 雙大圖巡查存證報告 (支援一鍵列印與另存 PDF)">🖨️ A4 巡查報告</button>
-                <button id="batchExportZipBtn" class="btn-action" style="background:#7c3aed;color:#fff;font-weight:700;" type="button" title="整批打包下載全部存證照片 (依電號命名) 與離線 HTML 報告">📦 打包相片 ZIP</button>
+
+              <button id="batchShareUploadResultBtn" class="btn-action btn-drive" type="button" style="display:none;width:100%;margin-top:4px;background:#0f766e;color:#fff;font-weight:700;" title="將已拍好的現場照片與離線互動報告打包成 ZIP，直接上傳至個人 Google 雲端硬碟（回公司電腦直接下載列印）">☁️ 上傳成果 ZIP 至 Google 雲端</button>
+              <div id="batchExportProgress" class="v2-sync-progress" hidden>
+                <div class="v2-sync-progress-bar"><div id="batchExportProgressFill" class="v2-sync-progress-fill"></div></div>
+                <span id="batchExportProgressText" class="v2-sync-progress-text"></span>
               </div>
-              <label id="batchA4AutoRotateWrap" class="batch-a4-rotate-toggle" for="batchA4AutoRotateChk" title="自動依格位方向轉向放大：雙照時橫拍轉直、單照時直拍轉橫（不影響原始相片庫）">
-                <input type="checkbox" id="batchA4AutoRotateChk" />
-                <span class="batch-a4-rotate-switch" aria-hidden="true"></span>
-                <span class="batch-a4-rotate-text">🔄 報表照片智慧轉向放大 <small>(印紙本推薦)</small></span>
-              </label>
-              <div id="batchWatermarkModeWrap" class="batch-wm-mode-wrap" title="輸出報表與打包 ZIP 時套用的相片浮水印樣式（不破壞原圖）">
-                <div class="batch-wm-mode-label"><span>🏷️ 照片浮水印樣式</span><small>(原圖保留乾淨底圖)</small></div>
-                <div class="batch-wm-mode-seg" role="group" aria-label="照片浮水印樣式">
-                  <button type="button" class="batch-wm-mode-btn is-active" data-wm-mode="overlay" aria-pressed="true">🖼️ 內嵌底部</button>
-                  <button type="button" class="batch-wm-mode-btn" data-wm-mode="extend" aria-pressed="false">📏 底部延伸</button>
-                  <button type="button" class="batch-wm-mode-btn" data-wm-mode="off" aria-pressed="false">🚫 關閉</button>
+
+              <!-- 第 3 排：Google 雲端同步（分享模式下自動整塊隱藏） -->
+              <div id="batchBackupAccordion" class="v2-batch-cloud-box">
+                <div class="folder-btn-group" style="margin-bottom:0;">
+                  <button id="batchDriveUploadBtn" class="btn-action btn-drive" type="button" title="將批次資料與現場相片上傳備份至個人 Google 雲端硬碟">☁️ 上傳雲端</button>
+                  <button id="batchDriveRestoreBtn" class="btn-action btn-drive" type="button" title="從個人 Google 雲端硬碟還原備份、直接下載成果 ZIP 或免還原轉出報告">☁️ 雲端還原</button>
+                  <button id="batchDriveDeleteBtn" class="btn-action btn-drive-delete" type="button" title="刪除雲端備份檔或立即永久作廢清單分享連結">🗑️ 刪除雲端</button>
                 </div>
+                <div id="batchDriveProgress" class="v2-sync-progress" hidden style="margin-top:6px;">
+                  <div class="v2-sync-progress-bar"><div id="batchDriveProgressFill" class="v2-sync-progress-fill"></div></div>
+                  <span id="batchDriveProgressText" class="v2-sync-progress-text"></span>
+                </div>
+                <div id="batchDriveBackupSummary" class="batch-drive-backup-summary">最近批次雲端備份：尚未記錄</div>
+              </div>
+
+              <div id="batchPhotoStorageStat" class="batch-photo-storage-stat" style="margin-top:2px;">📷 本批照片用量：計算中…</div>
+
+              <!-- 預設收合：進階設定與本機離線備份檔 -->
+              <details class="panel-fold v2-batch-fold v2-batch-adv-fold" id="batchAdvancedFold">
+                <summary><span class="v2-batch-adv-summary-label">🔧 進階設定與本機檔（<span id="batchAdvWmLabel">浮水印：內嵌底部</span>）</span></summary>
+                <div class="panel-fold-body">
+                  <div id="batchWatermarkModeWrap" class="batch-wm-mode-wrap" style="margin-top:2px;" title="輸出報表、打包 ZIP 與單張分享時套用的相片浮水印樣式（不破壞原圖）">
+                    <div class="batch-wm-mode-label"><span>🏷️ 照片浮水印樣式</span><small>(原圖保留乾淨底圖)</small></div>
+                    <div class="batch-wm-mode-seg" role="group" aria-label="照片浮水印樣式">
+                      <button type="button" class="batch-wm-mode-btn is-active" data-wm-mode="overlay" aria-pressed="true">🖼️ 內嵌底部</button>
+                      <button type="button" class="batch-wm-mode-btn" data-wm-mode="extend" aria-pressed="false">📏 底部延伸</button>
+                      <button type="button" class="batch-wm-mode-btn" data-wm-mode="off" aria-pressed="false">🚫 關閉</button>
+                    </div>
+                  </div>
+                  <label id="batchA4AutoRotateWrap" class="batch-a4-rotate-toggle" for="batchA4AutoRotateChk" title="自動依格位方向轉向放大：雙照時橫拍轉直、單照時直拍轉橫（不影響原始相片庫）">
+                    <input type="checkbox" id="batchA4AutoRotateChk" />
+                    <span class="batch-a4-rotate-switch" aria-hidden="true"></span>
+                    <span class="batch-a4-rotate-text">🔄 報表照片智慧轉向放大 <small>(印紙本推薦)</small></span>
+                  </label>
+                  <div class="folder-btn-group v2-batch-adv-local-row">
+                    <button id="batchToggleLabelsBtn" class="btn-action v2-batch-trio-btn is-active" type="button" title="點擊顯示或隱藏批次電表本身的地址標籤與定位標記">🏷️ 地址標籤</button>
+                    <button id="batchDownloadJsonBtn" class="btn-action btn-export-zip" type="button" title="下載本機備份檔 (.zip 含相片或 .json，免登入)">💾 下載備份檔</button>
+                    <button id="batchRestoreJsonBtn" class="btn-action btn-add-folder" type="button" title="讀取本機備份檔 (.json 或 .zip 完整含照片備份)">📂 讀取備份檔</button>
+                    <input type="file" id="batchJsonFileInput" accept=".json,.zip,application/zip" style="display:none;" />
+                  </div>
+                </div>
+              </details>
+
+              <div id="batchShareExitSection" style="display:none;margin-top:6px;padding-top:6px;border-top:1px dashed #cbd5e1;">
+                <button id="batchExitShareBtn" type="button" class="batch-share-exit-safe-btn" title="退出此分享派工任務，並可選擇保留暫存相片或一併清除">🚪 退出本次派工巡查</button>
               </div>
             </div>
           </details>
 
-          <!-- 折疊卡片 2：跨裝置雲端與本機備份 (巡視紀錄抽屜風格) -->
-          <details class="panel-fold v2-batch-fold" id="batchBackupAccordion">
-            <summary>🧰 跨裝置雲端與本機備份</summary>
-            <div class="panel-fold-body">
-              <div class="folder-btn-group">
-                <button id="batchShareBtn" class="btn-action btn-share-link" type="button" title="一鍵產生專屬分享短網址，他人可點擊看資料、導航與標記隱藏，但無法刪除母檔">🔗 分享連結</button>
-                <button id="batchDownloadJsonBtn" class="btn-action btn-export-zip" type="button" title="下載本機備份檔 (免登入、公司內網最佳)">💾 下載備份檔</button>
-                <button id="batchRestoreJsonBtn" class="btn-action btn-add-folder" type="button" title="讀取本機備份檔 (免登入)">📂 讀取備份檔</button>
-                <input type="file" id="batchJsonFileInput" accept=".json" style="display:none;" />
-              </div>
-              <div class="folder-btn-group" style="margin-bottom:0;">
-                <button id="batchDriveUploadBtn" class="btn-action btn-drive" type="button" title="將批次資料上傳至個人 Google 雲端硬碟">☁️ 上傳雲端</button>
-                <button id="batchDriveRestoreBtn" class="btn-action btn-drive" type="button" title="從個人 Google 雲端硬碟還原批次資料">☁️ 雲端還原</button>
-                <button id="batchDriveDeleteBtn" class="btn-action btn-drive-delete" type="button" title="刪除個人 Google 雲端硬碟中的批次備份">🗑️ 刪除雲端</button>
-              </div>
-            </div>
-          </details>
-
-          <!-- 三合一行：[設備標籤] [地址標籤] [條件篩選] (移動至跨裝置之下、清單之上) -->
-          <div class="v2-batch-trio-row">
-            <button id="batchToggleBgLabelsBtn" class="v2-batch-trio-btn is-active" type="button" title="點擊切換底圖設備標籤與桿名點位">👁️ 設備標籤</button>
-            <button id="batchToggleLabelsBtn" class="v2-batch-trio-btn is-active" type="button" title="點擊切換批次地址標籤與定位標記">🏷️ 地址標籤</button>
-            <button id="batchFilterBtn" class="v2-batch-trio-btn v2-batch-filter-trio-btn" type="button" title="開啟多條件篩選抽屜">
-              <span>🌪️ 條件篩選</span>
-              <span id="batchFilterBadge" class="v2-batch-filter-trio-badge" style="display:none;">0</span>
-            </button>
-          </div>
-
-                    <!-- 巡檢進度與已跑隱藏開關列 (專為手機觸控排版最佳化) -->
+          <!-- 常駐精簡列 1：巡檢進度 + 隱藏已跑 + 篩選 + 精簡/完整模式切換 -->
           <div id="batchPatrolBar" class="v2-batch-patrol-bar">
             <div class="v2-batch-patrol-stats">
               <span class="v2-batch-patrol-pill is-pending" title="剩餘待巡檢電表數">待跑 <strong id="batchPendingCount">0</strong></span>
               <span class="v2-batch-patrol-pill is-done" title="已完成巡檢電表數">已跑 <strong id="batchDoneCount">0</strong></span>
             </div>
             <div class="v2-batch-patrol-actions">
-              <button id="batchClearAllBtn" class="v2-batch-patrol-clear-btn" type="button" title="清空此批次所有定位標記與資料">🗑️ 清空清單</button>
               <button id="batchToggleHideDoneBtn" class="v2-batch-patrol-toggle-btn is-active" type="button" title="點擊切換顯示或隱藏已跑點位">
                 <span id="batchToggleDoneIcon">👁️</span>
-                <span id="batchToggleDoneText">隱藏已跑中</span>
+                <span id="batchToggleDoneText">隱藏已跑</span>
               </button>
+              <button id="batchFilterBtn" class="v2-batch-patrol-toggle-btn v2-batch-filter-trio-btn" type="button" title="開啟多條件篩選抽屜">
+                <span>🌪️ 篩選</span>
+                <span id="batchFilterBadge" class="v2-batch-filter-trio-badge" style="display:none;">0</span>
+              </button>
+              <button id="batchViewModeBtn" class="v2-batch-patrol-toggle-btn v2-batch-view-mode-btn" type="button" title="切換精簡列表（一頁看多筆）與完整大卡片">☰ 精簡</button>
             </div>
           </div>
 
+          <!-- 常駐精簡列 2：單行四等分拍照狀態快速篩選膠囊 -->
+          <div id="batchPhotoFilterRow" class="batch-photo-filter-row" role="group" aria-label="拍照狀態快速篩選">
+            <button type="button" class="batch-photo-filter-pill is-active" data-photo-filter="all" title="顯示全部電表">全部 <span class="batch-pf-cnt" id="batchPfAll">0</span></button>
+            <button type="button" class="batch-photo-filter-pill" data-photo-filter="no_photo" title="只看尚未拍照的電表">未拍 <span class="batch-pf-cnt" id="batchPfNo">0</span></button>
+            <button type="button" class="batch-photo-filter-pill" data-photo-filter="has_photo" title="只看已拍照的電表">已拍 <span class="batch-pf-cnt" id="batchPfHas">0</span></button>
+            <button type="button" class="batch-photo-filter-pill" data-photo-filter="today_photo" title="只看今日有拍照的電表">今日 <span class="batch-pf-cnt" id="batchPfToday">0</span></button>
+          </div>
+
+          <!-- 常駐精簡列 3：單行快速搜尋（支援免打 "-" 搜電號、序號、地址、圖號、桿名） -->
+          <div id="batchQuickSearchRow" class="batch-quick-search-row">
+            <span class="batch-quick-search-icon" aria-hidden="true">🔍</span>
+            <input id="batchQuickSearchInput" class="batch-quick-search-input" type="search" inputmode="search" autocomplete="off" spellcheck="false" placeholder="搜電號(免打-) / 序號 / 地址 / 桿名…" aria-label="搜尋批次清單電號或地址" />
+            <span id="batchQuickSearchCount" class="batch-quick-search-count" hidden></span>
+            <button id="batchQuickSearchClearBtn" class="batch-quick-search-clear" type="button" title="清除搜尋" aria-label="清除搜尋" hidden>✕</button>
+          </div>
+
           <!-- 篩選生效時顯示之狀態提示列 -->
-          <div id="batchFilterActiveBar" style="display:none;align-items:center;justify-content:space-between;background:#ecfdf5;border:1px solid #a7f3d0;border-radius:6px;padding:5px 8px;margin:3px 0 5px;font-size:11px;color:#065f46;">
+          <div id="batchFilterActiveBar" style="display:none;align-items:center;justify-content:space-between;background:#ecfdf5;border:1px solid #a7f3d0;border-radius:6px;padding:4px 8px;margin:0;font-size:11px;color:#065f46;">
             <span>🌪️ 篩選生效中：顯示 <strong id="batchFilterVisibleCount">0</strong> / <span id="batchFilterTotalCount">0</span> 筆</span>
             <button id="batchFilterResetQuickBtn" type="button" style="background:none;border:none;color:#dc2626;font-size:11px;cursor:pointer;font-weight:700;text-decoration:underline;">✕ 重設篩選</button>
           </div>
@@ -458,7 +499,7 @@
           <div id="batchMeterList" class="v2-batch-list"></div>
         </div>
 
-        <p class="v2-cadastre-disclaimer" style="margin-top:auto;padding-top:6px;">定位結果依公部門電子門牌與台電圖資反推，僅供工作查對與巡檢導航參考。 · <span style="font-weight:700;color:#0f766e;">v2.8.12</span></p>
+        <p class="v2-cadastre-disclaimer" style="margin-top:auto;padding-top:6px;">定位結果依公部門電子門牌與台電圖資反推，僅供工作查對與巡檢導航參考。 · <span style="font-weight:700;color:#0f766e;">v2.8.34</span></p>
       </div>
     </section>
 
@@ -832,13 +873,13 @@
     <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" integrity="sha384-cxOPjt7s7Iz04uaHJceBmS+qpjv2JkIHNVcuOrM+YHwZOmJGBXI00mdUXEq65HTH" crossorigin="anonymous"></script>
 
         <script src="panel-mutex.js"></script>
-    <script type="module" src="./src/main.js?v=2.8.12"></script>
+    <script type="module" src="./src/main.js?v=2.8.34"></script>
     <script src="cadastre-config.js"></script>
     <script src="src/utils/app-db.js"></script>
     <script src="src/utils/bookmark-db.js?v=2.6.3"></script>
     <script src="cadastre.js"></script>
     <script src="address-search.js?v=2.6.13"></script>
-    <script src="batch-meter.js?v=2.8.12"></script>
+    <script src="batch-meter.js?v=2.8.34"></script>
     <script src="sync.js"></script>
     <script>
     /* 版本對帳：主程式 5 秒內沒開機（舊 JS 配新殼 / 載入失敗）就跳橫幅請重整，

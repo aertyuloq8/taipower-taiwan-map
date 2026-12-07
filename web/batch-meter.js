@@ -20,7 +20,7 @@
 
 /**
  * 批次電表獨立照片儲存與浮水印模組 (Batch Photo IndexedDB Storage Module)
- * 專屬於批次電表巡檢外勤存證使用，徹底與 localStorage 及系統其他資料庫隔離 (Zero-Pollution)
+ * 專屬於批次電表巡檢外勤拍照使用，徹底與 localStorage 及系統其他資料庫隔離 (Zero-Pollution)
  */
 (() => {
   "use strict";
@@ -64,6 +64,148 @@
     const d = new Date();
     const pad = (n) => String(n).padStart(2, "0");
     return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  }
+
+  // 取得本地今日日期鍵 YYYY-MM-DD（避免 UTC toISOString 凌晨時差誤判）
+  function getTodayLocalDateKey(baseDate = new Date()) {
+    const d = baseDate instanceof Date ? baseDate : new Date(baseDate);
+    if (Number.isNaN(d.getTime())) return getTodayLocalDateKey(new Date());
+    const pad = (n) => String(n).padStart(2, "0");
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  }
+
+  // 解析單張照片的本地拍攝日期鍵 YYYY-MM-DD（無法解析回傳 "unknown"）
+  function getBatchPhotoDateKey(photo) {
+    if (!photo) return "unknown";
+    const timeStr = String(photo.timeStr || photo.meta?.timeStr || "").trim();
+    const match = timeStr.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})/);
+    if (match) {
+      const y = match[1];
+      const m = String(Number(match[2])).padStart(2, "0");
+      const day = String(Number(match[3])).padStart(2, "0");
+      if (Number(m) >= 1 && Number(m) <= 12 && Number(day) >= 1 && Number(day) <= 31) {
+        return `${y}-${m}-${day}`;
+      }
+    }
+    const ts = Number(photo.createdAt || photo.meta?.createdAt || 0);
+    if (Number.isFinite(ts) && ts > 0) {
+      const d = new Date(ts);
+      if (!Number.isNaN(d.getTime())) {
+        return getTodayLocalDateKey(d);
+      }
+    }
+    return "unknown";
+  }
+
+  function formatDateTimeLocal(dateObj) {
+    const d = dateObj instanceof Date ? dateObj : new Date(dateObj);
+    if (Number.isNaN(d.getTime())) return formatNowTime();
+    const pad = (n) => String(n).padStart(2, "0");
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  }
+
+  function parseExifDateString(str) {
+    const m = String(str || "").trim().match(/^(\d{4}):(\d{2}):(\d{2})\s+(\d{2}):(\d{2}):(\d{2})/);
+    if (!m) return null;
+    const year = Number(m[1]), month = Number(m[2]), day = Number(m[3]);
+    const hour = Number(m[4]), min = Number(m[5]), sec = Number(m[6]);
+    if (year < 2000 || year > 2100 || month < 1 || month > 12 || day < 1 || day > 31) return null;
+    const d = new Date(year, month - 1, day, hour, min, sec);
+    if (Number.isNaN(d.getTime())) return null;
+    return { createdAt: d.getTime(), timeStr: formatDateTimeLocal(d), source: "exif" };
+  }
+
+  // 純原生 JPEG EXIF 原拍攝時間讀取（相簿補傳舊照可自動歸類到實際拍照日；讀不到時安全退回）
+  async function extractPhotoCaptureDate(fileOrBlob) {
+    try {
+      if (!fileOrBlob || typeof fileOrBlob.slice !== "function") return null;
+      const headSize = Math.min(fileOrBlob.size || 0, 131072);
+      if (headSize >= 16) {
+        const buf = await fileOrBlob.slice(0, headSize).arrayBuffer();
+        const view = new DataView(buf);
+        if (view.getUint16(0, false) === 0xFFD8) {
+          let offset = 2;
+          while (offset + 4 <= view.byteLength) {
+            const marker = view.getUint16(offset, false);
+            offset += 2;
+            if (marker === 0xFFE1) {
+              if (offset + 8 > view.byteLength) break;
+              const segLen = view.getUint16(offset, false);
+              if (
+                offset + 8 <= view.byteLength &&
+                view.getUint32(offset + 2, false) === 0x45786966 &&
+                view.getUint16(offset + 6, false) === 0x0000
+              ) {
+                const tiffStart = offset + 8;
+                const segEnd = Math.min(view.byteLength, offset + segLen);
+                if (tiffStart + 8 <= segEnd) {
+                  const endianMark = view.getUint16(tiffStart, false);
+                  const le = endianMark === 0x4949;
+                  if (le || endianMark === 0x4D4D) {
+                    const readAscii = (valOffset, count) => {
+                      const start = tiffStart + valOffset;
+                      if (count <= 0 || start < tiffStart || start + count > segEnd) return "";
+                      let out = "";
+                      for (let i = 0; i < count; i++) {
+                        const ch = view.getUint8(start + i);
+                        if (ch === 0) break;
+                        out += String.fromCharCode(ch);
+                      }
+                      return out;
+                    };
+                    const readIfdTags = (ifdRelOffset) => {
+                      const pos = tiffStart + ifdRelOffset;
+                      if (pos < tiffStart || pos + 2 > segEnd) return null;
+                      const count = view.getUint16(pos, le);
+                      const tags = {};
+                      for (let i = 0; i < count; i++) {
+                        const entry = pos + 2 + i * 12;
+                        if (entry + 12 > segEnd) break;
+                        const tag = view.getUint16(entry, le);
+                        const fieldType = view.getUint16(entry + 2, le);
+                        const numValues = view.getUint32(entry + 4, le);
+                        if (tag === 0x8769) {
+                          tags.exifIfdOffset = view.getUint32(entry + 8, le);
+                        } else if ((tag === 0x9003 || tag === 0x9004 || tag === 0x0132) && fieldType === 2 && numValues >= 19) {
+                          const valRel = view.getUint32(entry + 8, le);
+                          tags[tag] = readAscii(valRel, Math.min(numValues, 32));
+                        }
+                      }
+                      return tags;
+                    };
+                    const ifd0Rel = view.getUint32(tiffStart + 4, le);
+                    const ifd0 = readIfdTags(ifd0Rel);
+                    if (ifd0) {
+                      let exifTags = null;
+                      if (Number.isFinite(ifd0.exifIfdOffset)) {
+                        exifTags = readIfdTags(ifd0.exifIfdOffset);
+                      }
+                      const rawStr = exifTags?.[0x9003] || exifTags?.[0x9004] || ifd0[0x0132] || "";
+                      const parsed = parseExifDateString(rawStr);
+                      if (parsed) return parsed;
+                    }
+                  }
+                }
+              }
+              break;
+            } else if ((marker & 0xFF00) !== 0xFF00) {
+              break;
+            } else {
+              if (offset + 2 > view.byteLength) break;
+              const segLen = view.getUint16(offset, false);
+              if (segLen < 2) break;
+              offset += segLen;
+            }
+          }
+        }
+      }
+      const lm = Number(fileOrBlob.lastModified);
+      const nowMs = Date.now();
+      if (Number.isFinite(lm) && lm > nowMs - 5 * 365 * 86400 * 1000 && lm <= nowMs + 5 * 60 * 1000) {
+        return { createdAt: lm, timeStr: formatDateTimeLocal(new Date(lm)), source: "lastModified" };
+      }
+    } catch {}
+    return null;
   }
 
   // 載入圖片轉為 HTMLImageElement
@@ -330,8 +472,20 @@
     };
   }
 
+  function resolvePhotoOrderValue(photo) {
+    const v = photo?.sortOrder ?? photo?.meta?.sortOrder;
+    if (v === undefined || v === null || v === "") return null;
+    const n = Number(v);
+    return Number.isFinite(n) ? n : null;
+  }
+
   function sortBatchPhotos(list) {
     return [...(list || [])].sort((a, b) => {
+      const oa = resolvePhotoOrderValue(a);
+      const ob = resolvePhotoOrderValue(b);
+      if (oa !== null && ob !== null && oa !== ob) return oa - ob;
+      if (oa !== null && ob === null) return -1;
+      if (oa === null && ob !== null) return 1;
       const ta = Number(a?.createdAt || a?.meta?.createdAt || 0);
       const tb = Number(b?.createdAt || b?.meta?.createdAt || 0);
       if (ta !== tb) return ta - tb;
@@ -356,6 +510,9 @@
     resolveUid: resolveBatchPhotoUid,
     isPhotoClean: isBatchPhotoClean,
     renderPhotoVariant: renderBatchPhotoVariant,
+    getPhotoDateKey: getBatchPhotoDateKey,
+    getTodayDateKey: getTodayLocalDateKey,
+    extractPhotoCaptureDate: extractPhotoCaptureDate,
 
     // 儲存照片 (相容舊版 "meter"/"scene" 並支援多張拍照自動編號；預設乾淨留底、輸出動態合成浮水印)
     async savePhoto(uid, custNo, type, fileOrBlob, meta = {}) {
@@ -366,9 +523,13 @@
         ? rawType
         : ("p" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6));
       const createdAt = Number(meta.createdAt) || Date.now();
+      const rawOrder = meta.sortOrder;
+      const hasOrder = rawOrder !== undefined && rawOrder !== null && rawOrder !== "" && Number.isFinite(Number(rawOrder));
+      const soloPage = Boolean(meta.soloPage);
 
       const { skipAutoRefresh, ...cleanMeta } = meta || {};
-      const mergedMeta = { ...cleanMeta, uid, custNo, type: slotKey, createdAt, watermarked: false };
+      const mergedMeta = { ...cleanMeta, uid, custNo, type: slotKey, createdAt, watermarked: false, soloPage };
+      if (hasOrder) mergedMeta.sortOrder = Number(rawOrder);
       const processed = await compressCleanPhoto(fileOrBlob, mergedMeta);
       mergedMeta.timeStr = processed.timeStr;
 
@@ -384,8 +545,10 @@
         createdAt,
         timeStr: processed.timeStr,
         watermarked: false,
+        soloPage,
         meta: mergedMeta
       };
+      if (hasOrder) record.sortOrder = Number(rawOrder);
 
       const db = await getDb();
       return new Promise((resolve, reject) => {
@@ -542,6 +705,150 @@
           }
         }
         tx.oncomplete = () => resolve(count);
+        tx.onerror = () => reject(tx.error);
+      });
+    },
+
+    // 更新單張照片之排版／順序屬性（不更動原圖 blob 與拍攝時間）
+    async updatePhotoMeta(uid, photoId, patch = {}) {
+      if (!photoId) return null;
+      const db = await getDb();
+      return new Promise((resolve, reject) => {
+        const tx = db.transaction(STORE_NAME, "readwrite");
+        const store = tx.objectStore(STORE_NAME);
+        const getReq = store.get(photoId);
+        let updated = null;
+        getReq.onsuccess = () => {
+          const rec = getReq.result;
+          if (!rec) return;
+          const nextMeta = { ...(rec.meta || {}) };
+          if (Object.prototype.hasOwnProperty.call(patch, "soloPage")) {
+            rec.soloPage = Boolean(patch.soloPage);
+            nextMeta.soloPage = rec.soloPage;
+          }
+          if (Object.prototype.hasOwnProperty.call(patch, "sortOrder")) {
+            if (patch.sortOrder === null || patch.sortOrder === undefined) {
+              delete rec.sortOrder;
+              delete nextMeta.sortOrder;
+            } else {
+              rec.sortOrder = Number(patch.sortOrder);
+              nextMeta.sortOrder = rec.sortOrder;
+            }
+          }
+          rec.meta = nextMeta;
+          updated = rec;
+          store.put(rec);
+        };
+        tx.oncomplete = async () => {
+          const targetUid = uid || (updated ? resolveBatchPhotoUid(updated) : "");
+          if (targetUid) {
+            try {
+              if (typeof window.__refreshBatchPhotoSlots === "function") {
+                await window.__refreshBatchPhotoSlots(targetUid);
+              }
+            } catch {}
+          }
+          resolve(updated);
+        };
+        tx.onerror = () => reject(tx.error);
+      });
+    },
+
+    // 依指定 ID 陣列寫入確定性自訂排序 (sortOrder = 0, 1, 2...)
+    async reorderPhotos(uid, orderedIds = []) {
+      if (!uid || !Array.isArray(orderedIds) || !orderedIds.length) return [];
+      const currentList = await this.getPhotoListForUid(uid);
+      const byId = new Map(currentList.map(p => [p.id, p]));
+      const finalList = [];
+      orderedIds.forEach(id => {
+        if (byId.has(id)) {
+          finalList.push(byId.get(id));
+          byId.delete(id);
+        }
+      });
+      byId.forEach(p => finalList.push(p));
+
+      const db = await getDb();
+      return new Promise((resolve, reject) => {
+        const tx = db.transaction(STORE_NAME, "readwrite");
+        const store = tx.objectStore(STORE_NAME);
+        finalList.forEach((rec, idx) => {
+          rec.sortOrder = idx;
+          rec.meta = { ...(rec.meta || {}), sortOrder: idx };
+          store.put(rec);
+        });
+        tx.oncomplete = async () => {
+          try {
+            if (typeof window.__refreshBatchPhotoSlots === "function") {
+              await window.__refreshBatchPhotoSlots(uid);
+            }
+          } catch {}
+          resolve(finalList);
+        };
+        tx.onerror = () => reject(tx.error);
+      });
+    },
+
+    // 統計指定清單（或全部）照片張數與位元組用量
+    async getStorageStats(validUids = null) {
+      const all = await this.getAllPhotos();
+      const uidSet = validUids instanceof Set ? validUids : (Array.isArray(validUids) ? new Set(validUids) : null);
+      let count = 0;
+      let bytes = 0;
+      (all || []).forEach(p => {
+        if (!p || !p.blob) return;
+        const pUid = resolveBatchPhotoUid(p);
+        if (uidSet && !uidSet.has(pUid)) return;
+        count++;
+        bytes += Number(p.size || p.blob.size) || 0;
+      });
+      return { count, bytes };
+    },
+
+    // 依 UID 前綴刪除專屬照片（供分享模式清除／作廢時徹底銷毀）
+    async deletePhotosByPrefix(prefix) {
+      const pfx = String(prefix || "");
+      if (!pfx) return 0;
+      const db = await getDb();
+      return new Promise((resolve, reject) => {
+        const tx = db.transaction(STORE_NAME, "readwrite");
+        const store = tx.objectStore(STORE_NAME);
+        const req = store.getAll();
+        let deleted = 0;
+        req.onsuccess = () => {
+          const rows = req.result || [];
+          rows.forEach((row) => {
+            const rUid = resolveBatchPhotoUid(row);
+            if (rUid.startsWith(pfx) && row && row.id) {
+              store.delete(row.id);
+              deleted++;
+            }
+          });
+        };
+        tx.oncomplete = () => resolve(deleted);
+        tx.onerror = () => reject(tx.error);
+      });
+    },
+
+    // 清空個人非分享照片（保留進行中的派工分享照片）
+    async clearOwnPhotos() {
+      const db = await getDb();
+      return new Promise((resolve, reject) => {
+        const tx = db.transaction(STORE_NAME, "readwrite");
+        const store = tx.objectStore(STORE_NAME);
+        const req = store.getAll();
+        let deleted = 0;
+        req.onsuccess = () => {
+          const rows = req.result || [];
+          rows.forEach((row) => {
+            const rUid = resolveBatchPhotoUid(row);
+            if (!rUid.startsWith("share_") && row && row.id) {
+              store.delete(row.id);
+              deleted++;
+            }
+          });
+        };
+        tx.oncomplete = () => resolve(deleted);
         tx.onerror = () => reject(tx.error);
       });
     }
@@ -1145,6 +1452,14 @@
   // 模組狀態
   const A4_AUTO_ROTATE_LS_KEY = "tp_batch_a4_auto_rotate_v1";
   const BATCH_WATERMARK_MODE_LS_KEY = "tp_batch_watermark_mode_v1";
+  const BATCH_LIST_VIEW_MODE_LS_KEY = "tp_batch_list_view_mode_v1";
+  function resolveDefaultListViewMode() {
+    try {
+      const saved = localStorage.getItem(BATCH_LIST_VIEW_MODE_LS_KEY);
+      if (saved === "compact" || saved === "full") return saved;
+    } catch {}
+    return window.innerWidth <= 768 ? "compact" : "full";
+  }
   const state = {
     records: [],
     layerGroup: null,
@@ -1153,6 +1468,11 @@
     bgLabelsHidden: true,   // 是否已隱藏底圖設備標籤
     activeFilters: {},      // 當前多條件篩選狀態: { [colKey]: Set([selectedValues]) }
     hideInspected: true,    // 是否隱藏已跑/已巡檢點位 (符合現場巡檢跑過隱藏之直覺體驗)
+    photoStatusFilter: "all", // 拍照狀態快速篩選: "all" | "no_photo" | "has_photo" | "today_photo"
+    quickSearchQuery: "",   // 批次清單單行快速搜尋關鍵字（支援免 "-" 搜電號）
+    orphanPhotoCount: 0,    // 殘留幽靈個人相片數（不屬於當前清單且非 share_）
+    orphanPhotoBytes: 0,    // 殘留幽靈個人相片總容量
+    listViewMode: resolveDefaultListViewMode(), // "compact" (手機外勤精簡) | "full" (完整大卡片)
     a4AutoRotate: (() => { try { return localStorage.getItem(A4_AUTO_ROTATE_LS_KEY) === "1"; } catch { return false; } })(),
     watermarkMode: (() => {
       try {
@@ -1160,9 +1480,119 @@
         return (v === "extend" || v === "off" || v === "overlay") ? v : "overlay";
       } catch { return "overlay"; }
     })(),
-    isReadOnlyShare: false, // 是否處於唯讀現場巡查分享模式 (他人僅能檢視、導航與標記隱藏，無法刪除)
+    isReadOnlyShare: false, // 是否處於受控派工巡查分享模式 (可拍照/A4/打包/上傳成果至雲端，禁止匯出母檔與刪除，雲端刪檔即作廢)
     shareHash: "",          // 當前載入之分享雜湊標識
+    shareTitle: "",         // 派工任務自訂名稱
+    shareCreatedAt: "",     // 派工建立時間
   };
+
+  const SHARE_REGISTRY_LS_KEY = "tp_share_registry_v1";
+  function getShareInspectedKey(shareHash) {
+    return "tp_share_inspected_" + String(shareHash || "");
+  }
+  function getShareUidPrefix(shareHash) {
+    return "share_" + String(shareHash || "") + "_";
+  }
+  function readShareRegistry() {
+    try {
+      const obj = JSON.parse(localStorage.getItem(SHARE_REGISTRY_LS_KEY) || "{}");
+      return (obj && typeof obj === "object" && !Array.isArray(obj)) ? obj : {};
+    } catch {
+      return {};
+    }
+  }
+  function writeShareRegistry(reg) {
+    try { localStorage.setItem(SHARE_REGISTRY_LS_KEY, JSON.stringify(reg || {})); } catch {}
+  }
+  function touchShareRegistry(shareHash, shareTitle = "") {
+    if (!shareHash) return;
+    const reg = readShareRegistry();
+    reg[shareHash] = {
+      title: String(shareTitle || reg[shareHash]?.title || ""),
+      lastOpenedAt: Date.now()
+    };
+    writeShareRegistry(reg);
+  }
+  async function purgeShareLocalData(shareHash) {
+    if (!shareHash) return 0;
+    try { localStorage.removeItem(getShareInspectedKey(shareHash)); } catch {}
+    try { sessionStorage.removeItem("tp_guest_inspected_" + shareHash); } catch {}
+    const reg = readShareRegistry();
+    if (reg[shareHash]) {
+      delete reg[shareHash];
+      writeShareRegistry(reg);
+    }
+    if (window.BatchPhotoDB && typeof window.BatchPhotoDB.deletePhotosByPrefix === "function") {
+      try {
+        return await window.BatchPhotoDB.deletePhotosByPrefix(getShareUidPrefix(shareHash));
+      } catch {}
+    }
+    return 0;
+  }
+  async function cleanupExpiredShareData(maxDays = 30, activeShareHash = "") {
+    const cutoff = Date.now() - Math.max(1, maxDays) * 86400000;
+    const reg = readShareRegistry();
+    let changed = false;
+    for (const [h, info] of Object.entries(reg)) {
+      if (activeShareHash && h === activeShareHash) continue;
+      const ts = Number(info?.lastOpenedAt || 0);
+      if (ts > 0 && ts < cutoff) {
+        await purgeShareLocalData(h);
+        changed = true;
+      }
+    }
+    if (!window.BatchPhotoDB) return;
+    try {
+      const allPhotos = await window.BatchPhotoDB.getAllPhotos();
+      const orphanHashes = new Set();
+      (allPhotos || []).forEach(p => {
+        const u = window.BatchPhotoDB.resolveUid ? window.BatchPhotoDB.resolveUid(p) : String(p?.uid || "");
+        if (!u.startsWith("share_")) return;
+        const parts = u.split("_");
+        const h = parts[1];
+        if (!h || (activeShareHash && h === activeShareHash)) return;
+        const createdAt = Number(p?.createdAt || p?.meta?.createdAt || 0);
+        if (!reg[h] && createdAt > 0 && createdAt < cutoff) {
+          orphanHashes.add(h);
+        }
+      });
+      for (const h of orphanHashes) {
+        await purgeShareLocalData(h);
+      }
+    } catch {}
+    if (changed) writeShareRegistry(readShareRegistry());
+  }
+
+  let _batchExportProgressTimer = null;
+  function setBatchExportProgress(percent, text) {
+    const box = controls.exportProgress || document.getElementById("batchExportProgress");
+    const fill = controls.exportProgressFill || document.getElementById("batchExportProgressFill");
+    const textEl = controls.exportProgressText || document.getElementById("batchExportProgressText");
+    if (!box) return;
+    box.hidden = false;
+    if (fill) fill.style.width = `${Math.max(0, Math.min(100, Number(percent) || 0))}%`;
+    if (textEl) textEl.textContent = text || "";
+    clearTimeout(_batchExportProgressTimer);
+    _batchExportProgressTimer = setTimeout(() => hideBatchExportProgress(), 120000);
+  }
+  function hideBatchExportProgress() {
+    clearTimeout(_batchExportProgressTimer);
+    const box = controls.exportProgress || document.getElementById("batchExportProgress");
+    const fill = controls.exportProgressFill || document.getElementById("batchExportProgressFill");
+    const textEl = controls.exportProgressText || document.getElementById("batchExportProgressText");
+    if (!box) return;
+    box.hidden = true;
+    if (fill) fill.style.width = "0%";
+    if (textEl) textEl.textContent = "";
+  }
+  function isInAppSocialBrowser() {
+    try {
+      const ua = navigator.userAgent || "";
+      return /Line\/|FBAN|FBAV|Instagram|MicroMessenger/i.test(ua);
+    } catch {
+      return false;
+    }
+  }
 
   const controls = {
     panel: null,
@@ -1209,6 +1639,16 @@
     downloadJsonBtn: null,
     restoreJsonBtn: null,
     jsonFileInput: null,
+    viewModeBtn: null,
+    shareUploadResultBtn: null,
+    exportProgress: null,
+    exportProgressFill: null,
+    exportProgressText: null,
+    shareExitSection: null,
+    exitShareBtn: null,
+    quickSearchInput: null,
+    quickSearchClearBtn: null,
+    quickSearchCount: null,
   };
 
   function initControls() {
@@ -1259,6 +1699,7 @@
     controls.toggleHideDoneBtn = document.getElementById("batchToggleHideDoneBtn");
     controls.toggleDoneText = document.getElementById("batchToggleDoneText");
     controls.toggleDoneIcon = document.getElementById("batchToggleDoneIcon");
+    controls.viewModeBtn = document.getElementById("batchViewModeBtn");
 
     controls.driveUploadBtn = document.getElementById("batchDriveUploadBtn");
     controls.driveRestoreBtn = document.getElementById("batchDriveRestoreBtn");
@@ -1266,6 +1707,12 @@
     controls.templateBtn = document.getElementById("batchMeterTemplateBtn");
     controls.a4ReportBtn = document.getElementById("batchA4ReportBtn");
     controls.exportZipBtn = document.getElementById("batchExportZipBtn");
+    controls.shareUploadResultBtn = document.getElementById("batchShareUploadResultBtn");
+    controls.exportProgress = document.getElementById("batchExportProgress");
+    controls.exportProgressFill = document.getElementById("batchExportProgressFill");
+    controls.exportProgressText = document.getElementById("batchExportProgressText");
+    controls.shareExitSection = document.getElementById("batchShareExitSection");
+    controls.exitShareBtn = document.getElementById("batchExitShareBtn");
     controls.a4AutoRotateWrap = document.getElementById("batchA4AutoRotateWrap");
     controls.a4AutoRotateChk = document.getElementById("batchA4AutoRotateChk");
     controls.watermarkModeWrap = document.getElementById("batchWatermarkModeWrap");
@@ -1277,15 +1724,34 @@
       controls.a4AutoRotateWrap?.classList.toggle("is-checked", Boolean(state.a4AutoRotate));
     }
     updateWatermarkModeUI();
-    if (state.isReadOnlyShare) {
-      if (controls.a4ReportBtn) controls.a4ReportBtn.style.display = "none";
-      if (controls.exportZipBtn) controls.exportZipBtn.style.display = "none";
-      if (controls.a4AutoRotateWrap) controls.a4AutoRotateWrap.style.display = "none";
-      if (controls.watermarkModeWrap) controls.watermarkModeWrap.style.display = "none";
-    }
     controls.downloadJsonBtn = document.getElementById("batchDownloadJsonBtn");
     controls.restoreJsonBtn = document.getElementById("batchRestoreJsonBtn");
     controls.jsonFileInput = document.getElementById("batchJsonFileInput");
+    controls.photoFilterRow = document.getElementById("batchPhotoFilterRow");
+    controls.photoStorageStat = document.getElementById("batchPhotoStorageStat");
+    controls.quickSearchInput = document.getElementById("batchQuickSearchInput");
+    controls.quickSearchClearBtn = document.getElementById("batchQuickSearchClearBtn");
+    controls.quickSearchCount = document.getElementById("batchQuickSearchCount");
+    applyListViewMode(state.listViewMode, { persist: false });
+  }
+
+  function applyListViewMode(mode, { persist = true } = {}) {
+    const isCompact = mode === "compact";
+    state.listViewMode = isCompact ? "compact" : "full";
+    if (persist) {
+      try { localStorage.setItem(BATCH_LIST_VIEW_MODE_LS_KEY, state.listViewMode); } catch {}
+    }
+    if (controls.list) {
+      controls.list.classList.toggle("is-compact", isCompact);
+    }
+    if (controls.viewModeBtn) {
+      controls.viewModeBtn.classList.toggle("is-active", isCompact);
+      controls.viewModeBtn.setAttribute("aria-pressed", String(isCompact));
+      controls.viewModeBtn.textContent = isCompact ? "☰ 精簡" : "🗂️ 完整";
+      controls.viewModeBtn.title = isCompact
+        ? "目前為精簡列表（一頁顯示多戶，點擊 ▾ 可展開單戶）；點擊切回完整大卡片"
+        : "目前為完整大卡片；點擊切換精簡列表";
+    }
   }
 
   // 關閉其他面板 (使用全域互斥管理器)
@@ -1426,23 +1892,239 @@
     }
   }
 
+  function normalizeBatchSearchText(val) {
+    return String(val == null ? "" : val).normalize("NFKC").toLowerCase().trim();
+  }
+
+  function normalizeBatchSearchCompact(val) {
+    return normalizeBatchSearchText(val).replace(/[-_\s\u3000]+/g, "");
+  }
+
+  function recordMatchesQuickSearch(r, rawQuery) {
+    const qRaw = normalizeBatchSearchText(rawQuery);
+    if (!qRaw) return true;
+    const qCompact = normalizeBatchSearchCompact(rawQuery);
+    const seqNum = r.seqNo != null ? String(r.seqNo).trim() : "";
+    if (qRaw.startsWith("#")) {
+      const seqToken = qCompact.replace(/^#+/, "");
+      return Boolean(seqToken) && seqNum === seqToken;
+    }
+    if (seqNum && qCompact && seqNum === qCompact) {
+      return true;
+    }
+    const custFormatted = formatCustNo(r.custNo || "");
+    const extraVals = r.extra && typeof r.extra === "object" ? Object.values(r.extra) : [];
+    const fields = [r.custNo, custFormatted, r.addr, r.code, r.pole, ...extraVals];
+    for (let i = 0; i < fields.length; i++) {
+      const val = fields[i];
+      if (val == null || val === "") continue;
+      if (normalizeBatchSearchText(val).includes(qRaw)) return true;
+      if (qCompact && normalizeBatchSearchCompact(val).includes(qCompact)) return true;
+    }
+    return false;
+  }
+
+  function syncQuickSearchFeedback(visibleCount) {
+    const hasQuickSearch = Boolean(String(state.quickSearchQuery || "").trim());
+    if (controls.quickSearchCount) {
+      controls.quickSearchCount.hidden = !hasQuickSearch;
+      if (hasQuickSearch) controls.quickSearchCount.textContent = `${visibleCount} 筆`;
+    }
+    if (controls.quickSearchClearBtn) {
+      controls.quickSearchClearBtn.hidden = !hasQuickSearch;
+    }
+    if (!controls.list) return;
+    let emptyEl = controls.list.querySelector("#batchQuickSearchEmpty");
+    if (hasQuickSearch && state.records.length > 0 && visibleCount === 0) {
+      if (!emptyEl) {
+        emptyEl = document.createElement("div");
+        emptyEl.id = "batchQuickSearchEmpty";
+        emptyEl.className = "batch-quick-search-empty";
+        emptyEl.textContent = "找不到符合此關鍵字或電號的資料（可嘗試只輸入電號後幾碼）";
+        controls.list.appendChild(emptyEl);
+      }
+    } else if (emptyEl) {
+      emptyEl.remove();
+    }
+  }
+
+  function clearQuickSearchInput(rerender = false) {
+    state.quickSearchQuery = "";
+    if (controls.quickSearchInput) controls.quickSearchInput.value = "";
+    if (controls.quickSearchCount) controls.quickSearchCount.hidden = true;
+    if (controls.quickSearchClearBtn) controls.quickSearchClearBtn.hidden = true;
+    controls.list?.querySelector("#batchQuickSearchEmpty")?.remove();
+    if (rerender) applyBatchCardVisibility();
+  }
+
   function shouldHideRecordCard(r) {
     if (!r) return true;
     if (r.filteredOut) return true;
-    if (state.hideInspected !== false && r.inspected && !r._keepVisibleWhileEditing) return true;
+    const hasQuickSearch = Boolean(String(state.quickSearchQuery || "").trim());
+    if (hasQuickSearch && !recordMatchesQuickSearch(r, state.quickSearchQuery)) return true;
+    const pf = state.photoStatusFilter || "all";
+    const cnt = r._photoCount || 0;
+    if (pf === "no_photo") {
+      if (cnt > 0) return true;
+      if (!hasQuickSearch && state.hideInspected !== false && r.inspected && !r._keepVisibleWhileEditing) return true;
+      return false;
+    }
+    if (pf === "has_photo") {
+      return cnt === 0;
+    }
+    if (pf === "today_photo") {
+      return !r._hasTodayPhoto;
+    }
+    if (!hasQuickSearch && state.hideInspected !== false && r.inspected && !r._keepVisibleWhileEditing) return true;
     return false;
   }
+
+  function applyBatchCardVisibility() {
+    if (!controls.list) return;
+    let visibleCount = 0;
+    (state.records || []).forEach((r, idx) => {
+      const hide = shouldHideRecordCard(r);
+      if (!hide) visibleCount++;
+      const card = controls.list.querySelector(`.v2-batch-item[data-meter-uid="${r.uid}"]`)
+        || controls.list.querySelector(`.v2-batch-item[data-meter-idx="${idx}"]`);
+      if (card) {
+        card.style.display = hide ? "none" : "";
+      }
+    });
+    syncQuickSearchFeedback(visibleCount);
+  }
+
+  function updatePhotoFilterUI() {
+    const row = controls.photoFilterRow || document.getElementById("batchPhotoFilterRow");
+    if (!row) return;
+    const active = state.photoStatusFilter || "all";
+    const base = (state.records || []).filter(r => !r.filteredOut);
+    let noCount = 0, hasCount = 0, todayCount = 0;
+    base.forEach(r => {
+      const cnt = r._photoCount || 0;
+      if (cnt > 0) {
+        hasCount++;
+        if (r._hasTodayPhoto) todayCount++;
+      } else {
+        noCount++;
+      }
+    });
+    const elAll = document.getElementById("batchPfAll");
+    const elNo = document.getElementById("batchPfNo");
+    const elHas = document.getElementById("batchPfHas");
+    const elToday = document.getElementById("batchPfToday");
+    if (elAll) elAll.textContent = String(base.length);
+    if (elNo) elNo.textContent = String(noCount);
+    if (elHas) elHas.textContent = String(hasCount);
+    if (elToday) elToday.textContent = String(todayCount);
+    row.querySelectorAll(".batch-photo-filter-pill").forEach(btn => {
+      btn.classList.toggle("is-active", btn.dataset.photoFilter === active);
+    });
+  }
+
+  function formatBatchStorageBytes(bytes) {
+    const n = Number(bytes) || 0;
+    if (n <= 0) return "0 MB";
+    if (n < 1024 * 1024) return `${Math.max(1, Math.round(n / 1024))} KB`;
+    return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  }
+
+  async function purgeOwnOrphanBatchPhotos() {
+    if (!window.BatchPhotoDB || state.isReadOnlyShare) return 0;
+    try {
+      const allPhotos = await window.BatchPhotoDB.getAllPhotos();
+      const validUids = new Set((state.records || []).map(r => r.uid));
+      const orphans = (allPhotos || []).filter((p) => {
+        const pUid = window.BatchPhotoDB.resolveUid(p);
+        return pUid && !pUid.startsWith("share_") && !validUids.has(pUid);
+      });
+      for (const p of orphans) {
+        const pUid = window.BatchPhotoDB.resolveUid(p);
+        try { await window.BatchPhotoDB.deletePhoto(pUid, p.id); } catch {}
+      }
+      return orphans.length;
+    } catch {
+      return 0;
+    }
+  }
+
+  function updateBatchPhotoStorageStat() {
+    const el = controls.photoStorageStat || document.getElementById("batchPhotoStorageStat");
+    if (!el) return;
+    let totalPhotos = 0;
+    let totalBytes = 0;
+    (state.records || []).forEach(r => {
+      totalPhotos += Number(r._photoCount) || 0;
+      totalBytes += Number(r._photoBytes) || 0;
+    });
+    const baseText = totalPhotos > 0
+      ? `📷 本批照片用量：${totalPhotos} 張 / ${formatBatchStorageBytes(totalBytes)}`
+      : "📷 本批照片用量：尚無照片（0 張）";
+
+    if (!state.isReadOnlyShare && state.orphanPhotoCount > 0) {
+      el.innerHTML = `
+        <div>${escapeHtml(baseText)}</div>
+        <div class="batch-orphan-photo-row">
+          <span>⚠️ 另有 <strong>${state.orphanPhotoCount}</strong> 張先前清單殘留相片（${escapeHtml(formatBatchStorageBytes(state.orphanPhotoBytes))}）</span>
+          <button id="batchCleanOrphanPhotosBtn" type="button" class="batch-orphan-clean-btn" title="僅清除不屬於目前清單的舊個人殘留照片">🧹 清理殘留</button>
+        </div>
+      `;
+      el.querySelector("#batchCleanOrphanPhotosBtn")?.addEventListener("click", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const count = state.orphanPhotoCount;
+        const sizeLabel = formatBatchStorageBytes(state.orphanPhotoBytes);
+        const doClean = async () => {
+          const removed = await purgeOwnOrphanBatchPhotos();
+          await refreshAllBatchPhotoSlots();
+          showToast(`🧹 已清除 ${removed} 張先前清單殘留相片！`);
+        };
+        if (window.GlobalModal && window.GlobalModal.confirm) {
+          window.GlobalModal.confirm(
+            `確定清除 <strong>${count} 張</strong>先前清單殘留的幽靈相片（約 ${escapeHtml(sizeLabel)}）？<br><small style="color:#64748b;">※ 目前清單已拍照片與進行中的派工分享照片完全不受影響。</small>`,
+            () => { doClean(); }
+          );
+        } else if (window.confirm(`確定清除 ${count} 張先前清單殘留相片（約 ${sizeLabel}）？`)) {
+          doClean();
+        }
+      });
+    } else {
+      el.textContent = baseText;
+    }
+  }
+
+  let _pendingFlyPopupSeq = 0;
 
   function shouldHideMarkerGroup(marker) {
     const group = marker?._batchClusterGroup;
     if (!group || !group.length) return false;
-    const hasVisibleFilter = group.some(item => !item.r.filteredOut);
-    if (!hasVisibleFilter) return true;
-    if (state.hideInspected === false) return false;
+    const activeGroup = group.filter(item => !item.r.filteredOut);
+    if (!activeGroup.length) return true;
     const hasOpenPopup = Boolean(marker.isPopupOpen && marker.isPopupOpen());
-    const hasEditingHold = group.some(item => item.r._keepVisibleWhileEditing);
-    if (hasOpenPopup || hasEditingHold) return false;
-    return group.every(item => item.r.inspected);
+    const hasEditingHold = activeGroup.some(item => item.r._keepVisibleWhileEditing);
+    const hasTempPeek = activeGroup.some(item => item.r._tempInspectPeek);
+    if (hasOpenPopup || hasEditingHold || hasTempPeek) return false;
+    const pf = state.photoStatusFilter || "all";
+    if (pf === "has_photo") {
+      return !activeGroup.some(item => (item.r._photoCount || 0) > 0);
+    }
+    if (pf === "today_photo") {
+      return !activeGroup.some(item => Boolean(item.r._hasTodayPhoto));
+    }
+    if (pf === "no_photo") {
+      return !activeGroup.some(item => (item.r._photoCount || 0) === 0 && !(state.hideInspected !== false && item.r.inspected));
+    }
+    if (state.hideInspected === false) return false;
+    return activeGroup.every(item => item.r.inspected);
+  }
+
+  function clearTempInspectPeeks(exceptUid = null) {
+    (state.records || []).forEach(r => {
+      if (!r._tempInspectPeek || r.uid === exceptUid) return;
+      if (r.marker?.isPopupOpen && r.marker.isPopupOpen()) return;
+      r._tempInspectPeek = false;
+      updateMarkerInspectedUI(r);
+    });
   }
 
   function releaseEditingHold(exceptUid = null) {
@@ -1606,9 +2288,10 @@
       const marker = e.popup?._source;
       const group = marker?._batchClusterGroup;
       if (!group || !group.length) return;
-      // 待 Leaflet 完成 popup 關閉狀態更新後，再自動收合已完成拍照的點位與卡片
+      // 待 Leaflet 完成 popup 關閉狀態更新後，再自動收合已完成拍照或暫時檢視的點位與卡片
       setTimeout(() => {
         group.forEach(item => {
+          item.r._tempInspectPeek = false;
           if (item.r._keepVisibleWhileEditing) {
             item.r._keepVisibleWhileEditing = false;
             updateCardInspectedUI(item.r);
@@ -1654,11 +2337,10 @@
   // 多條件勾選篩選模組 (支援手機抽屜式操作、多條件勾選、地圖標記與清單聯動)
   // ============================================================
 
-  // 自動探測資料中的可篩選欄位與各值分佈
-  function getFilterableDimensions() {
-    if (!state.records || !state.records.length) return [];
+  function collectFilterDimensionCandidates() {
+    if (!state.records || !state.records.length) return new Map();
     const candidates = new Map(); // colKey -> Map(val -> count)
-    const priorityKeys = ["型式", "契約", "相別", "定位型態", "檢定期限", "土木設備", "桿名", "營業區"];
+    const excludedKeys = new Set(["電號", "用電地址", "圖號座標", "電表表號", "電表號碼", "表號", "編號"]);
 
     state.records.forEach(r => {
       if (!r.extra) r.extra = {};
@@ -1669,15 +2351,22 @@
       if (r.inspectTerm && !r.extra["檢定期限"]) r.extra["檢定期限"] = r.inspectTerm;
       const extra = r.extra;
       for (const [k, rawVal] of Object.entries(extra)) {
-        if (!k) continue;
+        if (!k || excludedKeys.has(k)) continue;
         const v = String(rawVal === undefined || rawVal === null ? "" : rawVal).trim();
         if (!v) continue;
-        if (k === "電號" || k === "用電地址" || k === "圖號座標" || k === "電表表號" || k === "編號") continue;
         if (!candidates.has(k)) candidates.set(k, new Map());
         const valMap = candidates.get(k);
         valMap.set(v, (valMap.get(v) || 0) + 1);
       }
     });
+    return candidates;
+  }
+
+  // 自動探測資料中的可篩選欄位與各值分佈
+  function getFilterableDimensions() {
+    if (!state.records || !state.records.length) return [];
+    const candidates = collectFilterDimensionCandidates();
+    const priorityKeys = ["型式", "契約", "相別", "定位型態", "檢定期限", "土木設備", "桿名", "營業區"];
 
     const list = [];
     for (const [key, valMap] of candidates.entries()) {
@@ -1705,6 +2394,21 @@
     });
 
     return list;
+  }
+
+  function getFilterCommonSingletons() {
+    if (!state.records || !state.records.length) return [];
+    const candidates = collectFilterDimensionCandidates();
+    const singletons = [];
+    for (const [key, valMap] of candidates.entries()) {
+      if (valMap.size === 1) {
+        const [[val, count]] = Array.from(valMap.entries());
+        if (count === state.records.length) {
+          singletons.push({ key, val, count });
+        }
+      }
+    }
+    return singletons;
   }
 
   // 判定某筆記錄是否符合給定之篩選條件（純粹判定條件篩選，絕不混雜巡檢已跑隱藏狀態）
@@ -1743,6 +2447,8 @@
     }
 
     updateFilterStatusUI(filterMatchesCount);
+    updatePhotoFilterUI();
+    applyBatchCardVisibility();
   }
 
   // 更新篩選按鈕、狀態提示條與統計徽章 UI
@@ -1800,7 +2506,8 @@
   function openFilterDrawer() {
     if (!controls.filterDrawer || !controls.filterBody) return;
     const dims = getFilterableDimensions();
-    if (!dims.length) {
+    const singletons = getFilterCommonSingletons();
+    if (!dims.length && !singletons.length) {
       showToast("💡 請貼上包含「型式」、「契約」等完整表頭資料以啟用分類篩選", "dup");
       return;
     }
@@ -1815,7 +2522,7 @@
       }
     });
 
-    renderFilterDrawerBody(dims);
+    renderFilterDrawerBody(dims, singletons);
     updateDrawerMatchCount();
 
     controls.filterDrawer.classList.remove("is-hidden");
@@ -1831,10 +2538,19 @@
   }
 
   // 動態渲染抽屜內容
-  function renderFilterDrawerBody(dims) {
+  function renderFilterDrawerBody(dims, singletons = []) {
     if (!controls.filterBody) return;
 
-    const html = dims.map(dim => {
+    const commonHtml = singletons.length > 0 ? `
+      <div class="v2-filter-common-box">
+        <div class="v2-filter-common-title">📌 本批共通欄位（全部一致，無需篩選）</div>
+        <div class="v2-filter-common-pills">
+          ${singletons.map(s => `<span class="v2-filter-common-pill"><strong>${escapeHtml(s.key)}</strong>：${escapeHtml(s.val)}</span>`).join("")}
+        </div>
+      </div>
+    ` : "";
+
+    const dimsHtml = dims.map(dim => {
       const selectedSet = drawerFilters[dim.key] || new Set();
 
       const chipsHtml = dim.values.map(v => {
@@ -1865,7 +2581,11 @@
       `;
     }).join("");
 
-    controls.filterBody.innerHTML = html;
+    const emptyDimsHint = !dims.length
+      ? `<div class="v2-filter-common-empty">目前各欄位均為單一共通值；若清單包含 2 種以上不同值（例如多個日序或抄表員）即會自動顯示於此處供勾選篩選。</div>`
+      : "";
+
+    controls.filterBody.innerHTML = commonHtml + dimsHtml + emptyDimsHint;
 
     // 綁定 Chip 點擊切換
     controls.filterBody.querySelectorAll(".v2-filter-chip").forEach(chip => {
@@ -1963,6 +2683,54 @@
     if (!records.length) {
       showToast("無法辨識資料，請確認是否包含用電地址或圖號座標！", "error");
       return;
+    }
+
+    let pasteMode = "replace";
+    const hadPrevRecords = Array.isArray(state.records) && state.records.length > 0;
+    if (hadPrevRecords) {
+      let existingPhotoCount = 0;
+      if (window.BatchPhotoDB) {
+        try {
+          const allPhotos = await window.BatchPhotoDB.getAllPhotos();
+          const validUids = new Set(state.records.map(r => r.uid));
+          existingPhotoCount = (allPhotos || []).filter(p => validUids.has(window.BatchPhotoDB.resolveUid(p))).length;
+        } catch {}
+      }
+      if (!existingPhotoCount) {
+        existingPhotoCount = state.records.reduce((s, r) => s + (Number(r._photoCount) || 0), 0);
+      }
+
+      if (window.GlobalModal && window.GlobalModal.show) {
+        const photoWarnHtml = existingPhotoCount > 0
+          ? `<div style="margin-top:8px;background:#fffbeb;border:1px solid #f59e0b;border-radius:6px;padding:8px 10px;color:#92400e;font-size:12px;">📸 <strong>注意：目前清單已拍攝 ${existingPhotoCount} 張現場照片！</strong><br>若選「清空舊資料並取代」，舊電表與這 ${existingPhotoCount} 張照片將一併被清除（避免產生殘留幽靈檔）；建議先取消並按「☁️ 上傳雲端／打包 ZIP」，或選「合併追加」。</div>`
+          : `<div style="margin-top:6px;font-size:12px;color:#64748b;">選「合併追加」將保留原有清單與已跑狀態；選「清空取代」將覆蓋為這次新貼上的清單。</div>`;
+
+        const choice = await new Promise((resolve) => {
+          window.GlobalModal.show({
+            title: "⚠️ 本機已有現有批次電表清單",
+            content: `<div style="font-size:13px;line-height:1.6;color:#1e293b;">
+              本機目前已有 <strong>${state.records.length} 筆</strong>電表${existingPhotoCount > 0 ? `（含 <strong>${existingPhotoCount} 張照片</strong>）` : ""}，本次新貼上解析出 <strong>${records.length} 筆</strong>：
+              ${photoWarnHtml}
+            </div>`,
+            type: "confirm",
+            confirmText: "➕ 合併追加到現有",
+            discardText: "🗑️ 清空舊資料並取代",
+            cancelText: "取消",
+            onConfirm: () => resolve("merge"),
+            onDiscard: () => resolve("replace"),
+            onCancel: () => resolve("cancel")
+          });
+        });
+        if (choice === "cancel") return;
+        pasteMode = choice;
+      } else {
+        const okReplace = window.confirm(
+          `本機目前已有 ${state.records.length} 筆電表` +
+          (existingPhotoCount > 0 ? `與 ${existingPhotoCount} 張照片` : "") +
+          `，確定要用新貼上的 ${records.length} 筆清空取代？（按確定清空取代，按取消不動作）`
+        );
+        if (!okReplace) return;
+      }
     }
 
     state.isProcessing = true;
@@ -2128,14 +2896,46 @@
     }
     await Promise.all(workers);
 
-    state.records = records.filter(r => Number.isFinite(r.lat) && Number.isFinite(r.lng));
-    state.records.forEach(r => {
+    const geocodedRecords = records.filter(r => Number.isFinite(r.lat) && Number.isFinite(r.lng));
+    geocodedRecords.forEach(r => {
       if (!r.extra) r.extra = {};
       r.extra["定位型態"] = r.locType === "doorplate" ? "🏠 門牌定位" : (r.locType === "fallback" ? "⚡ 圖號保底" : "⚡ 圖號定位");
       if (r.pole && !r.extra["土木設備"]) r.extra["土木設備"] = r.pole;
       if (r.inspectTerm && !r.extra["檢定期限"]) r.extra["檢定期限"] = r.inspectTerm;
     });
+
+    let addedCount = geocodedRecords.length;
+    if (pasteMode === "merge" && hadPrevRecords) {
+      const existingKeys = new Set(state.records.map(r => {
+        const normCust = String(r.custNo || "").replace(/[^0-9A-Za-z]/g, "");
+        return normCust || `${r.addr || ""}|${r.code || ""}`;
+      }));
+      let maxSeq = state.records.reduce((m, r) => Math.max(m, Number(r.seqNo) || 0), 0);
+      const toAppend = [];
+      geocodedRecords.forEach((r) => {
+        const key = String(r.custNo || "").replace(/[^0-9A-Za-z]/g, "") || `${r.addr || ""}|${r.code || ""}`;
+        if (existingKeys.has(key)) return;
+        existingKeys.add(key);
+        maxSeq += 1;
+        r.seqNo = maxSeq;
+        r.uid = "bm_" + Date.now() + "_" + Math.random().toString(36).slice(2, 8) + "_" + maxSeq;
+        toAppend.push(r);
+      });
+      addedCount = toAppend.length;
+      state.records = [...state.records, ...toAppend];
+    } else {
+      if (hadPrevRecords && geocodedRecords.length > 0 && window.BatchPhotoDB) {
+        try {
+          if (typeof window.BatchPhotoDB.clearOwnPhotos === "function") await window.BatchPhotoDB.clearOwnPhotos();
+          else if (typeof window.BatchPhotoDB.clearAllPhotos === "function") await window.BatchPhotoDB.clearAllPhotos();
+        } catch {}
+      }
+      state.records = geocodedRecords;
+      state.photoStatusFilter = "all";
+    }
+
     state.activeFilters = {};
+    clearQuickSearchInput(false);
 
     state.isProcessing = false;
     controls.startBtn.disabled = false;
@@ -2152,8 +2952,14 @@
     // 繪製地圖標記、文字標籤與清單卡片
     renderBatchMarkers();
     renderBatchList();
-    updateSummaryBadges(doorplateSuccess, gridCount, fallbackCount);
+    if (pasteMode === "merge" && hadPrevRecords) {
+      updateSummaryBadges();
+    } else {
+      updateSummaryBadges(doorplateSuccess, gridCount, fallbackCount);
+    }
+    updatePatrolToggleUI();
     updateFilterStatusUI(state.records.length);
+    await refreshAllBatchPhotoSlots();
 
     // 切換至結果頁
     switchTab("list");
@@ -2170,7 +2976,9 @@
       setPanelOpen(true);
     }
 
-    showToast(`🎉 批次標記完成！成功定位 ${state.records.length} / ${total} 筆地址（已自動隱藏底圖設備標籤）`);
+    showToast(pasteMode === "merge" && hadPrevRecords
+      ? `➕ 已合併追加 ${addedCount} 筆新電表（目前共 ${state.records.length} 筆，原照片已保留）`
+      : `🎉 批次標記完成！成功定位 ${state.records.length} / ${total} 筆地址（已自動隱藏底圖設備標籤）`);
   }
 
   function updatePatrolToggleUI() {
@@ -2179,7 +2987,7 @@
       controls.toggleHideDoneBtn.classList.toggle("is-active", isHiding);
     }
     if (controls.toggleDoneText) {
-      controls.toggleDoneText.textContent = isHiding ? "隱藏已跑中" : "顯示全部中";
+      controls.toggleDoneText.textContent = isHiding ? "隱藏已跑" : "顯示全部";
     }
     if (controls.toggleDoneIcon) {
       controls.toggleDoneIcon.textContent = isHiding ? "👁️" : "👁️‍🗨️";
@@ -2256,10 +3064,8 @@
         <div style="color:#334155;font-size:11px;line-height:1.4;">📍 <strong>地址：</strong>${escapeHtml(r.addr || "--")}</div>
         ${chips.length > 0 ? `<div class="v2-batch-chips-row" style="margin-top:3px;">${chips.join("")}</div>` : ""}
         ${popupCollapseHtml}
-        ${!state.isReadOnlyShare ? `
-        <!-- 多張拍照存證 -->
+        <!-- 多張現場拍照 -->
         ${buildBatchPhotoActionsHtml(r)}
-        ` : ""}
         <!-- 每戶卡片底部專屬操作：已跑隱藏、導航與移除按鈕 (手機排版適應) -->
         <div class="batch-popup-item-actions">
           <button type="button" class="batch-popup-act-btn is-inspect ${r.inspected ? 'is-done' : ''}" data-act-uid="${r.uid}" onclick="event.stopPropagation(); window.__toggleBatchInspected?.('${r.uid}');" title="${r.inspected ? '點擊取消已跑並恢復顯示' : '標記此點已巡檢並隱藏'}">
@@ -2366,7 +3172,7 @@
       // 2. 地圖醒目標籤 Tooltip (同座標整合顯示，徹底避免疊在一起)
       let labelHtml = "";
       const hasPhotoBadge = Boolean(primaryRec._photoCount && primaryRec._photoCount > 0);
-      const photoBadgeHtml = hasPhotoBadge ? `<span class="batch-label-photo-badge" title="已存證 ${primaryRec._photoCount} 張相片">📷${primaryRec._photoCount > 1 ? primaryRec._photoCount : ""}</span>` : "";
+      const photoBadgeHtml = hasPhotoBadge ? `<span class="batch-label-photo-badge" title="已拍攝 ${primaryRec._photoCount} 張相片">📷${primaryRec._photoCount > 1 ? primaryRec._photoCount : ""}</span>` : "";
 
       if (!isCluster) {
         const formattedCustNo = formatCustNo(primaryRec.custNo);
@@ -2389,7 +3195,7 @@
           <div class="batch-map-label ${badgeClass} is-cluster-label">
             <div class="batch-map-label-header">
               <span class="batch-label-index">${indicesStr}</span>
-              ${group.some(g => g.r._photoCount > 0) ? '<span class="batch-label-photo-badge" title="群組內已有存證相片">📷</span>' : ''}
+              ${group.some(g => g.r._photoCount > 0) ? '<span class="batch-label-photo-badge" title="群組內已有現場相片">📷</span>' : ''}
               <span class="batch-label-multi-badge">${tagText}</span>
             </div>
             <div class="batch-label-text">${escapeHtml(displayAddrText)}</div>
@@ -2477,6 +3283,7 @@
     if (!controls.list) return;
     if (!state.records.length) {
       controls.list.innerHTML = `<div style="text-align:center;padding:24px 8px;color:#94a3b8;font-size:12px;">尚未標記任何電表，請在第一頁貼上並點擊開始標記。</div>`;
+      syncQuickSearchFeedback(0);
       return;
     }
 
@@ -2528,16 +3335,21 @@
       const isHidden = shouldHideRecordCard(r);
       const navUrl = (Number.isFinite(r.lat) && Number.isFinite(r.lng)) ? googleNavUrl(r.lat, r.lng) : "";
 
+      const photoCnt = Number(r._photoCount) || 0;
       return `
         <div class="v2-batch-item ${r.inspected ? 'is-inspected' : ''}" data-meter-idx="${idx}" data-meter-uid="${r.uid}" ${isHidden ? 'style="display:none;"' : ""}>
           <div class="v2-batch-item-title">
-            <span style="font-weight:700;display:flex;align-items:center;gap:4px;">
-              #${r.seqNo} ${escapeHtml(r.addr || r.code || formattedCustNo)}
-              ${r.inspected ? '<span class="v2-batch-badge-inspected">✓ 已跑</span>' : ''}
+            <span class="v2-batch-item-title-text">
+              ${r.inspected ? '<span class="v2-batch-badge-inspected">✓ 已跑</span>' : ''}#${r.seqNo} ${escapeHtml(r.addr || r.code || formattedCustNo)}
             </span>
-            <div style="display:flex;gap:4px;align-items:center;flex-shrink:0;">
+            <div class="v2-batch-compact-actions">
+              <button type="button" class="batch-compact-act-btn is-photo ${photoCnt > 0 ? 'has-photos' : ''}" data-compact-photo-uid="${escapeHtml(r.uid)}" onclick="event.stopPropagation(); window.__triggerBatchPhoto?.('${escapeHtml(r.uid)}');" title="現場拍照">📷${photoCnt > 0 ? photoCnt : ''}</button>
+              <button type="button" class="batch-compact-act-btn is-expand" data-compact-expand-uid="${escapeHtml(r.uid)}" onclick="event.stopPropagation(); window.__toggleBatchCardExpand?.('${escapeHtml(r.uid)}');" title="展開此戶完整資料與已跑操作">▾</button>
+            </div>
+            <div class="v2-batch-item-badges">
               ${sharedBadge}
               ${typeBadge}
+              <button type="button" class="v2-batch-compact-collapse-btn" onclick="event.stopPropagation(); window.__toggleBatchCardExpand?.('${escapeHtml(r.uid)}');" title="收合回精簡列">▴</button>
             </div>
           </div>
           <div class="v2-batch-item-meta">
@@ -2547,10 +3359,8 @@
           </div>
           ${chips.length > 0 ? `<div class="v2-batch-chips-row">${chips.join("")}</div>` : ""}
           ${cardCollapseHtml}
-          ${!state.isReadOnlyShare ? `
-          <!-- 多張拍照存證 -->
+          <!-- 多張現場拍照 -->
           ${buildBatchPhotoActionsHtml(r)}
-          ` : ""}
           <div class="v2-batch-item-footer">
             <button type="button" class="batch-item-act-btn is-inspect ${r.inspected ? 'is-done' : ''}" data-act-uid="${r.uid}" onclick="event.stopPropagation(); window.__toggleBatchInspected?.('${r.uid}');" title="${r.inspected ? '點擊取消已跑並恢復顯示' : '標記此點已巡檢並隱藏'}">
               ${r.inspected ? '✓ 已跑 (點擊復原)' : '👁️ 標記已跑'}
@@ -2573,6 +3383,8 @@
     }).join("");
 
     controls.list.innerHTML = html;
+    applyListViewMode(state.listViewMode, { persist: false });
+    syncQuickSearchFeedback(state.records.filter(r => !shouldHideRecordCard(r)).length);
     refreshAllBatchPhotoSlots();
 
     // 綁定卡片點擊聚焦
@@ -2580,21 +3392,31 @@
       el.addEventListener("click", () => {
         const uid = el.dataset.meterUid;
         releaseEditingHold(uid);
+        clearTempInspectPeeks(uid);
         const r = state.records.find(item => item.uid === uid) || state.records[parseInt(el.dataset.meterIdx, 10)];
         const map = getMap();
         if (map && r && Number.isFinite(r.lat) && Number.isFinite(r.lng)) {
           if (!state.showLabels) {
             toggleBatchLabels(true); // 使用者點選特定項目查看時，自動還原顯示標籤與標記
           }
+          r._tempInspectPeek = true;
           if (r.marker && !state.layerGroup.hasLayer(r.marker)) {
             state.layerGroup.addLayer(r.marker);
             if (state.showLabels && r.marker.getTooltip()) {
               r.marker.openTooltip();
             }
           }
+          const flySeq = ++_pendingFlyPopupSeq;
           map.flyTo([r.lat, r.lng], Math.max(map.getZoom(), 17), { duration: 0.8 });
           if (r.marker) {
             setTimeout(() => {
+              if (flySeq !== _pendingFlyPopupSeq) return;
+              if (!state.layerGroup.hasLayer(r.marker)) {
+                state.layerGroup.addLayer(r.marker);
+                if (state.showLabels && r.marker.getTooltip()) {
+                  r.marker.openTooltip();
+                }
+              }
               r.marker.openPopup();
               // 若為同變壓器多電表，自動將彈窗內對應電表捲入視野並短暫高亮
               setTimeout(() => {
@@ -2616,7 +3438,7 @@
   // 匯出帶座標與導航連結的 Excel
   
   // ==========================================
-  // 批次電表專屬相片管理、A4橫式存證報表與ZIP打包模組
+  // 批次電表專屬相片管理、A4橫式拍照報表與ZIP打包模組
   // ==========================================
 
   // --- 1. 下載標準 6 欄位公版 Excel 範本 ---
@@ -2660,6 +3482,7 @@
   // --- 2. 現場拍照、防偽浮水印與縮圖管理 ---
   let _activePhotoTarget = null;
   let _cameraInputEl = null;
+  let _galleryInputEl = null;
 
   function ensureCameraInput() {
     if (_cameraInputEl && document.body.contains(_cameraInputEl)) return _cameraInputEl;
@@ -2678,43 +3501,78 @@
     return input;
   }
 
+  function ensureGalleryInput() {
+    if (_galleryInputEl && document.body.contains(_galleryInputEl)) return _galleryInputEl;
+    let input = document.getElementById("batchGalleryInput");
+    if (!input) {
+      input = document.createElement("input");
+      input.type = "file";
+      input.id = "batchGalleryInput";
+      input.accept = "image/*";
+      input.multiple = true;
+      input.style.display = "none";
+      document.body.appendChild(input);
+    }
+    input.onchange = handleCameraPhotoCaptured;
+    _galleryInputEl = input;
+    return input;
+  }
+
   function buildBatchPhotoActionsHtml(r) {
+    const safeUid = escapeHtml(r.uid);
     return `
-      <div class="batch-card-photo-actions" data-photo-uid="${escapeHtml(r.uid)}">
-        <button type="button" class="batch-photo-btn batch-photo-add-btn" id="photo_btn_${escapeHtml(r.uid)}" onclick="event.stopPropagation(); window.__triggerBatchPhoto('${escapeHtml(r.uid)}');" title="拍攝照片存證（支援多張連拍）">
-          📷 拍照
-        </button>
-        <div class="batch-photo-thumbs-grid" id="photo_thumbs_${escapeHtml(r.uid)}" style="display:none;"></div>
+      <div class="batch-card-photo-actions" data-photo-uid="${safeUid}">
+        <div class="batch-photo-btn-row">
+          <button type="button" class="batch-photo-btn batch-photo-add-btn" id="photo_btn_${safeUid}" onclick="event.stopPropagation(); window.__triggerBatchPhoto('${safeUid}');" title="現場拍照（支援多張連拍）">
+            📷 拍照
+          </button>
+          <button type="button" class="batch-photo-btn batch-photo-gallery-btn" onclick="event.stopPropagation(); window.__triggerBatchGallery('${safeUid}');" title="從手機或電腦相簿選取相片（支援多選，自動讀取原拍攝日期）">
+            🖼️ 相簿
+          </button>
+        </div>
+        <div class="batch-photo-thumbs-grid" id="photo_thumbs_${safeUid}" style="display:none;"></div>
       </div>
     `;
   }
 
   window.__triggerBatchPhoto = function(uid, type = "auto") {
-    if (state.isReadOnlyShare) {
-      showToast("此地圖為唯讀巡查模式，不支援拍照存證功能！", "dup");
-      return;
-    }
     if (!window.BatchPhotoDB) {
       showToast("批次相片資料庫模組載入中，請稍候重試", "error");
       return;
     }
-    _activePhotoTarget = { uid, type: type || "auto" };
+    _activePhotoTarget = { uid, type: type || "auto", source: "camera" };
     const input = ensureCameraInput();
     input.value = "";
     input.click();
   };
 
+  window.__triggerBatchGallery = function(uid, type = "auto") {
+    if (!window.BatchPhotoDB) {
+      showToast("批次相片資料庫模組載入中，請稍候重試", "error");
+      return;
+    }
+    _activePhotoTarget = { uid, type: type || "auto", source: "gallery" };
+    const input = ensureGalleryInput();
+    input.value = "";
+    input.click();
+  };
+
   async function handleCameraPhotoCaptured(e) {
-    const file = e.target.files?.[0];
-    if (!file || !_activePhotoTarget) return;
-    const { uid, type } = _activePhotoTarget;
+    const files = Array.from(e.target.files || []).filter(Boolean);
+    if (!files.length || !_activePhotoTarget) return;
+    const { uid, type, source } = _activePhotoTarget;
     const record = state.records.find(r => r.uid === uid);
     if (!record) return;
 
-    showToast("📷 正在壓印防偽浮水印與儲存照片...", "dup");
+    showToast(
+      files.length > 1
+        ? `🖼️ 正在匯入 ${files.length} 張相片並壓印浮水印...`
+        : (source === "gallery" ? "🖼️ 正在匯入相片並壓印浮水印..." : "📷 正在壓印防偽浮水印與儲存照片..."),
+      "dup"
+    );
 
     let gpsStr = "";
-    if (navigator.geolocation) {
+    if (source !== "gallery" && navigator.geolocation) {
       try {
         const pos = await new Promise((res) => {
           const t = setTimeout(() => res(null), 3000);
@@ -2734,16 +3592,27 @@
     }
 
     try {
-      const meta = {
-        custNo: record.custNo,
-        addr: record.addr,
-        code: record.code,
-        pole: record.pole,
-        gps: gpsStr,
-        type,
-        skipAutoRefresh: true
-      };
-      await window.BatchPhotoDB.savePhoto(uid, record.custNo, type, file, meta);
+      let successCount = 0;
+      for (const file of files) {
+        const captured = window.BatchPhotoDB?.extractPhotoCaptureDate
+          ? await window.BatchPhotoDB.extractPhotoCaptureDate(file)
+          : null;
+        const meta = {
+          custNo: record.custNo,
+          addr: record.addr,
+          code: record.code,
+          pole: record.pole,
+          gps: gpsStr,
+          type,
+          skipAutoRefresh: true
+        };
+        if (captured) {
+          meta.createdAt = captured.createdAt;
+          meta.timeStr = captured.timeStr;
+        }
+        await window.BatchPhotoDB.savePhoto(uid, record.custNo, type, file, meta);
+        successCount += 1;
+      }
       const savedList = await window.BatchPhotoDB.getPhotoListForUid(uid);
       const rec = state.records.find(r => r.uid === uid);
       if (rec) {
@@ -2751,12 +3620,18 @@
         rec._keepVisibleWhileEditing = Boolean(state.hideInspected !== false);
         rec._photoCount = savedList.length;
         updateRecordMarkerLabel(rec);
-        // 智慧判斷：拍照即代表已現場查驗，自動標記為已跑，同時保留目前操作中的標籤與卡片以利續拍或刪照
+        // 智慧判斷：拍照或相簿補傳即代表已現場查驗，自動標記為已跑，同時保留目前操作中的標籤與卡片以利續拍或刪照
         setRecordInspectedState(rec, true);
       }
-      showToast(rec && rec._keepVisibleWhileEditing
-        ? "✅ 已拍照並標記已跑！暫保留顯示供續拍或刪照，關閉彈窗或點擊「完成隱藏」後自動收合"
-        : "✅ 現場相片已安全存證！");
+      if (rec && rec._keepVisibleWhileEditing) {
+        showToast(successCount > 1
+          ? `✅ 已匯入 ${successCount} 張相片並標記已跑！暫保留顯示供續傳或刪照，關閉彈窗或點擊「完成隱藏」後自動收合`
+          : "✅ 已儲存相片並標記已跑！暫保留顯示供續拍或刪照，關閉彈窗或點擊「完成隱藏」後自動收合");
+      } else {
+        showToast(successCount > 1
+          ? `✅ 已成功從相簿匯入 ${successCount} 張相片！`
+          : "✅ 現場相片已安全儲存！");
+      }
       await refreshBatchPhotoSlotsForUid(uid);
     } catch (err) {
       console.error("照片儲存失敗：", err);
@@ -2789,8 +3664,75 @@
 
   const _batchThumbUrlsByUid = new Map();
   let _lightboxPreviewUrl = null;
+  let _lightboxCurrentBlob = null;
+  let _lightboxCurrentFileName = "";
   let _lightboxRenderSeq = 0;
   let _lightboxState = { list: [], idx: 0, record: null };
+  let _batchLbZoom = 1;
+  let _batchLbPanX = 0;
+  let _batchLbPanY = 0;
+  let _batchLbDragging = false;
+  let _batchLbDidDrag = false;
+  let _batchLbDragStartX = 0;
+  let _batchLbDragStartY = 0;
+  let _batchLbDragBasePanX = 0;
+  let _batchLbDragBasePanY = 0;
+  let _batchLbPinchStartDist = 0;
+  let _batchLbPinchStartZoom = 1;
+
+  function applyBatchLightboxTransform() {
+    const modal = document.getElementById("batchPhotoLightboxModal");
+    if (!modal) return;
+    const imgEl = modal.querySelector("#batchPhotoLightboxImg");
+    const resetBtn = modal.querySelector("#batchPhotoZoomResetBtn");
+    if (_batchLbZoom <= 1.01) {
+      _batchLbZoom = 1;
+      _batchLbPanX = 0;
+      _batchLbPanY = 0;
+    }
+    if (imgEl) {
+      const parts = [];
+      if (_batchLbPanX || _batchLbPanY) parts.push(`translate(${_batchLbPanX.toFixed(1)}px, ${_batchLbPanY.toFixed(1)}px)`);
+      if (_batchLbZoom !== 1) parts.push(`scale(${_batchLbZoom.toFixed(3)})`);
+      imgEl.style.transform = parts.join(" ");
+      imgEl.style.cursor = _batchLbDragging ? "grabbing" : (_batchLbZoom > 1.01 ? "grab" : "zoom-in");
+    }
+    if (resetBtn) {
+      resetBtn.textContent = `${Math.round(_batchLbZoom * 100)}%`;
+    }
+  }
+
+  function resetBatchLightboxZoom() {
+    _batchLbZoom = 1;
+    _batchLbPanX = 0;
+    _batchLbPanY = 0;
+    _batchLbDragging = false;
+    _batchLbDidDrag = false;
+    applyBatchLightboxTransform();
+  }
+
+  function setBatchLightboxZoom(nextZoom, clientX, clientY) {
+    const clamped = Math.max(1, Math.min(6, nextZoom));
+    const prev = _batchLbZoom;
+    if (Math.abs(clamped - prev) < 0.001) return;
+    if (clamped <= 1.01) {
+      _batchLbZoom = 1;
+      _batchLbPanX = 0;
+      _batchLbPanY = 0;
+    } else {
+      const imgEl = document.getElementById("batchPhotoLightboxImg");
+      if (imgEl && Number.isFinite(clientX) && Number.isFinite(clientY)) {
+        const rect = imgEl.getBoundingClientRect();
+        const curCx = rect.left + rect.width / 2;
+        const curCy = rect.top + rect.height / 2;
+        const k = clamped / prev;
+        _batchLbPanX += (1 - k) * (clientX - curCx);
+        _batchLbPanY += (1 - k) * (clientY - curCy);
+      }
+      _batchLbZoom = clamped;
+    }
+    applyBatchLightboxTransform();
+  }
 
   function normalizeWatermarkMode(mode) {
     return (mode === "extend" || mode === "off" || mode === "overlay") ? mode : "overlay";
@@ -2806,6 +3748,11 @@
         btn.setAttribute("aria-pressed", String(active));
       });
     }
+    const advWmLabel = document.getElementById("batchAdvWmLabel");
+    if (advWmLabel) {
+      const labelMap = { overlay: "浮水印：內嵌底部", extend: "浮水印：底部延伸", off: "浮水印：關閉" };
+      advWmLabel.textContent = labelMap[mode] || "浮水印：內嵌底部";
+    }
   }
 
   async function refreshBatchPhotoSlotsForUid(uid) {
@@ -2816,16 +3763,24 @@
 
       // 智慧連動判定：根據剩餘相片數自動判定是否已跑 (有照片皆為已跑，0張自動恢復為未跑)
       const photoCount = photos.length;
+      const todayKey = getTodayLocalDateKey();
       const rec = state.records.find(r => r.uid === uid);
       if (rec) {
         rec._photoCount = photoCount;
+        rec._hasTodayPhoto = photos.some(p => getBatchPhotoDateKey(p) === todayKey);
+        rec._photoBytes = photos.reduce((s, p) => s + (Number(p?.size || p?.blob?.size) || 0), 0);
         updateRecordMarkerLabel(rec);
         if (photoCount > 0 && !rec.inspected) {
           setRecordInspectedState(rec, true);
         } else if (photoCount === 0 && rec.inspected) {
           setRecordInspectedState(rec, false);
+        } else {
+          updateCardInspectedUI(rec);
+          updateMarkerInspectedUI(rec);
         }
       }
+      updatePhotoFilterUI();
+      updateBatchPhotoStorageStat();
     } catch (e) {
       console.warn("更新相片槽失敗：", e);
     }
@@ -2836,13 +3791,14 @@
     for (const r of state.records) {
       await refreshBatchPhotoSlotsForUid(r.uid);
     }
+    await refreshAllBatchPhotoSlots();
   };
 
   function updateRecordMarkerLabel(record) {
     if (!record || !record.marker) return;
     try {
       const badgeClass = record.locType === "doorplate" ? "is-doorplate" : (record.locType === "fallback" ? "is-fallback" : "is-grid");
-      const photoBadgeHtml = record._photoCount > 0 ? `<span class="batch-label-photo-badge" title="已存證 ${record._photoCount} 張相片">📷${record._photoCount > 1 ? record._photoCount : ""}</span>` : "";
+      const photoBadgeHtml = record._photoCount > 0 ? `<span class="batch-label-photo-badge" title="已拍攝 ${record._photoCount} 張相片">📷${record._photoCount > 1 ? record._photoCount : ""}</span>` : "";
       const formattedCustNo = formatCustNo(record.custNo);
       const labelHtml = `
         <div class="batch-map-label ${badgeClass}">
@@ -2870,9 +3826,12 @@
         if (url) nextUrls.push(url);
         const safeUid = escapeHtml(uid);
         const safePhotoId = escapeHtml(photo.id);
+        const isSolo = Boolean(photo.soloPage || photo.meta?.soloPage);
+        const soloBadge = isSolo ? `<span class="batch-photo-solo-badge" title="A4 報表獨佔滿版一頁">滿版</span>` : "";
         return `
-          <div class="batch-photo-thumb-wrap" onclick="event.stopPropagation(); window.__previewBatchPhoto('${safeUid}', '${safePhotoId}');" title="第 ${idx + 1} 張（點擊放大預覽）">
+          <div class="batch-photo-thumb-wrap" onclick="event.stopPropagation(); window.__previewBatchPhoto('${safeUid}', '${safePhotoId}');" title="第 ${idx + 1} 張（點擊放大預覽、調順序或設滿版）">
             <span class="batch-photo-thumb-badge">#${idx + 1}</span>
+            ${soloBadge}
             <img class="batch-photo-thumb-img" src="${url}" alt="照片${idx + 1}" />
             <button type="button" class="batch-photo-thumb-del" onclick="event.stopPropagation(); window.__deleteBatchPhoto('${safeUid}', '${safePhotoId}');" title="刪除此相片">×</button>
           </div>
@@ -2884,6 +3843,10 @@
         b.classList.add("has-photo");
         b.innerHTML = `📷 ＋拍照 (${photos.length} 張)`;
       });
+      document.querySelectorAll(`.batch-compact-act-btn.is-photo[data-compact-photo-uid="${uid}"]`).forEach(cb => {
+        cb.classList.add("has-photos");
+        cb.textContent = `📷${photos.length}`;
+      });
       grids.forEach(g => {
         g.style.display = "grid";
         g.innerHTML = thumbsHtml;
@@ -2893,6 +3856,10 @@
       btns.forEach(b => {
         b.classList.remove("has-photo");
         b.innerHTML = "📷 拍照";
+      });
+      document.querySelectorAll(`.batch-compact-act-btn.is-photo[data-compact-photo-uid="${uid}"]`).forEach(cb => {
+        cb.classList.remove("has-photos");
+        cb.textContent = "📷";
       });
       grids.forEach(g => {
         g.style.display = "none";
@@ -2905,22 +3872,36 @@
     if (!window.BatchPhotoDB) return;
     try {
       const allPhotos = await window.BatchPhotoDB.getAllPhotos();
-      state.records.forEach(r => { r._photoCount = 0; });
+      const todayKey = getTodayLocalDateKey();
+      state.records.forEach(r => { r._photoCount = 0; r._hasTodayPhoto = false; r._photoBytes = 0; });
       const validUids = new Set(state.records.map(r => r.uid));
       const photosByUid = new Map();
+      let orphanCount = 0;
+      let orphanBytes = 0;
       allPhotos.forEach(p => {
         const pUid = window.BatchPhotoDB.resolveUid(p);
         if (validUids.has(pUid)) {
           if (!photosByUid.has(pUid)) photosByUid.set(pUid, []);
           photosByUid.get(pUid).push(p);
+        } else if (!state.isReadOnlyShare && pUid && !pUid.startsWith("share_")) {
+          orphanCount++;
+          orphanBytes += Number(p?.size || p?.blob?.size) || 0;
         }
       });
+      state.orphanPhotoCount = state.isReadOnlyShare ? 0 : orphanCount;
+      state.orphanPhotoBytes = state.isReadOnlyShare ? 0 : orphanBytes;
 
       state.records.forEach(r => {
         const list = window.BatchPhotoDB.sortPhotos(photosByUid.get(r.uid) || []);
         r._photoCount = list.length;
+        r._hasTodayPhoto = list.some(p => getBatchPhotoDateKey(p) === todayKey);
+        r._photoBytes = list.reduce((s, p) => s + (Number(p?.size || p?.blob?.size) || 0), 0);
         updateSlotUI(r.uid, list);
       });
+      updatePhotoFilterUI();
+      applyBatchCardVisibility();
+      updateBatchViewportCulling();
+      updateBatchPhotoStorageStat();
     } catch (e) {
       console.warn("批量刷新照片失敗：", e);
     }
@@ -2929,6 +3910,9 @@
   async function renderBatchLightboxFrame() {
     const modal = document.getElementById("batchPhotoLightboxModal");
     if (!modal || !_lightboxState.list.length) return;
+    resetBatchLightboxZoom();
+    _lightboxCurrentBlob = null;
+    _lightboxCurrentFileName = "";
     const total = _lightboxState.list.length;
     const idx = ((_lightboxState.idx % total) + total) % total;
     _lightboxState.idx = idx;
@@ -2937,12 +3921,32 @@
 
     const navBar = modal.querySelector("#batchPhotoLightboxNav");
     const counterEl = modal.querySelector("#batchPhotoLightboxCounter");
+    const toolsBar = modal.querySelector("#batchPhotoLightboxTools");
+    const movePrevBtn = modal.querySelector("#batchPhotoMovePrevBtn");
+    const moveNextBtn = modal.querySelector("#batchPhotoMoveNextBtn");
+    const soloBtn = modal.querySelector("#batchPhotoSoloToggleBtn");
     if (navBar) navBar.style.display = total > 1 ? "flex" : "none";
     if (counterEl) counterEl.textContent = `第 ${idx + 1} / ${total} 張`;
+    if (toolsBar) toolsBar.style.display = "flex";
+    if (movePrevBtn) {
+      movePrevBtn.style.display = "";
+      movePrevBtn.disabled = idx <= 0;
+    }
+    if (moveNextBtn) {
+      moveNextBtn.style.display = "";
+      moveNextBtn.disabled = idx >= total - 1;
+    }
+    if (soloBtn) {
+      soloBtn.style.display = "";
+      const isSolo = Boolean(photo.soloPage || photo.meta?.soloPage);
+      soloBtn.classList.toggle("is-active", isSolo);
+      soloBtn.setAttribute("aria-pressed", String(isSolo));
+      soloBtn.textContent = isSolo ? "✓ 已設獨佔滿版" : "🖼️ 獨佔滿版";
+    }
 
     let displayBlob = photo.blob;
+    const rec = _lightboxState.record || state.records.find(r => r.uid === (photo.uid || window.BatchPhotoDB?.resolveUid(photo))) || null;
     try {
-      const rec = _lightboxState.record || state.records.find(r => r.uid === (photo.uid || window.BatchPhotoDB?.resolveUid(photo))) || null;
       const rendered = window.BatchPhotoDB?.renderPhotoVariant ? await window.BatchPhotoDB.renderPhotoVariant(photo, {
         watermarkMode: state.watermarkMode,
         recordMeta: rec
@@ -2953,6 +3957,13 @@
     }
     if (seq !== _lightboxRenderSeq) return;
 
+    _lightboxCurrentBlob = displayBlob;
+    const recSeq = rec?.seqNo ? String(rec.seqNo).replace(/[\\/:*?"<>|#]/g, "_") : "";
+    const formattedCust = (formatCustNo(rec?.custNo || photo.custNo || "photo") || "photo").replace(/[\\/:*?"<>|#]/g, "_");
+    const cleanAddr = (rec?.addr || rec?.code || "").replace(/[\\/:*?"<>|#]/g, "_").trim();
+    const photoNum = String(idx + 1).padStart(2, "0");
+    _lightboxCurrentFileName = `${recSeq ? recSeq + "_" : ""}${formattedCust}_${photoNum}${cleanAddr ? "_" + cleanAddr : ""}.jpg`;
+
     if (_lightboxPreviewUrl) {
       try { URL.revokeObjectURL(_lightboxPreviewUrl); } catch {}
       _lightboxPreviewUrl = null;
@@ -2960,6 +3971,7 @@
     _lightboxPreviewUrl = URL.createObjectURL(displayBlob);
     const imgEl = modal.querySelector("#batchPhotoLightboxImg");
     if (imgEl) imgEl.src = _lightboxPreviewUrl;
+    resetBatchLightboxZoom();
   }
 
   window.__previewBatchPhoto = async function(uid, idOrType) {
@@ -2983,25 +3995,171 @@
       modal = document.createElement("div");
       modal.id = "batchPhotoLightboxModal";
       modal.className = "batch-photo-lightbox";
+      const closeBatchLightbox = () => {
+        modal.style.display = "none";
+        resetBatchLightboxZoom();
+        _lightboxCurrentBlob = null;
+        _lightboxCurrentFileName = "";
+        if (_lightboxPreviewUrl) {
+          try { URL.revokeObjectURL(_lightboxPreviewUrl); } catch {}
+          _lightboxPreviewUrl = null;
+        }
+      };
       modal.onclick = (e) => {
-        if (e.target === modal || e.target.classList.contains("batch-photo-lightbox-close")) {
-          modal.style.display = "none";
-          if (_lightboxPreviewUrl) {
-            try { URL.revokeObjectURL(_lightboxPreviewUrl); } catch {}
-            _lightboxPreviewUrl = null;
-          }
+        if (_batchLbDidDrag) {
+          _batchLbDidDrag = false;
+          return;
+        }
+        const stageEl = modal.querySelector("#batchPhotoLightboxStage");
+        if (e.target === modal || e.target === stageEl || e.target.classList.contains("batch-photo-lightbox-close")) {
+          closeBatchLightbox();
         }
       };
       modal.innerHTML = `
-        <img class="batch-photo-lightbox-img" id="batchPhotoLightboxImg" src="" alt="放大存證照片" />
+        <div class="batch-photo-lightbox-stage" id="batchPhotoLightboxStage">
+          <img class="batch-photo-lightbox-img" id="batchPhotoLightboxImg" src="" alt="放大照片" draggable="false" />
+        </div>
+        <div class="batch-photo-lightbox-zoom-row">
+          <button type="button" class="batch-photo-lightbox-zoom-btn" id="batchPhotoZoomOutBtn" title="縮小 (-)">－</button>
+          <button type="button" class="batch-photo-lightbox-zoom-btn" id="batchPhotoZoomResetBtn" title="重設縮放 100% (0)">100%</button>
+          <button type="button" class="batch-photo-lightbox-zoom-btn" id="batchPhotoZoomInBtn" title="放大 (+)；可用滑鼠滾輪或雙指縮放、拖曳平移">＋</button>
+        </div>
         <div class="batch-photo-lightbox-nav" id="batchPhotoLightboxNav" style="display:none;">
           <button type="button" class="batch-photo-lightbox-nav-btn" id="batchPhotoLightboxPrev">◀ 上一張</button>
           <span class="batch-photo-lightbox-counter" id="batchPhotoLightboxCounter"></span>
           <button type="button" class="batch-photo-lightbox-nav-btn" id="batchPhotoLightboxNext">下一張 ▶</button>
         </div>
+        <div class="batch-photo-lightbox-tools" id="batchPhotoLightboxTools">
+          <button type="button" class="batch-photo-lightbox-tool-btn" id="batchPhotoMovePrevBtn" title="將此照片順序往前調一格">◀ 前移</button>
+          <button type="button" class="batch-photo-lightbox-tool-btn" id="batchPhotoMoveNextBtn" title="將此照片順序往後調一格">後移 ▶</button>
+          <button type="button" class="batch-photo-lightbox-tool-btn is-solo" id="batchPhotoSoloToggleBtn" aria-pressed="false" title="在 A4 巡查報告中將此照片獨立印為滿版一頁">🖼️ 獨佔滿版</button>
+          <button type="button" class="batch-photo-lightbox-tool-btn is-share" id="batchPhotoShareBtn" title="分享此相片（手機叫出系統分享，電腦直接下載 JPG）">📤 分享</button>
+        </div>
         <button type="button" class="batch-photo-lightbox-close">✕ 關閉預覽</button>
       `;
       document.body.appendChild(modal);
+
+      const stageEl = modal.querySelector("#batchPhotoLightboxStage");
+      const imgEl = modal.querySelector("#batchPhotoLightboxImg");
+
+      modal.querySelector("#batchPhotoZoomInBtn")?.addEventListener("click", (e) => {
+        e.stopPropagation();
+        setBatchLightboxZoom(_batchLbZoom * 1.35);
+      });
+      modal.querySelector("#batchPhotoZoomOutBtn")?.addEventListener("click", (e) => {
+        e.stopPropagation();
+        setBatchLightboxZoom(_batchLbZoom / 1.35);
+      });
+      modal.querySelector("#batchPhotoZoomResetBtn")?.addEventListener("click", (e) => {
+        e.stopPropagation();
+        resetBatchLightboxZoom();
+      });
+
+      stageEl?.addEventListener("wheel", (e) => {
+        if (modal.style.display !== "flex") return;
+        e.preventDefault();
+        const factor = e.deltaY < 0 ? 1.18 : (1 / 1.18);
+        setBatchLightboxZoom(_batchLbZoom * factor, e.clientX, e.clientY);
+      }, { passive: false });
+
+      imgEl?.addEventListener("dblclick", (e) => {
+        if (modal.style.display !== "flex") return;
+        e.preventDefault();
+        e.stopPropagation();
+        setBatchLightboxZoom(_batchLbZoom > 1.05 ? 1 : 2.5, e.clientX, e.clientY);
+      });
+
+      imgEl?.addEventListener("mousedown", (e) => {
+        if (e.button !== 0 || _batchLbZoom <= 1.01) return;
+        e.preventDefault();
+        _batchLbDragging = true;
+        _batchLbDidDrag = false;
+        _batchLbDragStartX = e.clientX;
+        _batchLbDragStartY = e.clientY;
+        _batchLbDragBasePanX = _batchLbPanX;
+        _batchLbDragBasePanY = _batchLbPanY;
+        applyBatchLightboxTransform();
+      });
+      window.addEventListener("mousemove", (e) => {
+        if (!_batchLbDragging) return;
+        const dx = e.clientX - _batchLbDragStartX;
+        const dy = e.clientY - _batchLbDragStartY;
+        if (Math.abs(dx) > 3 || Math.abs(dy) > 3) _batchLbDidDrag = true;
+        _batchLbPanX = _batchLbDragBasePanX + dx;
+        _batchLbPanY = _batchLbDragBasePanY + dy;
+        applyBatchLightboxTransform();
+      });
+      window.addEventListener("mouseup", () => {
+        if (!_batchLbDragging) return;
+        _batchLbDragging = false;
+        applyBatchLightboxTransform();
+        if (_batchLbDidDrag) setTimeout(() => { _batchLbDidDrag = false; }, 40);
+      });
+
+      // 手機雙指縮放與單指拖曳平移
+      stageEl?.addEventListener("touchstart", (e) => {
+        if (modal.style.display !== "flex") return;
+        if (e.touches.length === 2) {
+          const dx = e.touches[0].clientX - e.touches[1].clientX;
+          const dy = e.touches[0].clientY - e.touches[1].clientY;
+          _batchLbPinchStartDist = Math.hypot(dx, dy) || 1;
+          _batchLbPinchStartZoom = _batchLbZoom;
+          _batchLbDragging = false;
+        } else if (e.touches.length === 1 && _batchLbZoom > 1.01) {
+          _batchLbDragging = true;
+          _batchLbDidDrag = false;
+          _batchLbDragStartX = e.touches[0].clientX;
+          _batchLbDragStartY = e.touches[0].clientY;
+          _batchLbDragBasePanX = _batchLbPanX;
+          _batchLbDragBasePanY = _batchLbPanY;
+        }
+      }, { passive: true });
+      stageEl?.addEventListener("touchmove", (e) => {
+        if (modal.style.display !== "flex") return;
+        if (e.touches.length === 2) {
+          e.preventDefault();
+          const dx = e.touches[0].clientX - e.touches[1].clientX;
+          const dy = e.touches[0].clientY - e.touches[1].clientY;
+          const dist = Math.hypot(dx, dy);
+          const cx = (e.touches[0].clientX + e.touches[1].clientX) / 2;
+          const cy = (e.touches[0].clientY + e.touches[1].clientY) / 2;
+          setBatchLightboxZoom(_batchLbPinchStartZoom * (dist / _batchLbPinchStartDist), cx, cy);
+        } else if (e.touches.length === 1 && _batchLbDragging && _batchLbZoom > 1.01) {
+          e.preventDefault();
+          const dx = e.touches[0].clientX - _batchLbDragStartX;
+          const dy = e.touches[0].clientY - _batchLbDragStartY;
+          if (Math.abs(dx) > 3 || Math.abs(dy) > 3) _batchLbDidDrag = true;
+          _batchLbPanX = _batchLbDragBasePanX + dx;
+          _batchLbPanY = _batchLbDragBasePanY + dy;
+          applyBatchLightboxTransform();
+        }
+      }, { passive: false });
+      stageEl?.addEventListener("touchend", () => {
+        _batchLbDragging = false;
+      });
+
+      document.addEventListener("keydown", (e) => {
+        if (modal.style.display !== "flex") return;
+        if (e.key === "Escape") {
+          e.stopPropagation();
+          closeBatchLightbox();
+        } else if (e.key === "+" || e.key === "=") {
+          e.preventDefault();
+          setBatchLightboxZoom(_batchLbZoom * 1.25);
+        } else if (e.key === "-" || e.key === "_") {
+          e.preventDefault();
+          setBatchLightboxZoom(_batchLbZoom / 1.25);
+        } else if (e.key === "0") {
+          e.preventDefault();
+          resetBatchLightboxZoom();
+        } else if (e.key === "ArrowLeft" && _lightboxState.list.length > 1) {
+          _lightboxState.idx -= 1;
+          renderBatchLightboxFrame();
+        } else if (e.key === "ArrowRight" && _lightboxState.list.length > 1) {
+          _lightboxState.idx += 1;
+          renderBatchLightboxFrame();
+        }
+      }, true);
       modal.querySelector("#batchPhotoLightboxPrev")?.addEventListener("click", (e) => {
         e.stopPropagation();
         _lightboxState.idx -= 1;
@@ -3011,6 +4169,81 @@
         e.stopPropagation();
         _lightboxState.idx += 1;
         renderBatchLightboxFrame();
+      });
+      const moveCurrentPhoto = async (delta) => {
+        if (!_lightboxState.list.length) return;
+        const curIdx = _lightboxState.idx;
+        const targetIdx = curIdx + delta;
+        if (targetIdx < 0 || targetIdx >= _lightboxState.list.length) return;
+        const curList = [..._lightboxState.list];
+        const [moved] = curList.splice(curIdx, 1);
+        curList.splice(targetIdx, 0, moved);
+        const uidVal = moved.uid || window.BatchPhotoDB.resolveUid(moved);
+        const orderedIds = curList.map(p => p.id);
+        const updatedList = await window.BatchPhotoDB.reorderPhotos(uidVal, orderedIds);
+        _lightboxState.list = updatedList;
+        _lightboxState.idx = targetIdx;
+        await renderBatchLightboxFrame();
+        showToast(`已調整照片順序為 #${targetIdx + 1}`);
+      };
+      modal.querySelector("#batchPhotoMovePrevBtn")?.addEventListener("click", (e) => {
+        e.stopPropagation();
+        moveCurrentPhoto(-1);
+      });
+      modal.querySelector("#batchPhotoMoveNextBtn")?.addEventListener("click", (e) => {
+        e.stopPropagation();
+        moveCurrentPhoto(1);
+      });
+      modal.querySelector("#batchPhotoSoloToggleBtn")?.addEventListener("click", async (e) => {
+        e.stopPropagation();
+        if (!_lightboxState.list.length) return;
+        const photo = _lightboxState.list[_lightboxState.idx];
+        if (!photo) return;
+        const nextSolo = !Boolean(photo.soloPage || photo.meta?.soloPage);
+        const uidVal = photo.uid || window.BatchPhotoDB.resolveUid(photo);
+        const updated = await window.BatchPhotoDB.updatePhotoMeta(uidVal, photo.id, { soloPage: nextSolo });
+        if (updated) {
+          _lightboxState.list[_lightboxState.idx] = updated;
+        } else {
+          photo.soloPage = nextSolo;
+          photo.meta = { ...(photo.meta || {}), soloPage: nextSolo };
+        }
+        await renderBatchLightboxFrame();
+        showToast(nextSolo ? "🖼️ 已設為 A4 報表獨佔滿版一頁" : "已取消獨佔滿版（恢復自動並排）");
+      });
+      modal.querySelector("#batchPhotoShareBtn")?.addEventListener("click", async (e) => {
+        e.stopPropagation();
+        e.currentTarget?.blur?.();
+        if (!_lightboxCurrentBlob) {
+          showToast("相片載入中，請稍候再試", "dup");
+          return;
+        }
+        const filename = _lightboxCurrentFileName || "現場拍照.jpg";
+        const mime = _lightboxCurrentBlob.type || "image/jpeg";
+        try {
+          if (typeof navigator.share === "function" && typeof File === "function") {
+            const shareFile = new File([_lightboxCurrentBlob], filename, { type: mime });
+            if (typeof navigator.canShare === "function" && navigator.canShare({ files: [shareFile] })) {
+              await navigator.share({
+                files: [shareFile],
+                title: filename
+              });
+              return;
+            }
+          }
+        } catch (err) {
+          if (err && err.name === "AbortError") return;
+          console.warn("系統分享失敗，改用直接下載：", err);
+        }
+        const dlUrl = URL.createObjectURL(_lightboxCurrentBlob);
+        const a = document.createElement("a");
+        a.href = dlUrl;
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => { try { URL.revokeObjectURL(dlUrl); } catch {} }, 1500);
+        showToast(`⬇️ 已下載相片：${filename}`);
       });
     }
     renderBatchLightboxFrame();
@@ -3029,41 +4262,619 @@
     }
   };
 
-  // --- 3. 方案 A：A4 橫式滿版 13x18cm (2) 巡查存證報告輸出 ---
+  // --- 3. 方案 A：A4 橫式滿版 13x18cm (2) 巡查報告輸出 ---
   let _printBlobUrls = [];
 
-  function buildA4ReportPagesHtml(records, resolveImgSrcs) {
-    const todayStr = new Date().toLocaleDateString("zh-TW", { year: "numeric", month: "2-digit", day: "2-digit" });
+  function getTodayLocalDateKey(baseDate = new Date()) {
+    if (window.BatchPhotoDB?.getTodayDateKey) return window.BatchPhotoDB.getTodayDateKey(baseDate);
+    const d = baseDate instanceof Date ? baseDate : new Date(baseDate);
+    if (Number.isNaN(d.getTime())) return getTodayLocalDateKey(new Date());
+    const pad = (n) => String(n).padStart(2, "0");
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  }
+
+  function getBatchPhotoDateKey(photo) {
+    if (window.BatchPhotoDB?.getPhotoDateKey) return window.BatchPhotoDB.getPhotoDateKey(photo);
+    return "unknown";
+  }
+
+  function formatDateKeySlash(dateKey) {
+    if (!dateKey || dateKey === "unknown") return "";
+    return String(dateKey).replace(/-/g, "/");
+  }
+
+  function groupBatchPhotosByUid(allPhotos, validUids = null) {
+    const photosByUid = new Map();
+    const sorter = window.BatchPhotoDB?.sortPhotos || ((arr) => [...(arr || [])]);
+    const resolver = window.BatchPhotoDB?.resolveUid || ((p) => String(p?.uid || ""));
+    (allPhotos || []).forEach((p) => {
+      if (!p || !p.blob) return;
+      const pUid = resolver(p);
+      if (validUids && !validUids.has(pUid)) return;
+      if (!photosByUid.has(pUid)) photosByUid.set(pUid, []);
+      photosByUid.get(pUid).push(p);
+    });
+    photosByUid.forEach((arr, uid) => photosByUid.set(uid, sorter(arr)));
+    return photosByUid;
+  }
+
+  function collectBatchPhotoDateStats(records, photosByUid) {
+    const todayKey = getTodayLocalDateKey();
+    const groupMap = new Map();
+    let recordsWithPhotos = 0;
+    let totalPhotos = 0;
+
+    (records || []).forEach((r) => {
+      const list = (photosByUid.get(r.uid) || []).filter(p => p && p.blob);
+      if (!list.length) return;
+      recordsWithPhotos++;
+      totalPhotos += list.length;
+      const uidSeenDates = new Set();
+      list.forEach((p) => {
+        const dk = getBatchPhotoDateKey(p);
+        if (!groupMap.has(dk)) {
+          groupMap.set(dk, {
+            dateKey: dk,
+            label: dk === "unknown" ? "未知日期" : dk,
+            recordCount: 0,
+            photoCount: 0,
+            isToday: dk === todayKey
+          });
+        }
+        const entry = groupMap.get(dk);
+        entry.photoCount++;
+        if (!uidSeenDates.has(dk)) {
+          uidSeenDates.add(dk);
+          entry.recordCount++;
+        }
+      });
+    });
+
+    const dateGroups = Array.from(groupMap.values()).sort((a, b) => {
+      if (a.dateKey === "unknown") return 1;
+      if (b.dateKey === "unknown") return -1;
+      return b.dateKey.localeCompare(a.dateKey);
+    });
+
+    return {
+      dateGroups,
+      totalRecords: (records || []).length,
+      recordsWithPhotos,
+      totalPhotos,
+      todayKey,
+      hasToday: dateGroups.some(g => g.dateKey === todayKey)
+    };
+  }
+
+  const BATCH_EXPORT_PREFS_LS_KEY = "tp_batch_export_prefs_v1";
+
+  function readBatchExportPrefs() {
+    try {
+      const parsed = JSON.parse(localStorage.getItem(BATCH_EXPORT_PREFS_LS_KEY) || "{}");
+      return {
+        sortBy: ["seq", "photo_asc", "photo_desc", "custNo"].includes(parsed.sortBy) ? parsed.sortBy : "seq",
+        layoutMode: ["auto", "first_solo", "single"].includes(parsed.layoutMode) ? parsed.layoutMode : "auto",
+        paperOrientation: parsed.paperOrientation === "landscape" ? "landscape" : "portrait"
+      };
+    } catch {
+      return { sortBy: "seq", layoutMode: "auto", paperOrientation: "portrait" };
+    }
+  }
+
+  function saveBatchExportPrefs(prefs) {
+    try {
+      localStorage.setItem(BATCH_EXPORT_PREFS_LS_KEY, JSON.stringify({
+        sortBy: prefs?.sortBy || "seq",
+        layoutMode: prefs?.layoutMode || "auto",
+        paperOrientation: prefs?.paperOrientation === "landscape" ? "landscape" : "portrait"
+      }));
+    } catch {}
+  }
+
+  function paginateRecordPhotos(photos, layoutMode = "auto") {
+    const list = Array.isArray(photos) ? photos : [];
+    if (!list.length) return [[]];
+    if (layoutMode === "single") {
+      return list.map(p => [p]);
+    }
+    const splitAuto = (items) => {
+      const chunks = [];
+      let buf = [];
+      items.forEach((item) => {
+        const isSolo = Boolean(item && typeof item === "object" && (item.soloPage || item.meta?.soloPage));
+        if (isSolo) {
+          if (buf.length) {
+            chunks.push(buf);
+            buf = [];
+          }
+          chunks.push([item]);
+        } else {
+          buf.push(item);
+          if (buf.length >= 2) {
+            chunks.push(buf);
+            buf = [];
+          }
+        }
+      });
+      if (buf.length) chunks.push(buf);
+      return chunks;
+    };
+    if (layoutMode === "first_solo" && list.length >= 3) {
+      return [[list[0]], ...splitAuto(list.slice(1))];
+    }
+    return splitAuto(list);
+  }
+
+  function filterBatchExportData(records, photosByUid, scope) {
+    const mode = scope?.mode || "all";
+    const sortBy = ["seq", "photo_asc", "photo_desc", "custNo"].includes(scope?.sortBy) ? scope.sortBy : "seq";
+    const layoutMode = ["auto", "first_solo", "single"].includes(scope?.layoutMode) ? scope.layoutMode : "auto";
+    const paperOrientation = scope?.paperOrientation === "landscape" ? "landscape" : "portrait";
+    const onlyFiltered = Boolean(scope?.onlyFiltered);
+    const dateSet = scope?.dates instanceof Set
+      ? scope.dates
+      : new Set(Array.isArray(scope?.dates) ? scope.dates : []);
+    const baseRecords = onlyFiltered ? (records || []).filter(r => !r.filteredOut) : (records || []);
+    const filteredRecords = [];
+    const filteredPhotosByUid = new Map();
+    let totalPhotos = 0;
+    const sorter = window.BatchPhotoDB?.sortPhotos || ((arr) => [...(arr || [])]);
+
+    baseRecords.forEach((r) => {
+      const rawList = sorter((photosByUid.get(r.uid) || []).filter(p => p && p.blob));
+      let keptPhotos = rawList;
+      if (mode === "dates") {
+        keptPhotos = rawList.filter(p => dateSet.has(getBatchPhotoDateKey(p)));
+        if (!keptPhotos.length) return;
+      } else if (mode === "with_photos") {
+        if (!keptPhotos.length) return;
+      }
+      filteredRecords.push(r);
+      filteredPhotosByUid.set(r.uid, keptPhotos);
+      totalPhotos += keptPhotos.length;
+    });
+
+    if (sortBy === "photo_asc" || sortBy === "photo_desc") {
+      const getRecordPhotoTime = (rec) => {
+        const list = filteredPhotosByUid.get(rec.uid) || [];
+        if (!list.length) return null;
+        const times = list
+          .map(p => Number(p?.createdAt || p?.meta?.createdAt || 0))
+          .filter(t => Number.isFinite(t) && t > 0);
+        if (!times.length) return null;
+        return sortBy === "photo_asc" ? Math.min(...times) : Math.max(...times);
+      };
+      filteredRecords.sort((a, b) => {
+        const ta = getRecordPhotoTime(a);
+        const tb = getRecordPhotoTime(b);
+        if (ta !== null && tb !== null && ta !== tb) {
+          return sortBy === "photo_asc" ? (ta - tb) : (tb - ta);
+        }
+        if (ta !== null && tb === null) return -1;
+        if (ta === null && tb !== null) return 1;
+        return (Number(a.seqNo) || 0) - (Number(b.seqNo) || 0);
+      });
+    } else if (sortBy === "custNo") {
+      filteredRecords.sort((a, b) => {
+        const ca = String(a.custNo || "").trim();
+        const cb = String(b.custNo || "").trim();
+        const cmp = ca.localeCompare(cb, "zh-Hant", { numeric: true });
+        if (cmp !== 0) return cmp;
+        return (Number(a.seqNo) || 0) - (Number(b.seqNo) || 0);
+      });
+    }
+
+    const selectedDates = Array.from(dateSet).sort((a, b) => {
+      if (a === "unknown") return 1;
+      if (b === "unknown") return -1;
+      return b.localeCompare(a);
+    });
+    const todaySlash = formatDateKeySlash(getTodayLocalDateKey());
+    let headerDatePrefix = "日期";
+    let headerDateLabel = todaySlash;
+    let scopeLabel = `全部清單（${filteredRecords.length} 戶 / ${totalPhotos} 張）`;
+
+    if (mode === "dates") {
+      if (selectedDates.length === 1 && selectedDates[0] !== "unknown") {
+        headerDatePrefix = "拍照日期";
+        headerDateLabel = formatDateKeySlash(selectedDates[0]);
+      }
+      const dateText = selectedDates.map(d => (d === "unknown" ? "未知日期" : d)).join("、") || "未選日期";
+      scopeLabel = `拍照日期 ${dateText}（${filteredRecords.length} 戶 / ${totalPhotos} 張）`;
+    } else if (mode === "with_photos") {
+      scopeLabel = `全部已拍照（${filteredRecords.length} 戶 / ${totalPhotos} 張）`;
+    }
+
+    return {
+      records: filteredRecords,
+      photosByUid: filteredPhotosByUid,
+      totalPhotos,
+      selectedDates,
+      sortBy,
+      layoutMode,
+      paperOrientation,
+      onlyFiltered,
+      headerDatePrefix,
+      headerDateLabel,
+      scopeLabel
+    };
+  }
+
+  function promptBatchExportScope(actionType, records, photosByUid) {
+    const isCloudZip = actionType === "cloud_zip";
+    const isZip = actionType === "zip" || isCloudZip;
+    const prefs = readBatchExportPrefs();
+    const hasActiveFilter = (records || []).some(r => r.filteredOut);
+    const activeFilterCount = (records || []).filter(r => !r.filteredOut).length;
+
+    return new Promise((resolve) => {
+      let modal = document.getElementById("batchExportScopeModal");
+      if (!modal) {
+        modal = document.createElement("div");
+        modal.id = "batchExportScopeModal";
+        modal.className = "batch-export-scope-modal no-print";
+        document.body.appendChild(modal);
+      }
+
+      const titleText = isCloudZip
+        ? "☁️ 選擇上傳雲端之成果 ZIP 範圍"
+        : (isZip ? "📦 選擇打包相片 ZIP 範圍" : "🖨️ 選擇 A4 巡查報告列印範圍");
+      const allLabelText = isZip
+        ? "全部照片＋完整清單報告（含未拍照頁）"
+        : "全部清單（含「無拍照記錄」頁）";
+
+      modal.innerHTML = `
+        <div class="batch-export-scope-dialog" role="dialog" aria-modal="true" aria-labelledby="batchExportScopeTitle">
+          <div class="batch-export-scope-head">
+            <h3 id="batchExportScopeTitle">${titleText}</h3>
+            <button type="button" class="batch-export-scope-close" id="batchScopeCloseBtn" aria-label="關閉">×</button>
+          </div>
+          <div class="batch-export-scope-body">
+            ${hasActiveFilter ? `
+              <label class="batch-export-filter-link-bar">
+                <input type="checkbox" id="batchScopeOnlyFilteredChk" />
+                <span>🌪️ 僅輸出目前清單條件篩選結果（<strong>${activeFilterCount}</strong> / ${records.length} 筆）</span>
+              </label>
+            ` : ""}
+            <div id="batchScopeNoticeSlot"></div>
+            <label class="batch-export-scope-option" id="batchScopeOptDates">
+              <div class="batch-export-scope-radio-row">
+                <input type="radio" name="batchExportScopeMode" value="dates" />
+                <span class="batch-export-scope-opt-title">📅 依拍照日期篩選</span>
+                <span class="batch-export-scope-opt-badge" id="batchScopeDatesBadge"></span>
+              </div>
+              <div class="batch-export-date-panel" id="batchScopeDatePanel">
+                <div class="batch-export-date-shortcuts" id="batchScopeShortcuts"></div>
+                <div class="batch-export-date-list" id="batchScopeDateList"></div>
+                <div class="batch-export-scope-hint">※ 同一戶跨天補拍時，僅輸出所選日期的照片，避免重複列印</div>
+              </div>
+            </label>
+
+            <label class="batch-export-scope-option" id="batchScopeOptWithPhotos">
+              <div class="batch-export-scope-radio-row">
+                <input type="radio" name="batchExportScopeMode" value="with_photos" />
+                <span class="batch-export-scope-opt-title">📷 全部已拍照（排除無拍照）</span>
+                <span class="batch-export-scope-opt-badge" id="batchScopeWithPhotosBadge"></span>
+              </div>
+            </label>
+
+            <label class="batch-export-scope-option" id="batchScopeOptAll">
+              <div class="batch-export-scope-radio-row">
+                <input type="radio" name="batchExportScopeMode" value="all" />
+                <span class="batch-export-scope-opt-title">📋 ${allLabelText}</span>
+                <span class="batch-export-scope-opt-badge" id="batchScopeAllBadge"></span>
+              </div>
+            </label>
+
+            <div class="batch-export-prefs-grid">
+              <label class="batch-export-pref-field">
+                <span>電表排序</span>
+                <select id="batchScopeSortSelect">
+                  <option value="seq">依清單原編號 (#1, #2…)</option>
+                  <option value="photo_asc">依拍照時間（先拍先印）</option>
+                  <option value="photo_desc">依拍照時間（後拍先印）</option>
+                  <option value="custNo">依電號順序</option>
+                </select>
+              </label>
+              <label class="batch-export-pref-field">
+                <span>照片排版</span>
+                <select id="batchScopeLayoutSelect">
+                  <option value="auto">標準 2 張/頁（依獨佔設定）</option>
+                  <option value="first_solo">首張滿版（3 張以上 1+2）</option>
+                  <option value="single">全部 1 張/頁（全滿版）</option>
+                </select>
+              </label>
+              <label class="batch-export-pref-field">
+                <span>紙張方向</span>
+                <select id="batchScopeOrientationSelect">
+                  <option value="portrait">A4 直式（預設）</option>
+                  <option value="landscape">A4 橫式</option>
+                </select>
+              </label>
+            </div>
+          </div>
+          <div class="batch-export-scope-actions">
+            <button type="button" class="v2-batch-btn-secondary" id="batchScopeCancelBtn">取消</button>
+            <button type="button" class="v2-batch-btn-primary" id="batchScopeConfirmBtn"></button>
+          </div>
+        </div>
+      `;
+
+      const onlyFilteredChk = modal.querySelector("#batchScopeOnlyFilteredChk");
+      const noticeSlot = modal.querySelector("#batchScopeNoticeSlot");
+      const optDates = modal.querySelector("#batchScopeOptDates");
+      const optWithPhotos = modal.querySelector("#batchScopeOptWithPhotos");
+      const optAll = modal.querySelector("#batchScopeOptAll");
+      const shortcutsEl = modal.querySelector("#batchScopeShortcuts");
+      const dateListEl = modal.querySelector("#batchScopeDateList");
+      const datesBadge = modal.querySelector("#batchScopeDatesBadge");
+      const withPhotosBadge = modal.querySelector("#batchScopeWithPhotosBadge");
+      const allBadge = modal.querySelector("#batchScopeAllBadge");
+      const datePanel = modal.querySelector("#batchScopeDatePanel");
+      const sortSelect = modal.querySelector("#batchScopeSortSelect");
+      const layoutSelect = modal.querySelector("#batchScopeLayoutSelect");
+      const orientationSelect = modal.querySelector("#batchScopeOrientationSelect");
+      const modeRadios = Array.from(modal.querySelectorAll('input[name="batchExportScopeMode"]'));
+      const confirmBtn = modal.querySelector("#batchScopeConfirmBtn");
+      const cancelBtn = modal.querySelector("#batchScopeCancelBtn");
+      const closeBtn = modal.querySelector("#batchScopeCloseBtn");
+
+      if (sortSelect) sortSelect.value = prefs.sortBy;
+      if (layoutSelect) layoutSelect.value = prefs.layoutMode;
+      if (orientationSelect) orientationSelect.value = prefs.paperOrientation || "portrait";
+
+      const getDateChks = () => Array.from(modal.querySelectorAll(".batch-export-date-chk"));
+
+      const rebuildDateListForSource = (preserveSelectedSet = null) => {
+        const useFiltered = Boolean(onlyFilteredChk && onlyFilteredChk.checked);
+        const sourceRecs = useFiltered ? records.filter(r => !r.filteredOut) : records;
+        const stats = collectBatchPhotoDateStats(sourceRecs, photosByUid);
+        const todayKey = stats.todayKey;
+
+        let defaultMode = "all";
+        const selectedSet = new Set();
+        let noticeHtml = "";
+
+        if (preserveSelectedSet && preserveSelectedSet.size > 0) {
+          stats.dateGroups.forEach(g => {
+            if (preserveSelectedSet.has(g.dateKey)) selectedSet.add(g.dateKey);
+          });
+        }
+
+        if (optAll) optAll.style.display = state.isReadOnlyShare ? "none" : "";
+
+        if (selectedSet.size === 0) {
+          if (stats.hasToday) {
+            defaultMode = "dates";
+            selectedSet.add(todayKey);
+          } else if (stats.dateGroups.length > 0) {
+            defaultMode = "dates";
+            selectedSet.add(stats.dateGroups[0].dateKey);
+            noticeHtml = `<div class="batch-export-scope-notice">今日（${escapeHtml(todayKey)}）尚無拍照紀錄，已自動勾選最近拍照日 <strong>${escapeHtml(stats.dateGroups[0].label)}</strong></div>`;
+          } else if (state.isReadOnlyShare) {
+            defaultMode = "with_photos";
+            noticeHtml = `<div class="batch-export-scope-notice">此派工任務尚未拍攝任何照片，請先現場拍照後再產出報表或上傳雲端。</div>`;
+          } else {
+            defaultMode = "all";
+            noticeHtml = `<div class="batch-export-scope-notice">目前清單尚無任何拍照，將輸出完整清單（無拍照記錄）以供存查</div>`;
+          }
+        } else {
+          defaultMode = modeRadios.find(r => r.checked)?.value || "dates";
+        }
+
+        if (noticeSlot) noticeSlot.innerHTML = noticeHtml;
+
+        const datesRadio = modeRadios.find(r => r.value === "dates");
+        const withPhotosRadio = modeRadios.find(r => r.value === "with_photos");
+        const allRadio = modeRadios.find(r => r.value === "all");
+
+        if (datesRadio) datesRadio.disabled = stats.dateGroups.length === 0;
+        if (optDates) optDates.classList.toggle("is-disabled", stats.dateGroups.length === 0);
+        if (withPhotosRadio) withPhotosRadio.disabled = stats.recordsWithPhotos === 0;
+        if (optWithPhotos) optWithPhotos.classList.toggle("is-disabled", stats.recordsWithPhotos === 0);
+        if (withPhotosBadge) withPhotosBadge.textContent = `${stats.recordsWithPhotos} 戶 / ${stats.totalPhotos} 張`;
+        if (allBadge) allBadge.textContent = `${stats.totalRecords} 戶 / ${stats.totalPhotos} 張`;
+
+        if (shortcutsEl) {
+          shortcutsEl.innerHTML = `
+            ${stats.hasToday ? `<button type="button" class="batch-export-mini-btn" id="batchScopeOnlyTodayBtn">僅選今天 (${escapeHtml(todayKey)})</button>` : ""}
+            <button type="button" class="batch-export-mini-btn" id="batchScopeSelectAllDatesBtn">全選日期</button>
+            <button type="button" class="batch-export-mini-btn" id="batchScopeClearDatesBtn">清空</button>
+          `;
+        }
+
+        if (dateListEl) {
+          dateListEl.innerHTML = stats.dateGroups.length
+            ? stats.dateGroups.map((g) => {
+                const checked = selectedSet.has(g.dateKey) ? "checked" : "";
+                const todayBadge = g.isToday ? `<span class="batch-export-today-tag">今日</span>` : "";
+                return `
+                  <label class="batch-export-date-chip">
+                    <input type="checkbox" class="batch-export-date-chk" value="${escapeHtml(g.dateKey)}" ${checked} />
+                    <span class="batch-export-date-main">${escapeHtml(g.label)}${todayBadge}</span>
+                    <span class="batch-export-date-stat">${g.recordCount} 戶 / ${g.photoCount} 張</span>
+                  </label>
+                `;
+              }).join("")
+            : `<div class="batch-export-date-empty">此清單目前尚未拍攝任何照片</div>`;
+        }
+
+        modeRadios.forEach(r => {
+          r.checked = (r.value === defaultMode);
+        });
+        if (defaultMode === "dates" && datesRadio?.disabled && !state.isReadOnlyShare && allRadio) {
+          allRadio.checked = true;
+        }
+
+        getDateChks().forEach(chk => chk.addEventListener("change", () => {
+          if (datesRadio && !datesRadio.disabled) datesRadio.checked = true;
+          refreshDialogUi();
+        }));
+
+        modal.querySelector("#batchScopeOnlyTodayBtn")?.addEventListener("click", (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          if (datesRadio && !datesRadio.disabled) datesRadio.checked = true;
+          getDateChks().forEach(c => { c.checked = (c.value === todayKey); });
+          refreshDialogUi();
+        });
+
+        modal.querySelector("#batchScopeSelectAllDatesBtn")?.addEventListener("click", (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          if (datesRadio && !datesRadio.disabled) datesRadio.checked = true;
+          getDateChks().forEach(c => { c.checked = true; });
+          refreshDialogUi();
+        });
+
+        modal.querySelector("#batchScopeClearDatesBtn")?.addEventListener("click", (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          getDateChks().forEach(c => { c.checked = false; });
+          refreshDialogUi();
+        });
+
+        return stats;
+      };
+
+      const getCurrentScope = () => {
+        const checkedRadio = modeRadios.find(r => r.checked);
+        const mode = checkedRadio ? checkedRadio.value : "all";
+        const dates = getDateChks().filter(c => c.checked).map(c => c.value);
+        const sortBy = sortSelect ? sortSelect.value : "seq";
+        const layoutMode = layoutSelect ? layoutSelect.value : "auto";
+        const paperOrientation = orientationSelect && orientationSelect.value === "landscape" ? "landscape" : "portrait";
+        const onlyFiltered = Boolean(onlyFilteredChk && onlyFilteredChk.checked);
+        return { mode, dates, sortBy, layoutMode, paperOrientation, onlyFiltered };
+      };
+
+      const refreshDialogUi = () => {
+        const scope = getCurrentScope();
+        [optDates, optWithPhotos, optAll].forEach((opt) => {
+          if (!opt) return;
+          const r = opt.querySelector('input[name="batchExportScopeMode"]');
+          opt.classList.toggle("is-selected", Boolean(r && r.checked));
+        });
+        const hasAnyDates = getDateChks().length > 0;
+        if (datePanel) {
+          datePanel.style.display = scope.mode === "dates" && hasAnyDates ? "block" : "none";
+        }
+        const datesPreview = filterBatchExportData(records, photosByUid, {
+          mode: "dates",
+          dates: scope.dates,
+          onlyFiltered: scope.onlyFiltered
+        });
+        if (datesBadge) {
+          datesBadge.textContent = `${datesPreview.records.length} 戶 / ${datesPreview.totalPhotos} 張`;
+        }
+        const activePreview = filterBatchExportData(records, photosByUid, scope);
+        const recCount = activePreview.records.length;
+        const photoCount = activePreview.totalPhotos;
+        const canConfirm = (isZip || state.isReadOnlyShare) ? (recCount > 0 && photoCount > 0) : (recCount > 0);
+        confirmBtn.disabled = !canConfirm;
+        const actionLabel = isCloudZip
+          ? "☁️ 打包並上傳雲端"
+          : (isZip ? "📦 打包相片 ZIP" : "🖨️ 輸出 A4 報告");
+        confirmBtn.textContent = canConfirm
+          ? `${actionLabel}（${recCount} 戶 / ${photoCount} 張）`
+          : (scope.mode === "dates" ? "請先勾選至少 1 個拍照日期" : `${actionLabel}（0 筆）`);
+      };
+
+      let settled = false;
+      const cleanupAndResolve = (result) => {
+        if (settled) return;
+        settled = true;
+        document.removeEventListener("keydown", onKeyDown, true);
+        modal.style.display = "none";
+        resolve(result);
+      };
+
+      const onKeyDown = (e) => {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          e.stopPropagation();
+          e.stopImmediatePropagation();
+          cleanupAndResolve(null);
+        }
+      };
+
+      modeRadios.forEach(r => r.addEventListener("change", refreshDialogUi));
+      onlyFilteredChk?.addEventListener("change", () => {
+        rebuildDateListForSource(null);
+        refreshDialogUi();
+      });
+
+      modal.onclick = (e) => {
+        if (e.target === modal) cleanupAndResolve(null);
+      };
+      cancelBtn.addEventListener("click", () => cleanupAndResolve(null));
+      closeBtn.addEventListener("click", () => cleanupAndResolve(null));
+      confirmBtn.addEventListener("click", () => {
+        const finalScope = getCurrentScope();
+        saveBatchExportPrefs({
+          sortBy: finalScope.sortBy,
+          layoutMode: finalScope.layoutMode,
+          paperOrientation: finalScope.paperOrientation
+        });
+        cleanupAndResolve(finalScope);
+      });
+      document.addEventListener("keydown", onKeyDown, true);
+
+      rebuildDateListForSource(null);
+      refreshDialogUi();
+      modal.style.display = "flex";
+    });
+  }
+
+  function buildA4ReportPagesHtml(records, resolveImgSrcs, options = {}) {
+    const headerDatePrefix = options.headerDatePrefix || "日期";
+    const todayStr = options.headerDateLabel || formatDateKeySlash(getTodayLocalDateKey());
+    const layoutMode = options.layoutMode || "auto";
     const pages = [];
     records.forEach((r) => {
       const resolved = resolveImgSrcs(r);
-      let srcList = [];
-      if (Array.isArray(resolved)) {
-        srcList = resolved.map(x => (typeof x === "string" ? x : x?.src)).filter(Boolean);
-      } else if (resolved && typeof resolved === "object") {
-        if (resolved.meterSrc) srcList.push(resolved.meterSrc);
-        if (resolved.sceneSrc) srcList.push(resolved.sceneSrc);
+      let chunkList = null;
+      let totalPhotos = 0;
+
+      if (resolved && !Array.isArray(resolved) && Array.isArray(resolved.chunks)) {
+        chunkList = resolved.chunks
+          .map(c => (Array.isArray(c) ? c.map(x => (typeof x === "string" ? x : x?.src)).filter(Boolean) : []));
+        totalPhotos = chunkList.reduce((sum, c) => sum + c.length, 0);
+      } else {
+        let srcList = [];
+        if (Array.isArray(resolved)) {
+          srcList = resolved.map(x => (typeof x === "string" ? x : x?.src)).filter(Boolean);
+        } else if (resolved && typeof resolved === "object") {
+          if (resolved.meterSrc) srcList.push(resolved.meterSrc);
+          if (resolved.sceneSrc) srcList.push(resolved.sceneSrc);
+        }
+        totalPhotos = srcList.length;
+        chunkList = totalPhotos > 0 ? paginateRecordPhotos(srcList, layoutMode) : [[]];
       }
 
-      if (srcList.length === 0) {
-        pages.push({ record: r, chunk: [], subPageIndex: 0, totalSubPages: 1, totalPhotos: 0 });
+      if (!chunkList.length || totalPhotos === 0) {
+        pages.push({ record: r, chunk: [], photoOffset: 0, subPageIndex: 0, totalSubPages: 1, totalPhotos: 0 });
       } else {
-        const totalSubPages = Math.ceil(srcList.length / 2);
+        const totalSubPages = chunkList.length;
+        let offset = 0;
         for (let sub = 0; sub < totalSubPages; sub++) {
+          const chunk = chunkList[sub];
           pages.push({
             record: r,
-            chunk: srcList.slice(sub * 2, sub * 2 + 2),
+            chunk,
+            photoOffset: offset,
             subPageIndex: sub,
             totalSubPages,
-            totalPhotos: srcList.length
+            totalPhotos
           });
+          offset += chunk.length;
         }
       }
     });
 
     const totalPages = pages.length;
     return pages.map((pageItem, globalIdx) => {
-      const { record: r, chunk, subPageIndex, totalSubPages, totalPhotos } = pageItem;
+      const { record: r, chunk, photoOffset, subPageIndex, totalSubPages, totalPhotos } = pageItem;
       const formattedCustNo = formatCustNo(r.custNo);
 
       let photosRowHtml = "";
@@ -3076,7 +4887,7 @@
           </div>
         `;
       } else if (chunk.length === 1) {
-        const photoNum = subPageIndex * 2 + 1;
+        const photoNum = photoOffset + 1;
         photosRowHtml = `
           <div class="batch-a4-photos-row is-single">
             <div class="batch-a4-photo-box">
@@ -3085,8 +4896,8 @@
           </div>
         `;
       } else {
-        const num1 = subPageIndex * 2 + 1;
-        const num2 = subPageIndex * 2 + 2;
+        const num1 = photoOffset + 1;
+        const num2 = photoOffset + 2;
         photosRowHtml = `
           <div class="batch-a4-photos-row">
             <div class="batch-a4-photo-box">
@@ -3115,7 +4926,7 @@
               </div>
             </div>
             <div style="text-align: right; font-size: 10pt; color: #475569;">
-              <div>日期：<strong>${todayStr}</strong></div>
+              <div>${escapeHtml(headerDatePrefix)}：<strong>${escapeHtml(todayStr)}</strong></div>
               <div style="font-size: 9pt; color: #64748b; margin-top: 1mm;">第 ${globalIdx + 1} 頁 / 共 ${totalPages} 頁</div>
             </div>
           </div>
@@ -3157,88 +4968,251 @@
     }
   }
 
-  async function openA4PrintReport() {
+  async function openA4PrintReport(scopeOverride = null) {
     if (!state.records.length) {
       showToast("目前沒有批次電表可產出報告！", "dup");
       return;
     }
 
+    let allPhotos = [];
+    if (window.BatchPhotoDB) {
+      try { allPhotos = await window.BatchPhotoDB.getAllPhotos(); } catch {}
+    }
+    const photosByUid = groupBatchPhotosByUid(allPhotos);
+
+    const hasExplicitScope = Boolean(
+      scopeOverride &&
+      typeof scopeOverride === "object" &&
+      typeof scopeOverride.mode === "string" &&
+      !(typeof Event !== "undefined" && scopeOverride instanceof Event)
+    );
+    const scope = hasExplicitScope
+      ? scopeOverride
+      : await promptBatchExportScope("a4", state.records, photosByUid);
+    if (!scope) return;
+
+    const filtered = filterBatchExportData(state.records, photosByUid, scope);
+    if (!filtered.records.length) {
+      showToast("所選範圍沒有符合的電表或照片可列印！", "dup");
+      return;
+    }
+
+    const isPortrait = filtered.paperOrientation !== "landscape";
     showToast(
       state.a4AutoRotate
-        ? "🖨️ 正在整理相片並依格位智慧轉向放大排版..."
-        : "🖨️ 正在整合相片與排版 A4 橫式報告...",
+        ? `🖨️ 正在整理 ${filtered.scopeLabel}（A4 ${isPortrait ? "直式" : "橫式"}）並依格位智慧轉向放大排版...`
+        : `🖨️ 正在整合 ${filtered.scopeLabel} 排版 A4 ${isPortrait ? "直式" : "橫式"}報告...`,
       "dup"
     );
     _printBlobUrls.forEach(u => { try { URL.revokeObjectURL(u); } catch {} });
     _printBlobUrls = [];
 
-    let allPhotos = [];
-    if (window.BatchPhotoDB) {
-      try { allPhotos = await window.BatchPhotoDB.getAllPhotos(); } catch {}
+    try {
+      setBatchExportProgress(10, `正在排版 ${filtered.scopeLabel}…`);
+      let printContainer = document.getElementById("batchA4PrintContainer");
+      if (!printContainer) {
+        printContainer = document.createElement("div");
+        printContainer.id = "batchA4PrintContainer";
+        document.body.appendChild(printContainer);
+      }
+
+      const resolvedPagesByUid = new Map();
+      const totalRecs = Math.max(1, filtered.records.length);
+      let doneRecs = 0;
+      await Promise.all(filtered.records.map(async (r) => {
+        const recPhotos = filtered.photosByUid.get(r.uid) || [];
+        if (!recPhotos.length) {
+          resolvedPagesByUid.set(r.uid, { chunks: [[]] });
+          doneRecs++;
+          return;
+        }
+        const photoChunks = paginateRecordPhotos(recPhotos, filtered.layoutMode);
+        const renderedChunks = [];
+        for (const chunk of photoChunks) {
+          const isDual = chunk.length >= 2;
+          const targetOrientation = isPortrait
+            ? (isDual ? "landscape" : "portrait")
+            : (isDual ? "portrait" : "landscape");
+          const chunkUrls = await Promise.all(chunk.map(async (photo) => {
+            let targetBlob = photo.blob;
+            try {
+              const rendered = window.BatchPhotoDB?.renderPhotoVariant ? await window.BatchPhotoDB.renderPhotoVariant(photo, {
+                watermarkMode: state.watermarkMode,
+                targetOrientation: state.a4AutoRotate ? targetOrientation : null,
+                recordMeta: r
+              }) : null;
+              if (rendered && rendered.blob) targetBlob = rendered.blob;
+            } catch (renderErr) {
+              console.warn("報表照片排版失敗，改用原圖:", renderErr);
+            }
+            const u = URL.createObjectURL(targetBlob);
+            _printBlobUrls.push(u);
+            return u;
+          }));
+          renderedChunks.push(chunkUrls);
+        }
+        resolvedPagesByUid.set(r.uid, { chunks: renderedChunks });
+        doneRecs++;
+        setBatchExportProgress(10 + Math.round((doneRecs / totalRecs) * 75), `排版頁面 ${doneRecs} / ${totalRecs} 戶…`);
+      }));
+
+      setBatchExportProgress(90, "載入預覽圖片…");
+      const pagesHtml = buildA4ReportPagesHtml(filtered.records, (r) => resolvedPagesByUid.get(r.uid) || { chunks: [[]] }, {
+        headerDatePrefix: filtered.headerDatePrefix,
+        headerDateLabel: filtered.headerDateLabel,
+        layoutMode: filtered.layoutMode
+      });
+
+      printContainer.innerHTML = pagesHtml;
+      printContainer.classList.toggle("is-portrait", isPortrait);
+      document.body.classList.toggle("batch-a4-portrait", isPortrait);
+
+      let pageSizeStyle = document.getElementById("batchA4PageSizeStyle");
+      if (!pageSizeStyle) {
+        pageSizeStyle = document.createElement("style");
+        pageSizeStyle.id = "batchA4PageSizeStyle";
+        document.head.appendChild(pageSizeStyle);
+      }
+      pageSizeStyle.textContent = `@media print { @page { size: A4 ${isPortrait ? "portrait" : "landscape"}; margin: 0; } }`;
+
+      // 等待所有 blob 圖片載入完成後再觸發列印，防空白與跑版
+      const imgs = Array.from(printContainer.querySelectorAll("img"));
+      await Promise.all(imgs.map(img => {
+        if (img.complete) return Promise.resolve();
+        return new Promise(res => {
+          img.onload = res;
+          img.onerror = res;
+        });
+      }));
+
+      setBatchExportProgress(100, "準備開啟列印預覽");
+      await new Promise(r => setTimeout(r, 100));
+      hideBatchExportProgress();
+      window.print();
+    } catch (err) {
+      hideBatchExportProgress();
+      showToast("排版報告失敗：" + err.message, "error");
     }
-    const photosByUid = new Map();
+  }
+
+  function cleanupOrphanBatchPhotos(allPhotos, validUids) {
+    if (!window.BatchPhotoDB || !Array.isArray(allPhotos)) return;
     allPhotos.forEach(p => {
       const pUid = window.BatchPhotoDB.resolveUid(p);
-      if (!photosByUid.has(pUid)) photosByUid.set(pUid, []);
-      photosByUid.get(pUid).push(p);
+      if (!pUid || validUids.has(pUid)) return;
+      if (state.isReadOnlyShare) {
+        const curPrefix = getShareUidPrefix(state.shareHash);
+        if (curPrefix && pUid.startsWith(curPrefix)) {
+          try { window.BatchPhotoDB.deletePhoto(pUid, p.id); } catch {}
+        }
+      } else {
+        if (!pUid.startsWith("share_")) {
+          try { window.BatchPhotoDB.deletePhoto(pUid, p.id); } catch {}
+        }
+      }
     });
+  }
 
-    let printContainer = document.getElementById("batchA4PrintContainer");
-    if (!printContainer) {
-      printContainer = document.createElement("div");
-      printContainer.id = "batchA4PrintContainer";
-      document.body.appendChild(printContainer);
+  async function buildBatchReportZip(filtered, scope, onProgress = null) {
+    await ensureJSZip();
+    const zip = new JSZip();
+    const photosFolder = zip.folder("photos");
+    const photosByUid = filtered.photosByUid;
+    const totalPhotos = Math.max(1, Number(filtered.totalPhotos) || 0);
+    let processed = 0;
+
+    const photoCsvRows = [["序號", "電號", "地址", "圖號座標", "桿名", "照片類別", "照片檔名", "拍攝時間"]];
+    const archivedFileMap = new Map();
+    const rawPhotosByUid = new Map();
+
+    for (const record of filtered.records) {
+      const list = photosByUid.get(record.uid) || [];
+      if (!list.length) continue;
+      const seq = record.seqNo || "";
+      const custNo = (formatCustNo(record.custNo) || "無電號").replace(/[\\/:*?"<>|#]/g, "_");
+      const cleanAddr = (record.addr || record.code || "無地址").replace(/[\\/:*?"<>|#]/g, "_");
+      const srcUrls = [];
+      for (let pIdx = 0; pIdx < list.length; pIdx++) {
+        const photo = list[pIdx];
+        const typeNum = String(pIdx + 1).padStart(2, "0");
+        const typeLabel = `照片${pIdx + 1}`;
+        const fileName = `${seq}_${custNo}_${typeNum}_${cleanAddr}.jpg`;
+        let outBlob = photo.blob;
+        try {
+          const rendered = window.BatchPhotoDB?.renderPhotoVariant ? await window.BatchPhotoDB.renderPhotoVariant(photo, {
+            watermarkMode: state.watermarkMode,
+            recordMeta: record
+          }) : null;
+          if (rendered && rendered.blob) outBlob = rendered.blob;
+        } catch (wmErr) {
+          console.warn("ZIP 浮水印合成失敗，改用原圖:", wmErr);
+        }
+        photosFolder.file(fileName, outBlob, { compression: "STORE" });
+        photoCsvRows.push([seq, custNo, record.addr || "", record.code || "", record.pole || "", typeLabel, fileName, photo.timeStr || ""]);
+        srcUrls.push({
+          id: photo.id || `${record.uid}_${pIdx}`,
+          src: "photos/" + encodeURIComponent(fileName),
+          soloPage: Boolean(photo.soloPage || photo.meta?.soloPage),
+          createdAt: Number(photo.createdAt || photo.meta?.createdAt || 0),
+          timeStr: photo.timeStr || photo.meta?.timeStr || "",
+          dateKey: getBatchPhotoDateKey(photo),
+          meta: photo.meta
+        });
+        processed++;
+        if (onProgress && (processed % 2 === 0 || processed === totalPhotos)) {
+          onProgress(5 + Math.round((processed / totalPhotos) * 60), `壓印浮水印與整理相片 ${processed} / ${totalPhotos} 張…`);
+        }
+      }
+      rawPhotosByUid.set(record.uid, srcUrls.map(({ id, src, soloPage, createdAt, timeStr, dateKey }) => ({
+        id, src, soloPage, createdAt, timeStr, dateKey
+      })));
+      const pagedSrcs = paginateRecordPhotos(srcUrls, filtered.layoutMode)
+        .map(grp => grp.map(item => item.src));
+      archivedFileMap.set(record.uid, { chunks: pagedSrcs });
     }
 
-    const resolvedUrls = new Map();
-    await Promise.all(state.records.map(async (r) => {
-      const recPhotos = window.BatchPhotoDB.sortPhotos(photosByUid.get(r.uid) || []).filter(p => p && p.blob);
-      const urls = [];
-      for (let i = 0; i < recPhotos.length; i += 2) {
-        const chunk = recPhotos.slice(i, i + 2);
-        const isDual = chunk.length >= 2;
-        const targetOrientation = isDual ? "portrait" : "landscape";
-        const chunkUrls = await Promise.all(chunk.map(async (photo) => {
-          let targetBlob = photo.blob;
-          try {
-            const rendered = window.BatchPhotoDB?.renderPhotoVariant ? await window.BatchPhotoDB.renderPhotoVariant(photo, {
-              watermarkMode: state.watermarkMode,
-              targetOrientation: state.a4AutoRotate ? targetOrientation : null,
-              recordMeta: r
-            }) : null;
-            if (rendered && rendered.blob) targetBlob = rendered.blob;
-          } catch (renderErr) {
-            console.warn("報表照片排版失敗，改用原圖:", renderErr);
-          }
-          const u = URL.createObjectURL(targetBlob);
-          _printBlobUrls.push(u);
-          return u;
-        }));
-        urls.push(...chunkUrls);
+    if (onProgress) onProgress(68, "產生離線互動報告與明細表…");
+    const offlineHtml = generateOfflineHtmlReport(filtered.records, archivedFileMap, {
+      headerDatePrefix: filtered.headerDatePrefix,
+      headerDateLabel: filtered.headerDateLabel,
+      scopeLabel: filtered.scopeLabel,
+      reportTitle: state.isReadOnlyShare && state.shareTitle ? state.shareTitle : "",
+      sortBy: filtered.sortBy,
+      layoutMode: filtered.layoutMode,
+      paperOrientation: filtered.paperOrientation || "portrait",
+      rawPhotosByUid
+    });
+    zip.file("現場拍照報告.html", offlineHtml, { compression: "DEFLATE", compressionOptions: { level: 6 } });
+
+    const csvContent = "\uFEFF" + photoCsvRows.map(row => row.map(cell => `"${String(cell).replace(/"/g, '""')}"`).join(",")).join("\n");
+    zip.file("現場相片明細清單.csv", csvContent, { compression: "DEFLATE", compressionOptions: { level: 6 } });
+
+    const zipBlob = await zip.generateAsync(
+      { type: "blob", compression: "DEFLATE", compressionOptions: { level: 6 } },
+      (meta) => {
+        if (onProgress) {
+          const pct = Math.round(meta?.percent || 0);
+          onProgress(70 + Math.round(pct * 0.28), `封裝 ZIP 檔案 ${pct}%…`);
+        }
       }
-      resolvedUrls.set(r.uid, urls);
-    }));
+    );
 
-    const pagesHtml = buildA4ReportPagesHtml(state.records, (r) => resolvedUrls.get(r.uid) || []);
-
-    printContainer.innerHTML = pagesHtml;
-
-    // 等待所有 blob 圖片載入完成後再觸發列印，防空白與跑版
-    const imgs = Array.from(printContainer.querySelectorAll("img"));
-    await Promise.all(imgs.map(img => {
-      if (img.complete) return Promise.resolve();
-      return new Promise(res => {
-        img.onload = res;
-        img.onerror = res;
-      });
-    }));
-
-    await new Promise(r => setTimeout(r, 100));
-    window.print();
+    const todayKey = getTodayLocalDateKey();
+    const safeTitle = state.shareTitle ? state.shareTitle.replace(/[\\/:*?"<>|]/g, "_").trim() : "";
+    const titlePart = safeTitle ? `${safeTitle}_` : "";
+    let downloadName = `現場拍照_${titlePart}${todayKey}_共${filtered.totalPhotos}張.zip`;
+    if (scope.mode === "dates") {
+      if (filtered.selectedDates.length === 1 && filtered.selectedDates[0] !== "unknown") {
+        downloadName = `現場拍照_${titlePart}${filtered.selectedDates[0]}_共${filtered.totalPhotos}張.zip`;
+      } else if (filtered.selectedDates.length > 1) {
+        downloadName = `現場拍照_${titlePart}${todayKey}_篩選${filtered.selectedDates.length}日_共${filtered.totalPhotos}張.zip`;
+      }
+    }
+    return { zipBlob, downloadName };
   }
 
   // --- 4. 方案 B：整批打包下載相片 ZIP 與離線 HTML 報告 ---
-  async function exportAllPhotosZip() {
+  async function exportAllPhotosZip(scopeOverride = null) {
     if (!state.records.length) {
       showToast("目前沒有批次電表可打包！", "dup");
       return;
@@ -3249,141 +5223,762 @@
     }
 
     try {
-      await ensureJSZip();
       const allPhotos = await window.BatchPhotoDB.getAllPhotos();
       const validUids = new Set(state.records.map(r => r.uid));
       const relevantPhotos = (allPhotos || []).filter(p => validUids.has(window.BatchPhotoDB.resolveUid(p)));
 
       if (!relevantPhotos || !relevantPhotos.length) {
-        showToast("💡 目前這批電表尚未拍攝任何照片！您可先在卡片上拍照存證，或直接點「📥 匯出 Excel」。", "dup");
+        showToast("💡 目前這批電表尚未拍攝任何照片！請先在卡片上拍照。", "dup");
         return;
       }
 
-      // 自動清理 IndexedDB 歷史殘留的孤兒幽靈相片
       if (allPhotos.length > relevantPhotos.length) {
-        allPhotos.filter(p => !validUids.has(window.BatchPhotoDB.resolveUid(p))).forEach(p => {
-          try { window.BatchPhotoDB.deletePhoto(window.BatchPhotoDB.resolveUid(p), p.id); } catch {}
-        });
+        cleanupOrphanBatchPhotos(allPhotos, validUids);
       }
 
-      showToast(`📦 正在打包 ${relevantPhotos.length} 張存證照片與 A4 離線報告...`, "dup");
-      const zip = new JSZip();
-      const photosFolder = zip.folder("photos");
-      const photosByUid = new Map();
-      relevantPhotos.forEach(p => {
-        const pUid = window.BatchPhotoDB.resolveUid(p);
-        if (!photosByUid.has(pUid)) photosByUid.set(pUid, []);
-        photosByUid.get(pUid).push(p);
+      const allPhotosByUid = groupBatchPhotosByUid(relevantPhotos, validUids);
+      const hasExplicitScope = Boolean(
+        scopeOverride &&
+        typeof scopeOverride === "object" &&
+        typeof scopeOverride.mode === "string" &&
+        !(typeof Event !== "undefined" && scopeOverride instanceof Event)
+      );
+      const scope = hasExplicitScope
+        ? scopeOverride
+        : await promptBatchExportScope("zip", state.records, allPhotosByUid);
+      if (!scope) return;
+
+      const filtered = filterBatchExportData(state.records, allPhotosByUid, scope);
+      if (!filtered.totalPhotos) {
+        showToast("所選日期沒有任何相片可打包！", "dup");
+        return;
+      }
+
+      showToast(`📦 正在打包 ${filtered.scopeLabel} 與 A4 離線報告...`, "dup");
+      setBatchExportProgress(5, `準備打包 ${filtered.scopeLabel}…`);
+      const { zipBlob, downloadName } = await buildBatchReportZip(filtered, scope, (pct, msg) => {
+        setBatchExportProgress(pct, msg);
       });
-      photosByUid.forEach((arr, k) => photosByUid.set(k, window.BatchPhotoDB.sortPhotos(arr)));
+      setBatchExportProgress(100, "打包完成，開始下載");
 
-      const photoCsvRows = [["序號", "電號", "地址", "圖號座標", "桿名", "照片類別", "照片檔名", "拍攝時間"]];
-      const archivedFileMap = new Map();
-
-      for (const record of state.records) {
-        const list = photosByUid.get(record.uid) || [];
-        if (!list.length) continue;
-        const seq = record.seqNo || "";
-        const custNo = record.custNo || "無電號";
-        const cleanAddr = (record.addr || record.code || "無地址").replace(/[\\/:*?"<>|#]/g, "_");
-        const srcUrls = [];
-        for (let pIdx = 0; pIdx < list.length; pIdx++) {
-          const photo = list[pIdx];
-          const typeNum = String(pIdx + 1).padStart(2, "0");
-          const typeLabel = `照片${pIdx + 1}`;
-          const fileName = `${seq}_${custNo}_${typeNum}_${cleanAddr}.jpg`;
-          let outBlob = photo.blob;
-          try {
-            const rendered = window.BatchPhotoDB?.renderPhotoVariant ? await window.BatchPhotoDB.renderPhotoVariant(photo, {
-              watermarkMode: state.watermarkMode,
-              recordMeta: record
-            }) : null;
-            if (rendered && rendered.blob) outBlob = rendered.blob;
-          } catch (wmErr) {
-            console.warn("ZIP 浮水印合成失敗，改用原圖:", wmErr);
-          }
-          photosFolder.file(fileName, outBlob, { compression: "STORE" });
-          photoCsvRows.push([seq, custNo, record.addr || "", record.code || "", record.pole || "", typeLabel, fileName, photo.timeStr || ""]);
-          srcUrls.push("photos/" + encodeURIComponent(fileName));
-        }
-        archivedFileMap.set(record.uid, srcUrls);
-      }
-
-      const offlineHtml = generateOfflineHtmlReport(state.records, archivedFileMap);
-      zip.file("現場拍照存證報告.html", offlineHtml, { compression: "DEFLATE", compressionOptions: { level: 6 } });
-
-      const csvContent = "\uFEFF" + photoCsvRows.map(row => row.map(cell => `"${String(cell).replace(/"/g, '""')}"`).join(",")).join("\n");
-      zip.file("現場相片明細清單.csv", csvContent, { compression: "DEFLATE", compressionOptions: { level: 6 } });
-
-      const zipBlob = await zip.generateAsync({ type: "blob", compression: "DEFLATE", compressionOptions: { level: 6 } });
-      const dateStr = new Date().toISOString().slice(0, 10);
-      const downloadName = `現場拍照存證_${dateStr}_共${relevantPhotos.length}張.zip`;
-      
       const zipUrl = URL.createObjectURL(zipBlob);
       const a = document.createElement("a");
       a.href = zipUrl;
       a.download = downloadName;
       a.click();
       setTimeout(() => URL.revokeObjectURL(zipUrl), 60000);
-      showToast(`✅ ZIP 壓縮檔打包完成（共 ${relevantPhotos.length} 張照片）！`);
+      showToast(`✅ ZIP 壓縮檔打包完成（${filtered.scopeLabel}）！`);
     } catch (e) {
       console.error("ZIP 打包失敗：", e);
       showToast("ZIP 打包失敗：" + e.message, "error");
+    } finally {
+      setTimeout(() => hideBatchExportProgress(), 1200);
     }
   }
 
-  function generateOfflineHtmlReport(records, archivedFileMap) {
+  async function uploadShareResultZipToDrive(scopeOverride = null) {
+    if (!state.records.length) {
+      showToast("目前沒有批次電表可打包！", "dup");
+      return;
+    }
+    if (!window.BatchPhotoDB) {
+      showToast("相片模組未就緒", "error");
+      return;
+    }
+    if (typeof window.__uploadBatchResultZipToDrive !== "function") {
+      showToast("Google 雲端模組尚未就緒，請稍候重試", "error");
+      return;
+    }
+
+    const btn = controls.shareUploadResultBtn;
+    const origText = btn ? btn.textContent : "";
+
+    try {
+      const allPhotos = await window.BatchPhotoDB.getAllPhotos();
+      const validUids = new Set(state.records.map(r => r.uid));
+      const relevantPhotos = (allPhotos || []).filter(p => validUids.has(window.BatchPhotoDB.resolveUid(p)));
+      if (!relevantPhotos.length) {
+        showToast("💡 目前尚未拍攝任何現場照片，請先拍照後再上傳成果至雲端！", "dup");
+        return;
+      }
+
+      const allPhotosByUid = groupBatchPhotosByUid(relevantPhotos, validUids);
+      const hasExplicitScope = Boolean(
+        scopeOverride &&
+        typeof scopeOverride === "object" &&
+        typeof scopeOverride.mode === "string" &&
+        !(typeof Event !== "undefined" && scopeOverride instanceof Event)
+      );
+      const scope = hasExplicitScope
+        ? scopeOverride
+        : await promptBatchExportScope("cloud_zip", state.records, allPhotosByUid);
+      if (!scope) return;
+
+      const filtered = filterBatchExportData(state.records, allPhotosByUid, scope);
+      if (!filtered.totalPhotos) {
+        showToast("所選範圍沒有任何照片可上傳！", "dup");
+        return;
+      }
+
+      if (btn) { btn.disabled = true; btn.textContent = "☁️ 登入 Google 中…"; }
+      setBatchExportProgress(4, "登入 Google 雲端中…");
+
+      // 先確保已取得 Google Token（若為 iOS Safari 跳轉會記錄 scope 並帶回原本 #drive 網址續傳）
+      if (typeof window.__ensureBatchDriveAuth === "function") {
+        await window.__ensureBatchDriveAuth({
+          type: "batch_share_result_upload",
+          subType: "batch",
+          scope
+        });
+      }
+
+      if (btn) btn.textContent = "📦 打包成果 ZIP 中…";
+      const { zipBlob, downloadName } = await buildBatchReportZip(filtered, scope, (pct, msg) => {
+        const mapped = 8 + Math.round((pct / 100) * 47);
+        setBatchExportProgress(mapped, msg);
+      });
+
+      const sizeText = `${(zipBlob.size / (1024 * 1024)).toFixed(1)} MB`;
+      if (btn) btn.textContent = `☁️ 上傳中 (${sizeText})…`;
+      setBatchExportProgress(56, `開始上傳成果至個人雲端（${sizeText}）…`);
+
+      const desc = `📸 派工巡查成果包${state.shareTitle ? "【" + state.shareTitle + "】" : ""} · ${filtered.records.length} 戶 / ${filtered.totalPhotos} 張 (${filtered.scopeLabel}) · 含離線互動排版報告`;
+      await window.__uploadBatchResultZipToDrive({
+        blob: zipBlob,
+        fileName: downloadName,
+        description: desc,
+        resumePayload: { type: "batch_share_result_upload", subType: "batch", scope },
+        onProgress: (pct) => {
+          const clamped = Math.max(0, Math.min(100, Math.round(pct || 0)));
+          setBatchExportProgress(56 + Math.round(clamped * 0.42), `上傳個人雲端 ${clamped}%（${sizeText}）…`);
+          if (btn) btn.textContent = `☁️ 上傳 ${clamped}%`;
+        }
+      });
+
+      setBatchExportProgress(100, "成果已上傳至個人 Google 雲端硬碟");
+      const guideHtml = `
+        <div style="font-size:13px;line-height:1.6;color:#1e293b;">
+          <div style="background:#ecfdf5;border:1px solid #10b981;border-radius:6px;padding:8px 10px;color:#065f46;font-weight:700;margin-bottom:10px;">
+            ✅ 已將 <strong>${filtered.records.length} 戶 / ${filtered.totalPhotos} 張照片</strong>（含離線排版報告）上傳至您的個人 Google 雲端硬碟！
+          </div>
+          <div><strong>📁 存放位置：</strong>我的雲端硬碟根目錄</div>
+          <div style="margin-bottom:10px;"><strong>📦 檔案名稱：</strong><code>${escapeHtml(downloadName)}</code></div>
+          <div style="background:#f8fafc;border:1px solid #cbd5e1;border-radius:6px;padding:8px 10px;font-size:12px;color:#334155;">
+            <strong>🖨️ 回公司電腦排版列印 3 步驟：</strong><br>
+            1. 電腦開啟本地圖網頁 → 點「<strong>☁️ 雲端還原</strong>」一鍵下載此 ZIP（或開 Google 雲端硬碟下載）並解壓縮。<br>
+            2. 資料夾內點兩下打開 <strong><code>現場拍照報告.html</code></strong>。<br>
+            3. 可用電腦大螢幕調整順序／備註／總表，按右上角一鍵列印 PDF 交件！
+          </div>
+        </div>
+      `;
+      if (window.GlobalModal && window.GlobalModal.show) {
+        window.GlobalModal.show({
+          title: "☁️ 成果上傳完成（可回電腦列印）",
+          content: guideHtml,
+          type: "alert",
+          confirmText: "知道了"
+        });
+      } else {
+        showToast(`✅ 成果已上傳至個人雲端：${downloadName}`);
+      }
+    } catch (err) {
+      console.error("派工成果上傳失敗：", err);
+      if (!String(err?.message || "").includes("已取消")) {
+        showToast("上傳成果至雲端失敗：" + err.message, "error");
+      }
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = origText || "☁️ 上傳成果 ZIP 至 Google 雲端"; }
+      setTimeout(() => hideBatchExportProgress(), 1500);
+    }
+  }
+
+  let _sharedBatchReadyPromise = Promise.resolve(false);
+  window.__resumeBatchShareResultUpload = async function(scope = null) {
+    try { await _sharedBatchReadyPromise; } catch {}
+    if (!state.records.length) {
+      showToast("分享清單尚未載入，請重新開啟分享連結", "dup");
+      return;
+    }
+    return uploadShareResultZipToDrive(scope);
+  };
+
+  async function getShareLocalPhotos(targetShareHash) {
+    if (!targetShareHash || !window.BatchPhotoDB) return [];
+    const prefix = getShareUidPrefix(targetShareHash);
+    if (!prefix) return [];
+    try {
+      const allPhotos = await window.BatchPhotoDB.getAllPhotos();
+      return (allPhotos || []).filter(p => window.BatchPhotoDB.resolveUid(p).startsWith(prefix));
+    } catch {
+      return [];
+    }
+  }
+
+  function stripShareParamsFromUrl() {
+    let newHash = window.location.hash
+      .replace(/[#&]drive=[A-Za-z0-9_-]+/, "")
+      .replace(/[#&]share=[A-Za-z0-9_-]+/, "");
+    if (newHash === "#" || !newHash) newHash = "";
+    const newSearch = window.location.search
+      .replace(/([?&])drive=[A-Za-z0-9_-]+&?/, "$1")
+      .replace(/([?&])share=[A-Za-z0-9_-]+&?/, "$1")
+      .replace(/[?&]$/, "");
+    history.replaceState(null, "", window.location.pathname + newSearch + newHash);
+  }
+
+  async function rescueUploadRevokedSharePhotos(targetShareHash, savedTitle = "") {
+    if (!window.BatchPhotoDB || !targetShareHash) {
+      showToast("無法存取本機相片資料庫", "error");
+      return false;
+    }
+    const sharePhotos = await getShareLocalPhotos(targetShareHash);
+    if (!sharePhotos.length) {
+      await purgeShareLocalData(targetShareHash);
+      stripShareParamsFromUrl();
+      showToast("本機目前沒有需要搶救上傳的暫存照片");
+      return false;
+    }
+
+    const prefix = getShareUidPrefix(targetShareHash);
+    const reg = readShareRegistry();
+    const effectiveTitle = String(savedTitle || reg[targetShareHash]?.title || "").trim();
+
+    const byUid = new Map();
+    sharePhotos.forEach((p) => {
+      const pUid = window.BatchPhotoDB.resolveUid(p);
+      if (!pUid) return;
+      if (!byUid.has(pUid)) byUid.set(pUid, []);
+      byUid.get(pUid).push(p);
+    });
+
+    const syntheticRecords = [];
+    let fallbackIdx = 1;
+    for (const [pUid, list] of byUid.entries()) {
+      const firstMeta = (list.find(x => x && x.meta) || {}).meta || {};
+      const rawSeqStr = prefix && pUid.startsWith(prefix) ? pUid.slice(prefix.length).split("_")[0] : "";
+      const parsedSeq = Number.parseInt(rawSeqStr, 10);
+      const seqNo = Number.isFinite(parsedSeq) && parsedSeq > 0 ? parsedSeq : fallbackIdx;
+      fallbackIdx += 1;
+      syntheticRecords.push({
+        uid: pUid,
+        seqNo,
+        custNo: firstMeta.custNo || (list[0] && list[0].custNo) || "",
+        addr: firstMeta.addr || "",
+        code: firstMeta.code || "",
+        pole: firstMeta.pole || "",
+        locType: "grid",
+        inspected: true,
+        extra: null
+      });
+    }
+    syntheticRecords.sort((a, b) => (a.seqNo || 0) - (b.seqNo || 0));
+
+    const validUids = new Set(syntheticRecords.map(r => r.uid));
+    const photosByUid = groupBatchPhotosByUid(sharePhotos, validUids);
+    const scope = { mode: "all", sortBy: "seq", layoutMode: "auto", onlyFiltered: false };
+    const filtered = filterBatchExportData(syntheticRecords, photosByUid, scope);
+    if (!filtered.totalPhotos) {
+      showToast("找不到可上傳的相片資料", "dup");
+      return false;
+    }
+
+    try {
+      setBatchExportProgress(5, "登入 Google 雲端準備搶救備份…");
+      showToast(`☁️ 正在登入 Google 並打包 ${filtered.totalPhotos} 張現場照片…`);
+
+      if (typeof window.__ensureBatchDriveAuth === "function") {
+        await window.__ensureBatchDriveAuth({
+          type: "batch_share_rescue_upload",
+          subType: "batch",
+          shareHash: targetShareHash,
+          shareTitle: effectiveTitle
+        });
+      }
+
+      if (typeof window.__uploadBatchResultZipToDrive !== "function") {
+        throw new Error("雲端上傳模組未載入完成，請重新整理後再試");
+      }
+
+      const prevIsShare = state.isReadOnlyShare;
+      const prevShareTitle = state.shareTitle;
+      let zipResult;
+      try {
+        state.isReadOnlyShare = true;
+        state.shareTitle = effectiveTitle;
+        zipResult = await buildBatchReportZip(filtered, scope, (pct, msg) => {
+          setBatchExportProgress(8 + Math.round((pct / 100) * 47), msg);
+        });
+      } finally {
+        state.isReadOnlyShare = prevIsShare;
+        state.shareTitle = prevShareTitle;
+      }
+
+      const todayKey = getTodayLocalDateKey();
+      const safeTitle = effectiveTitle ? effectiveTitle.replace(/[\\/:*?"<>|]/g, "_").trim() : "";
+      const safeTitlePart = safeTitle ? `${safeTitle}_` : "";
+      const rescueFileName = `現場拍照_搶救備份_${safeTitlePart}${todayKey}_共${filtered.totalPhotos}張.zip`;
+      const sizeText = `${(zipResult.zipBlob.size / (1024 * 1024)).toFixed(1)} MB`;
+      setBatchExportProgress(56, `正在上傳搶救備份至個人雲端（${sizeText}）…`);
+
+      const desc = `📸 派工分享作廢前搶救備份${effectiveTitle ? "【" + effectiveTitle + "】" : ""} · ${filtered.records.length} 戶 / ${filtered.totalPhotos} 張 · 含離線互動排版報告`;
+      await window.__uploadBatchResultZipToDrive({
+        blob: zipResult.zipBlob,
+        fileName: rescueFileName,
+        description: desc,
+        resumePayload: {
+          type: "batch_share_rescue_upload",
+          subType: "batch",
+          shareHash: targetShareHash,
+          shareTitle: effectiveTitle
+        },
+        onProgress: (pct) => {
+          const clamped = Math.max(0, Math.min(100, Math.round(pct || 0)));
+          setBatchExportProgress(56 + Math.round(clamped * 0.42), `上傳搶救備份 ${clamped}%（${sizeText}）…`);
+        }
+      });
+
+      const clearedCount = await purgeShareLocalData(targetShareHash);
+      stripShareParamsFromUrl();
+      setBatchExportProgress(100, "已搶救上傳至雲端並清除本機暫存");
+      try {
+        if (typeof refreshAllBatchPhotoSlots === "function") await refreshAllBatchPhotoSlots();
+      } catch {}
+
+      const guideHtml = `
+        <div style="font-size:13px;line-height:1.6;color:#1e293b;">
+          <div style="background:#ecfdf5;border:1px solid #10b981;border-radius:6px;padding:8px 10px;color:#065f46;font-weight:700;margin-bottom:10px;">
+            ✅ 已將 <strong>${filtered.records.length} 戶 / ${filtered.totalPhotos} 張現場照片</strong>（含離線排版報告）搶救上傳至您的個人 Google 雲端硬碟！
+          </div>
+          <div><strong>📁 存放位置：</strong>我的雲端硬碟根目錄</div>
+          <div><strong>📦 檔案名稱：</strong><code>${escapeHtml(rescueFileName)}</code></div>
+          <div style="margin:6px 0 10px;font-size:12px;color:#475569;">🗑️ 已自動清除本機留存的 <strong>${clearedCount} 張</strong>作廢分享暫存相片與巡查紀錄。</div>
+          <div style="background:#f8fafc;border:1px solid #cbd5e1;border-radius:6px;padding:8px 10px;font-size:12px;color:#334155;">
+            <strong>🖨️ 回公司電腦排版列印 3 步驟：</strong><br>
+            1. 電腦開啟本地圖網頁 → 點「<strong>☁️ 雲端還原</strong>」一鍵下載此 ZIP（或開 Google 雲端硬碟下載）並解壓縮。<br>
+            2. 資料夾內點兩下打開 <strong><code>現場拍照報告.html</code></strong>。<br>
+            3. 可用電腦大螢幕調整順序／備註／總表，按右上角一鍵列印 PDF 交件！
+          </div>
+        </div>
+      `;
+      if (window.GlobalModal && window.GlobalModal.show) {
+        window.GlobalModal.show({
+          title: "☁️ 搶救上傳完成（已同步清除本機暫存）",
+          content: guideHtml,
+          type: "alert",
+          confirmText: "知道了"
+        });
+      } else {
+        showToast(`✅ 搶救備份已上傳至雲端並清除 ${clearedCount} 張暫存照片`);
+      }
+      return true;
+    } catch (err) {
+      console.error("作廢分享搶救上傳失敗：", err);
+      if (!String(err?.message || "").includes("已取消")) {
+        showToast("搶救上傳失敗：" + (err?.message || err) + "（本機相片已保留）", "error");
+      }
+      return false;
+    } finally {
+      setTimeout(() => hideBatchExportProgress(), 1500);
+    }
+  }
+
+  window.__resumeBatchShareRescueUpload = async function(shareHash = "", shareTitle = "") {
+    return rescueUploadRevokedSharePhotos(shareHash, shareTitle);
+  };
+
+  window.__exportBatchReportZipFromBackup = async function(rawRecords, photoEntries, options = {}) {
+    if (!Array.isArray(rawRecords) || !rawRecords.length) {
+      showToast("雲端備份檔案無有效電表資料", "dup");
+      return null;
+    }
+    const clonedRecords = normalizeImportedRecords(rawRecords.map(r => ({ ...r, extra: r.extra ? { ...r.extra } : {} })));
+    const validUids = new Set(clonedRecords.map(r => r.uid));
+    const photosByUid = groupBatchPhotosByUid(Array.isArray(photoEntries) ? photoEntries : [], validUids);
+
+    const prevIsShare = state.isReadOnlyShare;
+    const prevShareTitle = state.shareTitle;
+    let scope = null;
+    try {
+      state.isReadOnlyShare = false;
+      state.shareTitle = "";
+      scope = await promptBatchExportScope("zip", clonedRecords, photosByUid);
+    } finally {
+      state.isReadOnlyShare = prevIsShare;
+      state.shareTitle = prevShareTitle;
+    }
+    if (!scope) return null;
+
+    const filtered = filterBatchExportData(clonedRecords, photosByUid, scope);
+    if (!filtered.totalPhotos) {
+      showToast("所選範圍沒有任何照片可匯出！", "dup");
+      return null;
+    }
+
+    try {
+      setBatchExportProgress(5, "從雲端備份轉出報告 ZIP 中…");
+      let zipRes;
+      try {
+        state.isReadOnlyShare = false;
+        state.shareTitle = "";
+        zipRes = await buildBatchReportZip(filtered, scope, (pct, msg) => {
+          setBatchExportProgress(pct, msg);
+          if (typeof options.onProgress === "function") options.onProgress(pct, msg);
+        });
+      } finally {
+        state.isReadOnlyShare = prevIsShare;
+        state.shareTitle = prevShareTitle;
+      }
+
+      const url = URL.createObjectURL(zipRes.zipBlob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = zipRes.downloadName;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => { try { URL.revokeObjectURL(url); } catch {} }, 15000);
+      setBatchExportProgress(100, "已完成報告 ZIP 轉出");
+      showToast(`✅ 已直接轉出報告 ZIP：${zipRes.downloadName}`);
+      return {
+        downloadName: zipRes.downloadName,
+        recordCount: filtered.records.length,
+        photoCount: filtered.totalPhotos
+      };
+    } catch (err) {
+      console.error("雲端備份轉出報告 ZIP 失敗：", err);
+      showToast("轉出報告 ZIP 失敗：" + (err?.message || err), "error");
+      return null;
+    } finally {
+      setTimeout(() => hideBatchExportProgress(), 1500);
+    }
+  };
+
+  function generateOfflineHtmlReport(records, archivedFileMap, options = {}) {
     const pagesHtml = buildA4ReportPagesHtml(records, (r) => {
       if (archivedFileMap instanceof Map) {
         return archivedFileMap.get(r.uid) || [];
       }
       return [];
+    }, options);
+    const scopeTagHtml = options.scopeLabel
+      ? `<span class="offline-scope-tag">📅 範圍：${escapeHtml(options.scopeLabel)}</span>`
+      : "";
+
+    const rawPhotosMap = options.rawPhotosByUid instanceof Map ? options.rawPhotosByUid : null;
+    const initialRecords = (records || []).map((r, origIdx) => {
+      let photos = [];
+      if (rawPhotosMap && rawPhotosMap.has(r.uid)) {
+        photos = (rawPhotosMap.get(r.uid) || []).map((p, idx) => ({
+          id: p.id || `${r.uid}_${idx}`,
+          src: p.src,
+          soloPage: Boolean(p.soloPage),
+          createdAt: Number(p.createdAt) || 0,
+          timeStr: p.timeStr || "",
+          dateKey: p.dateKey || getBatchPhotoDateKey(p),
+          rotation: Number(p.rotation) || 0,
+          note: p.note || "",
+          hidden: false
+        }));
+      } else if (archivedFileMap instanceof Map) {
+        const val = archivedFileMap.get(r.uid);
+        const flat = Array.isArray(val)
+          ? val
+          : (val && Array.isArray(val.chunks) ? val.chunks.flat() : []);
+        photos = flat.map((item, idx) => ({
+          id: `${r.uid}_${idx}`,
+          src: typeof item === "string" ? item : item?.src,
+          soloPage: false,
+          createdAt: 0,
+          timeStr: "",
+          dateKey: "unknown",
+          rotation: 0,
+          note: "",
+          hidden: false
+        })).filter(p => Boolean(p.src));
+      }
+      return {
+        uid: r.uid || `rec_${origIdx}`,
+        origIdx,
+        seqNo: r.seqNo || (origIdx + 1),
+        custNo: r.custNo || "",
+        formattedCustNo: formatCustNo(r.custNo) || "--",
+        addr: r.addr || "--",
+        code: r.code || "--",
+        pole: r.pole || "",
+        hidden: false,
+        photos
+      };
     });
+
+    const initialOrientation = options.paperOrientation === "landscape" ? "landscape" : "portrait";
+    const safeJsonForHtml = JSON.stringify({
+      version: 2,
+      records: initialRecords,
+      headerDatePrefix: options.headerDatePrefix || "日期",
+      headerDateLabel: options.headerDateLabel || formatDateKeySlash(getTodayLocalDateKey()),
+      scopeLabel: options.scopeLabel || "",
+      reportTitle: options.reportTitle || "",
+      inspectorName: "",
+      sortBy: options.sortBy || "seq",
+      layoutMode: options.layoutMode || "auto",
+      paperOrientation: initialOrientation,
+      includeCover: false,
+      startPageOffset: 1,
+      pageNumMode: "full",
+      autoRotate: Boolean(state.a4AutoRotate),
+      filterDate: "all",
+      filterKeyword: ""
+    })
+      .replace(/</g, "\\u003c")
+      .replace(/>/g, "\\u003e")
+      .replace(/&/g, "\\u0026")
+      .replace(/\u2028/g, "\\u2028")
+      .replace(/\u2029/g, "\\u2029");
 
     return `<!DOCTYPE html>
 <html lang="zh-TW">
 <head>
   <meta charset="UTF-8">
-  <title>現場拍照存證報告</title>
+  <title>現場拍照報告</title>
+  <style id="offlinePageSizeStyle">@page { size: A4 ${initialOrientation}; margin: 0; }</style>
   <style>
-    @page {
-      size: A4 landscape;
-      margin: 0;
-    }
     * { box-sizing: border-box; }
     body {
       font-family: -apple-system, BlinkMacSystemFont, "Microsoft JhengHei", "Segoe UI", sans-serif;
       background: #f1f5f9;
       color: #1e293b;
       margin: 0;
-      padding: 16px;
+      padding: 12px 16px 28px;
+    }
+    .offline-workspace {
+      display: flex;
+      align-items: flex-start;
+      gap: 16px;
+      max-width: 1620px;
+      margin: 0 auto;
+    }
+    .offline-toc-sidebar {
+      flex: 0 0 256px;
+      width: 256px;
+      position: sticky;
+      top: 12px;
+      max-height: calc(100vh - 24px);
+      display: flex;
+      flex-direction: column;
+      background: #ffffff;
+      border: 1px solid #cbd5e1;
+      border-radius: 12px;
+      box-shadow: 0 4px 12px rgba(15, 23, 42, 0.08);
+      overflow: hidden;
+      z-index: 900;
+    }
+    .offline-workspace.is-toc-collapsed .offline-toc-sidebar {
+      display: none;
+    }
+    .offline-toc-head {
+      padding: 10px 12px;
+      border-bottom: 1px solid #e2e8f0;
+      background: #f8fafc;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 13px;
+      font-weight: 800;
+      color: #0f766e;
+    }
+    .offline-toc-stat {
+      font-size: 11px;
+      font-weight: 700;
+      color: #64748b;
+    }
+    .offline-toc-list {
+      overflow-y: auto;
+      padding: 6px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .offline-toc-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      width: 100%;
+      text-align: left;
+      background: #ffffff;
+      border: 1px solid #e2e8f0;
+      border-radius: 8px;
+      padding: 7px 9px;
+      cursor: pointer;
+      font-family: inherit;
+      transition: background 0.12s, border-color 0.12s;
+    }
+    .offline-toc-item:hover {
+      background: #f0fdfa;
+      border-color: #99f6e4;
+    }
+    .offline-toc-item.is-skipped {
+      background: #fffbeb;
+      border-color: #fde68a;
+      opacity: 0.85;
+    }
+    .offline-toc-item-main {
+      min-width: 0;
+      flex: 1;
+    }
+    .offline-toc-item-title {
+      font-size: 12px;
+      font-weight: 800;
+      color: #0f172a;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .offline-toc-item-sub {
+      font-size: 11px;
+      color: #64748b;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      margin-top: 2px;
+    }
+    .offline-toc-badge {
+      flex-shrink: 0;
+      font-size: 11px;
+      font-weight: 700;
+      padding: 2px 7px;
+      border-radius: 999px;
+      background: #f1f5f9;
+      color: #334155;
+    }
+    .offline-toc-badge.is-warn {
+      background: #fef3c7;
+      color: #92400e;
+    }
+    .offline-main-col {
+      flex: 1 1 auto;
+      min-width: 0;
     }
     .no-print {
       display: flex;
-      flex-wrap: wrap;
-      gap: 10px;
-      align-items: center;
-      justify-content: flex-end;
-      margin-bottom: 16px;
+      flex-direction: column;
+      gap: 8px;
+      margin-bottom: 14px;
       position: sticky;
-      top: 12px;
+      top: 10px;
       z-index: 1000;
     }
+    .offline-toolbar-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 7px;
+      align-items: center;
+      justify-content: space-between;
+      background: rgba(248, 250, 252, 0.94);
+      backdrop-filter: blur(8px);
+      border: 1px solid #cbd5e1;
+      border-radius: 14px;
+      padding: 8px 12px;
+      box-shadow: 0 4px 14px rgba(15, 23, 42, 0.08);
+    }
+    .offline-toolbar-group {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 7px;
+      align-items: center;
+    }
+    .offline-select-chip,
+    .offline-input-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      background: #ffffff;
+      border: 1px solid #cbd5e1;
+      border-radius: 20px;
+      padding: 5px 10px;
+      font-size: 12.5px;
+      font-weight: 700;
+      color: #334155;
+      box-shadow: 0 2px 6px rgba(0,0,0,0.05);
+    }
+    .offline-select-chip select,
+    .offline-input-chip input {
+      border: none;
+      background: transparent;
+      font-size: 12.5px;
+      font-weight: 700;
+      color: #0f766e;
+      outline: none;
+      font-family: inherit;
+    }
+    .offline-select-chip select { cursor: pointer; }
+    .offline-input-chip input { width: 128px; color: #0f172a; font-weight: 600; }
+    .offline-input-chip input::placeholder { color: #94a3b8; font-weight: 500; }
+    .offline-tool-btn {
+      background: #ffffff;
+      color: #334155;
+      border: 1px solid #cbd5e1;
+      border-radius: 20px;
+      padding: 6px 12px;
+      font-size: 12.5px;
+      font-weight: 700;
+      cursor: pointer;
+      box-shadow: 0 2px 6px rgba(0,0,0,0.06);
+      font-family: inherit;
+    }
+    .offline-tool-btn:hover { background: #f8fafc; border-color: #94a3b8; }
+    .offline-tool-btn.is-active {
+      background: #f0fdfa;
+      border-color: #0f766e;
+      color: #0f766e;
+    }
+    .offline-tool-btn.is-warn {
+      background: #fffbeb;
+      border-color: #fcd34d;
+      color: #92400e;
+    }
+    .offline-tool-btn.is-save {
+      background: #eff6ff;
+      border-color: #93c5fd;
+      color: #1d4ed8;
+    }
+    .offline-tool-btn.is-save:hover { background: #dbeafe; }
+    .offline-check-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      background: #ffffff;
+      border: 1px solid #cbd5e1;
+      border-radius: 20px;
+      padding: 5px 11px;
+      font-size: 12.5px;
+      font-weight: 700;
+      color: #334155;
+      cursor: pointer;
+      user-select: none;
+      box-shadow: 0 2px 6px rgba(0,0,0,0.05);
+    }
+    .offline-check-chip.is-checked {
+      background: #f0fdfa;
+      border-color: #0f766e;
+      color: #0f766e;
+    }
+    .offline-check-chip input { accent-color: #0f766e; cursor: pointer; }
     .offline-rotate-toggle {
       position: relative;
       display: inline-flex;
       align-items: center;
       gap: 8px;
-      padding: 8px 14px;
+      padding: 6px 12px;
       background: #ffffff;
       border: 1px solid #cbd5e1;
       border-radius: 20px;
-      font-size: 13px;
+      font-size: 12.5px;
       font-weight: 700;
       color: #334155;
       cursor: pointer;
       user-select: none;
-      box-shadow: 0 3px 8px rgba(0,0,0,0.1);
+      box-shadow: 0 2px 6px rgba(0,0,0,0.05);
     }
     .offline-rotate-toggle.is-checked {
       background: #f0fdfa;
@@ -3427,12 +6022,13 @@
       color: #ffffff;
       border: none;
       border-radius: 20px;
-      padding: 10px 22px;
-      font-size: 14px;
+      padding: 8px 18px;
+      font-size: 13px;
       font-weight: 700;
       cursor: pointer;
       box-shadow: 0 4px 10px rgba(0,0,0,0.15);
       transition: background 0.15s;
+      font-family: inherit;
     }
     .print-btn:hover { background: #115e59; }
     .report-wrap {
@@ -3459,6 +6055,12 @@
       overflow: hidden;
       box-sizing: border-box;
     }
+    body.is-portrait .batch-a4-page {
+      width: 210mm;
+      height: 285mm;
+      max-height: 285mm;
+      padding: 7mm 9mm;
+    }
     .batch-a4-page:last-child {
       page-break-after: avoid;
       break-after: avoid;
@@ -3467,51 +6069,140 @@
       flex: 0 0 auto;
       display: flex;
       justify-content: space-between;
-      align-items: center;
+      align-items: flex-start;
+      gap: 10px;
       border-bottom: 2px solid #0f766e;
       padding-bottom: 2mm;
       margin-bottom: 2.5mm;
     }
+    .batch-a4-custom-title {
+      font-size: 11pt;
+      font-weight: 800;
+      color: #0f172a;
+      margin-bottom: 1mm;
+    }
     .batch-a4-title {
-      font-size: 15pt;
+      font-size: 14.5pt;
       font-weight: 700;
       color: #0f766e;
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 6px;
     }
     .batch-a4-meta-row {
-      font-size: 10pt;
+      font-size: 9.5pt;
       color: #1e293b;
       font-weight: 600;
       display: flex;
-      gap: 5mm;
+      flex-wrap: wrap;
+      gap: 4mm;
     }
+    .offline-skip-rec-btn {
+      background: #fef2f2;
+      color: #b91c1c;
+      border: 1px solid #fecaca;
+      border-radius: 999px;
+      padding: 2px 9px;
+      font-size: 11px;
+      font-weight: 700;
+      cursor: pointer;
+      margin-top: 2px;
+      font-family: inherit;
+    }
+    .offline-skip-rec-btn:hover { background: #fee2e2; }
     .batch-a4-photos-row {
-      flex: 1 1 auto;
+      flex: 1 1 0;
       min-height: 0;
+      width: 100%;
       display: grid;
       grid-template-columns: 1fr 1fr;
+      grid-template-rows: 1fr;
       gap: 4mm;
-      height: calc(198mm - 28mm);
-      max-height: calc(198mm - 28mm);
       box-sizing: border-box;
+    }
+    body.is-portrait .batch-a4-photos-row:not(.is-single):not(.is-grid4) {
+      grid-template-columns: 1fr;
+      grid-template-rows: 1fr 1fr;
     }
     .batch-a4-photos-row.is-single {
       grid-template-columns: 1fr;
+      grid-template-rows: 1fr;
+    }
+    .batch-a4-photos-row.is-grid4 {
+      grid-template-columns: 1fr 1fr;
+      grid-template-rows: 1fr 1fr;
+      gap: 3.5mm;
     }
     .batch-a4-photo-box {
+      position: relative;
       border: 1px solid #cbd5e1;
       border-radius: 4px;
       background: #f8fafc;
       display: flex;
-      align-items: center;
+      flex-direction: column;
+      align-items: stretch;
       justify-content: center;
       overflow: hidden;
       height: 100%;
       min-height: 0;
       box-sizing: border-box;
     }
+    .offline-photo-ctrl {
+      position: absolute;
+      top: 7px;
+      right: 7px;
+      z-index: 20;
+      display: inline-flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 4px;
+      max-width: calc(100% - 14px);
+      background: rgba(15, 23, 42, 0.8);
+      backdrop-filter: blur(4px);
+      padding: 4px 6px;
+      border-radius: 999px;
+      box-shadow: 0 2px 8px rgba(0,0,0,0.25);
+    }
+    .offline-photo-idx {
+      color: #e2e8f0;
+      font-size: 11px;
+      font-weight: 800;
+      padding: 0 4px;
+    }
+    .offline-ctrl-btn {
+      background: rgba(255, 255, 255, 0.14);
+      color: #ffffff;
+      border: 1px solid rgba(255, 255, 255, 0.25);
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 700;
+      padding: 2px 7px;
+      cursor: pointer;
+      line-height: 1.35;
+      font-family: inherit;
+    }
+    .offline-ctrl-btn:hover:not(:disabled) { background: rgba(255, 255, 255, 0.28); }
+    .offline-ctrl-btn:disabled { opacity: 0.35; cursor: not-allowed; }
+    .offline-ctrl-btn.is-solo.is-active {
+      background: #0284c7;
+      border-color: #38bdf8;
+    }
+    .offline-ctrl-btn.is-rot.is-active {
+      background: #7c3aed;
+      border-color: #c4b5fd;
+    }
+    .offline-ctrl-btn.is-note.is-active {
+      background: #d97706;
+      border-color: #fcd34d;
+    }
+    .offline-ctrl-btn.is-hide:hover {
+      background: rgba(220, 38, 38, 0.85);
+      border-color: #fca5a5;
+    }
     .batch-a4-photo-img-wrap {
+      flex: 1 1 0;
       width: 100%;
-      height: 100%;
       min-height: 0;
       display: flex;
       align-items: center;
@@ -3526,12 +6217,175 @@
       max-width: 100%;
       max-height: 100%;
       object-fit: contain;
+      cursor: zoom-in;
+    }
+    .offline-photo-note {
+      flex: 0 0 auto;
+      padding: 1.5mm 3mm;
+      border-top: 1px solid #cbd5e1;
+      background: #f8fafc;
+      color: #0f172a;
+      font-size: 9pt;
+      font-weight: 600;
+      line-height: 1.35;
+      word-break: break-word;
+    }
+    .batch-a4-cover-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 9pt;
+      line-height: 1.28;
+      margin-top: 1.5mm;
+      table-layout: fixed;
+    }
+    .batch-a4-cover-table th,
+    .batch-a4-cover-table td {
+      border: 1px solid #cbd5e1;
+      padding: 3px 5px;
+      text-align: left;
+      vertical-align: middle;
+      word-break: break-word;
+    }
+    .batch-a4-cover-table th {
+      background: #f0fdfa;
+      color: #0f766e;
+      font-weight: 800;
+    }
+    .batch-a4-cover-row {
+      cursor: pointer;
+    }
+    .batch-a4-cover-row:hover td {
+      background: #f8fafc;
     }
     .batch-a4-empty-photo {
       font-size: 13pt;
       color: #94a3b8;
       font-weight: 600;
     }
+    .offline-scope-tag {
+      background: #e0f2fe;
+      color: #0369a1;
+      border: 1px solid #bae6fd;
+      padding: 5px 11px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 700;
+    }
+    .offline-lightbox {
+      position: fixed;
+      inset: 0;
+      z-index: 3000;
+      background: rgba(15, 23, 42, 0.88);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+      gap: 12px;
+    }
+    .offline-lightbox[hidden] { display: none !important; }
+    .offline-lightbox-stage {
+      flex: 1 1 auto;
+      min-height: 0;
+      width: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      overflow: hidden;
+      position: relative;
+      user-select: none;
+    }
+    .offline-lightbox-img {
+      max-width: 86vw;
+      max-height: 76vh;
+      object-fit: contain;
+      border-radius: 6px;
+      box-shadow: 0 12px 36px rgba(0,0,0,0.45);
+      background: #ffffff;
+      user-select: none;
+      -webkit-user-drag: none;
+      transform-origin: center center;
+      cursor: zoom-in;
+    }
+    .offline-lightbox-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+      background: rgba(30, 41, 59, 0.94);
+      border: 1px solid rgba(148, 163, 184, 0.35);
+      border-radius: 14px;
+      padding: 10px 16px;
+      color: #f8fafc;
+      max-width: 92vw;
+    }
+    .offline-lightbox-meta {
+      font-size: 13px;
+      font-weight: 700;
+    }
+    .offline-lightbox-note {
+      font-size: 12.5px;
+      color: #fde68a;
+      font-weight: 700;
+    }
+    .offline-note-modal {
+      position: fixed;
+      inset: 0;
+      z-index: 3200;
+      background: rgba(15, 23, 42, 0.55);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 16px;
+    }
+    .offline-note-modal[hidden] { display: none !important; }
+    .offline-note-card {
+      width: 100%;
+      max-width: 440px;
+      background: #ffffff;
+      border-radius: 14px;
+      padding: 16px;
+      box-shadow: 0 16px 40px rgba(15, 23, 42, 0.28);
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .offline-note-card h3 {
+      margin: 0;
+      font-size: 15px;
+      color: #0f172a;
+    }
+    .offline-note-card textarea {
+      width: 100%;
+      min-height: 78px;
+      border: 1px solid #cbd5e1;
+      border-radius: 8px;
+      padding: 9px 10px;
+      font-family: inherit;
+      font-size: 13px;
+      resize: vertical;
+    }
+    .offline-note-actions {
+      display: flex;
+      justify-content: flex-end;
+      gap: 8px;
+    }
+    .offline-toast {
+      position: fixed;
+      bottom: 20px;
+      right: 20px;
+      z-index: 3500;
+      background: #0f766e;
+      color: #ffffff;
+      padding: 10px 16px;
+      border-radius: 10px;
+      font-size: 13px;
+      font-weight: 700;
+      box-shadow: 0 10px 24px rgba(15, 23, 42, 0.24);
+      max-width: 420px;
+    }
+    .offline-toast[hidden] { display: none !important; }
     @media print {
       body {
         background: #ffffff !important;
@@ -3539,7 +6393,24 @@
         margin: 0 !important;
         width: 297mm !important;
       }
-      .no-print {
+      body.is-portrait {
+        width: 210mm !important;
+      }
+      .offline-workspace,
+      .offline-main-col {
+        display: block !important;
+        max-width: none !important;
+        width: auto !important;
+        margin: 0 !important;
+        padding: 0 !important;
+      }
+      .no-print,
+      .offline-photo-ctrl,
+      .offline-toc-sidebar,
+      .offline-skip-rec-btn,
+      .offline-lightbox,
+      .offline-note-modal,
+      .offline-toast {
         display: none !important;
       }
       .report-wrap {
@@ -3547,6 +6418,9 @@
         width: 297mm !important;
         margin: 0 !important;
         padding: 0 !important;
+      }
+      body.is-portrait .report-wrap {
+        width: 210mm !important;
       }
       .batch-a4-page {
         box-shadow: none !important;
@@ -3562,51 +6436,448 @@
         box-sizing: border-box !important;
         padding: 6mm 10mm !important;
       }
+      body.is-portrait .batch-a4-page {
+        width: 210mm !important;
+        height: 285mm !important;
+        max-height: 285mm !important;
+        padding: 7mm 9mm !important;
+      }
       .batch-a4-page:last-child {
         page-break-after: avoid !important;
         break-after: avoid !important;
       }
+      body.print-cover-only .batch-a4-page:not(.batch-a4-cover-page) {
+        display: none !important;
+      }
+      body.print-cover-only .batch-a4-cover-page.is-last-cover {
+        page-break-after: avoid !important;
+        break-after: avoid !important;
+      }
+      .batch-a4-photo-img {
+        cursor: default !important;
+      }
     }
   </style>
 </head>
-<body>
-  <div class="no-print">
-    <label class="offline-rotate-toggle ${state.a4AutoRotate ? 'is-checked' : ''}" id="offlineRotateLabel" title="自動依格位方向轉向放大：雙照時橫拍轉直、單照時直拍轉橫">
-      <input type="checkbox" id="offlineAutoRotateChk" ${state.a4AutoRotate ? 'checked' : ''} />
-      <span class="offline-rotate-switch" aria-hidden="true"></span>
-      <span>🔄 照片智慧轉向放大</span>
-    </label>
-    <button class="print-btn" onclick="window.print()">🖨️ 一鍵列印 A4 存證報告 / 另存 PDF</button>
+<body${initialOrientation === "portrait" ? ' class="is-portrait"' : ""}>
+  <div class="offline-workspace" id="offlineWorkspace">
+    <aside class="offline-toc-sidebar no-print" id="offlineTocSidebar" aria-label="電表快速目錄">
+      <div class="offline-toc-head">
+        <span>📑 快速目錄</span>
+        <span class="offline-toc-stat" id="offlineTocStat">0 戶</span>
+      </div>
+      <div class="offline-toc-list" id="offlineTocList"></div>
+    </aside>
+
+    <main class="offline-main-col">
+      <div class="no-print">
+        <div class="offline-toolbar-row">
+          <div class="offline-toolbar-group">
+            <button type="button" class="offline-tool-btn is-active" id="offlineTocToggleBtn" title="顯示/收合左側目錄">📑 目錄</button>
+            ${scopeTagHtml}
+            <label class="offline-select-chip" title="篩選拍照日期">
+              <span>📅 日期</span>
+              <select id="offlineDateFilterSelect">
+                <option value="all">全部日期</option>
+              </select>
+            </label>
+            <label class="offline-input-chip" title="搜尋編號、電號、地址或桿名">
+              <span>🔍</span>
+              <input type="search" id="offlineSearchInput" placeholder="電號 / 地址 / 桿名" />
+            </label>
+            <label class="offline-select-chip" title="切換報告電表頁次排序">
+              <span>排序</span>
+              <select id="offlineSortSelect">
+                <option value="seq" ${options.sortBy === "seq" || !options.sortBy ? "selected" : ""}>清單原編號</option>
+                <option value="date_seq" ${options.sortBy === "date_seq" ? "selected" : ""}>依拍照日期＋編號 (續印總表推)</option>
+                <option value="photo_asc" ${options.sortBy === "photo_asc" ? "selected" : ""}>先拍先印</option>
+                <option value="photo_desc" ${options.sortBy === "photo_desc" ? "selected" : ""}>後拍先印</option>
+                <option value="custNo" ${options.sortBy === "custNo" ? "selected" : ""}>依電號</option>
+              </select>
+            </label>
+            <label class="offline-select-chip" title="切換整批照片分頁版型">
+              <span>排版</span>
+              <select id="offlineLayoutSelect">
+                <option value="auto" ${options.layoutMode === "auto" || !options.layoutMode ? "selected" : ""}>標準 2 張/頁</option>
+                <option value="first_solo" ${options.layoutMode === "first_solo" ? "selected" : ""}>首張滿版 (1+2)</option>
+                <option value="single" ${options.layoutMode === "single" ? "selected" : ""}>全部 1 張/頁</option>
+                <option value="grid4" ${options.layoutMode === "grid4" ? "selected" : ""}>4 張/頁 (2×2 省紙)</option>
+              </select>
+            </label>
+            <label class="offline-select-chip" title="切換 A4 紙張方向">
+              <span>紙張</span>
+              <select id="offlineOrientationSelect">
+                <option value="portrait" ${initialOrientation === "portrait" ? "selected" : ""}>A4 直式</option>
+                <option value="landscape" ${initialOrientation === "landscape" ? "selected" : ""}>A4 橫式</option>
+              </select>
+            </label>
+            <label class="offline-input-chip" title="本文第一頁的起始頁碼（隔日續印時填接續頁碼，例如昨日印完70頁今天填71）">
+              <span>頁碼起算</span>
+              <input type="number" id="offlineStartPageInput" min="1" max="9999" value="1" style="width:52px;" />
+            </label>
+            <label class="offline-select-chip" title="頁碼顯示格式（跨天續印推薦選「僅印 第 X 頁」）">
+              <span>頁碼</span>
+              <select id="offlinePageNumModeSelect">
+                <option value="full" selected>第 X 頁 / 共 Y 頁</option>
+                <option value="simple">僅印 第 X 頁 (續印推)</option>
+                <option value="hide">不印頁碼</option>
+              </select>
+            </label>
+          </div>
+          <div class="offline-toolbar-group">
+            <label class="offline-input-chip" title="可自訂印在每頁上方的報告標題（留白不印出）">
+              <span>🏷️ 標題</span>
+              <input type="text" id="offlineTitleInput" placeholder="選填報告標題" />
+            </label>
+            <label class="offline-input-chip" title="可填入巡查人員姓名（留白不印出）">
+              <span>👤 人員</span>
+              <input type="text" id="offlineInspectorInput" placeholder="選填巡查人員" style="width:92px;" />
+            </label>
+            <label class="offline-check-chip" id="offlineCoverLabel" title="在第一頁加入各戶彙整目錄總表">
+              <input type="checkbox" id="offlineCoverChk" />
+              <span>📋 附總表封面</span>
+            </label>
+            <label class="offline-rotate-toggle ${state.a4AutoRotate ? 'is-checked' : ''}" id="offlineRotateLabel" title="自動依格位方向轉向放大">
+              <input type="checkbox" id="offlineAutoRotateChk" ${state.a4AutoRotate ? 'checked' : ''} />
+              <span class="offline-rotate-switch" aria-hidden="true"></span>
+              <span>🔄 智慧轉向</span>
+            </label>
+            <button type="button" class="offline-tool-btn is-warn" id="offlineRestoreHiddenBtn" hidden>👁️ 還原略過 (0)</button>
+            <button type="button" class="offline-tool-btn" id="offlineResetBtn" title="回復為匯出時的初始順序與排版">↩️ 回復預設</button>
+            <button type="button" class="offline-tool-btn is-save" id="offlineSaveHtmlBtn" title="將目前順序、旋轉、備註與排版存成新的 HTML">💾 另存已排版.html</button>
+            <button type="button" class="offline-tool-btn is-save" id="offlinePrintCoverOnlyBtn" hidden title="只列印彙整目錄總表封面（不重印後方已印好的照片頁）">🖨️ 僅印總表</button>
+            <button type="button" class="print-btn" onclick="window.print()">🖨️ 一鍵列印 / PDF</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="report-wrap" id="offlineReportWrap">
+        ${pagesHtml}
+      </div>
+    </main>
   </div>
-  <div class="report-wrap">
-    ${pagesHtml}
+
+  <div class="offline-lightbox no-print" id="offlineLightbox" hidden role="dialog" aria-modal="true" aria-label="相片放大檢視">
+    <div class="offline-lightbox-stage" id="offlineLightboxStage">
+      <img class="offline-lightbox-img" id="offlineLightboxImg" src="" alt="放大檢視" draggable="false" />
+    </div>
+    <div class="offline-lightbox-bar">
+      <span class="offline-lightbox-meta" id="offlineLightboxMeta"></span>
+      <span class="offline-lightbox-note" id="offlineLightboxNote" hidden></span>
+      <button type="button" class="offline-ctrl-btn" id="offlineLightboxZoomOutBtn" title="縮小 (-)">－</button>
+      <button type="button" class="offline-ctrl-btn" id="offlineLightboxZoomResetBtn" title="重設縮放 100% (0)">100%</button>
+      <button type="button" class="offline-ctrl-btn" id="offlineLightboxZoomInBtn" title="放大 (+)；支援滑鼠滾輪縮放、拖曳平移">＋</button>
+      <button type="button" class="offline-ctrl-btn" id="offlineLightboxRotateBtn">↻ 旋轉 90°</button>
+      <button type="button" class="offline-ctrl-btn" id="offlineLightboxNoteBtn">✎ 編輯備註</button>
+      <button type="button" class="offline-ctrl-btn is-hide" id="offlineLightboxCloseBtn">✕ 關閉 (ESC)</button>
+    </div>
   </div>
+
+  <div class="offline-note-modal no-print" id="offlineNoteModal" hidden role="dialog" aria-modal="true" aria-labelledby="offlineNoteModalTitle">
+    <div class="offline-note-card">
+      <h3 id="offlineNoteModalTitle">✎ 編輯相片補註說明</h3>
+      <textarea id="offlineNoteInput" placeholder="輸入補註文字（例如：表號異常、封印鬆脫；留空則列印時不佔空間）"></textarea>
+      <div class="offline-note-actions">
+        <button type="button" class="offline-tool-btn" id="offlineNoteClearBtn">清除</button>
+        <button type="button" class="offline-tool-btn" id="offlineNoteCancelBtn">取消</button>
+        <button type="button" class="print-btn" id="offlineNoteSaveBtn" style="padding:7px 16px;font-size:12.5px;">儲存備註</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="offline-toast no-print" id="offlineToast" hidden></div>
+
+  <script id="offlineInitialData" type="application/json">${safeJsonForHtml}</script>
   <script>
     (function() {
+      const dataEl = document.getElementById("offlineInitialData");
+      const INITIAL_DATA = JSON.parse(dataEl ? dataEl.textContent : "{}");
+
+      function normalizeState(raw) {
+        const s = JSON.parse(JSON.stringify(raw || {}));
+        s.records = (s.records || []).map((r, idx) => ({
+          uid: r.uid || ("rec_" + idx),
+          origIdx: Number.isFinite(Number(r.origIdx)) ? Number(r.origIdx) : idx,
+          seqNo: r.seqNo || (idx + 1),
+          custNo: r.custNo || "",
+          formattedCustNo: r.formattedCustNo || r.custNo || "--",
+          addr: r.addr || "--",
+          code: r.code || "--",
+          pole: r.pole || "",
+          hidden: Boolean(r.hidden),
+          photos: (r.photos || []).map((p, pIdx) => ({
+            id: p.id || ((r.uid || ("rec_" + idx)) + "_" + pIdx),
+            src: p.src || "",
+            soloPage: Boolean(p.soloPage),
+            createdAt: Number(p.createdAt) || 0,
+            timeStr: p.timeStr || "",
+            dateKey: p.dateKey || ((p.timeStr || "").slice(0, 10) || "unknown"),
+            rotation: (((Number(p.rotation) || 0) % 360) + 360) % 360,
+            note: p.note || "",
+            hidden: Boolean(p.hidden)
+          }))
+        }));
+        s.headerDatePrefix = s.headerDatePrefix || "日期";
+        s.headerDateLabel = s.headerDateLabel || "";
+        s.reportTitle = s.reportTitle || "";
+        s.inspectorName = s.inspectorName || "";
+        s.sortBy = s.sortBy || "seq";
+        s.layoutMode = s.layoutMode || "auto";
+        s.paperOrientation = s.paperOrientation === "landscape" ? "landscape" : "portrait";
+        s.includeCover = Boolean(s.includeCover);
+        const rawOffset = parseInt(s.startPageOffset, 10);
+        s.startPageOffset = (Number.isFinite(rawOffset) && rawOffset >= 1) ? rawOffset : 1;
+        s.pageNumMode = (s.pageNumMode === "simple" || s.pageNumMode === "hide") ? s.pageNumMode : "full";
+        s.autoRotate = Boolean(s.autoRotate);
+        s.filterDate = s.filterDate || "all";
+        s.filterKeyword = s.filterKeyword || "";
+        return s;
+      }
+
+      const DEFAULT_STATE = normalizeState(INITIAL_DATA);
+      let docState = normalizeState(INITIAL_DATA);
+
+      const workspaceEl = document.getElementById("offlineWorkspace");
+      const tocToggleBtn = document.getElementById("offlineTocToggleBtn");
+      const tocListEl = document.getElementById("offlineTocList");
+      const tocStatEl = document.getElementById("offlineTocStat");
+      const pageSizeStyleEl = document.getElementById("offlinePageSizeStyle");
+      const wrapEl = document.getElementById("offlineReportWrap");
+      const dateFilterSel = document.getElementById("offlineDateFilterSelect");
+      const searchInput = document.getElementById("offlineSearchInput");
+      const sortSel = document.getElementById("offlineSortSelect");
+      const layoutSel = document.getElementById("offlineLayoutSelect");
+      const orientSel = document.getElementById("offlineOrientationSelect");
+      const startPageInput = document.getElementById("offlineStartPageInput");
+      const pageNumModeSel = document.getElementById("offlinePageNumModeSelect");
+      const titleInput = document.getElementById("offlineTitleInput");
+      const inspectorInput = document.getElementById("offlineInspectorInput");
+      const coverChk = document.getElementById("offlineCoverChk");
+      const coverLbl = document.getElementById("offlineCoverLabel");
+      const restoreBtn = document.getElementById("offlineRestoreHiddenBtn");
+      const resetBtn = document.getElementById("offlineResetBtn");
+      const saveHtmlBtn = document.getElementById("offlineSaveHtmlBtn");
+      const printCoverOnlyBtn = document.getElementById("offlinePrintCoverOnlyBtn");
       const chk = document.getElementById("offlineAutoRotateChk");
       const lbl = document.getElementById("offlineRotateLabel");
-      function applyOfflineAutoRotate(enabled) {
-        if (lbl) lbl.classList.toggle("is-checked", enabled);
-        const rows = document.querySelectorAll(".batch-a4-photos-row");
-        rows.forEach(row => {
-          const isSingle = row.classList.contains("is-single");
+
+      const lightboxEl = document.getElementById("offlineLightbox");
+      const lightboxStageEl = document.getElementById("offlineLightboxStage");
+      const lightboxImgEl = document.getElementById("offlineLightboxImg");
+      const lightboxMetaEl = document.getElementById("offlineLightboxMeta");
+      const lightboxNoteEl = document.getElementById("offlineLightboxNote");
+      const lightboxZoomOutBtn = document.getElementById("offlineLightboxZoomOutBtn");
+      const lightboxZoomResetBtn = document.getElementById("offlineLightboxZoomResetBtn");
+      const lightboxZoomInBtn = document.getElementById("offlineLightboxZoomInBtn");
+      const lightboxRotateBtn = document.getElementById("offlineLightboxRotateBtn");
+      const lightboxNoteBtn = document.getElementById("offlineLightboxNoteBtn");
+      const lightboxCloseBtn = document.getElementById("offlineLightboxCloseBtn");
+
+      const noteModalEl = document.getElementById("offlineNoteModal");
+      const noteInputEl = document.getElementById("offlineNoteInput");
+      const noteSaveBtn = document.getElementById("offlineNoteSaveBtn");
+      const noteClearBtn = document.getElementById("offlineNoteClearBtn");
+      const noteCancelBtn = document.getElementById("offlineNoteCancelBtn");
+      const toastEl = document.getElementById("offlineToast");
+
+      let activeLightboxTarget = null;
+      let activeNoteTarget = null;
+      let toastTimer = null;
+      let lbZoom = 1;
+      let lbPanX = 0;
+      let lbPanY = 0;
+      let lbDragging = false;
+      let lbDidDrag = false;
+      let lbDragStartX = 0;
+      let lbDragStartY = 0;
+      let lbDragBasePanX = 0;
+      let lbDragBasePanY = 0;
+
+      if (window.innerWidth < 1280 && workspaceEl && tocToggleBtn) {
+        workspaceEl.classList.add("is-toc-collapsed");
+        tocToggleBtn.classList.remove("is-active");
+      }
+
+      function showOfflineToast(msg) {
+        if (!toastEl) return;
+        toastEl.textContent = msg;
+        toastEl.hidden = false;
+        if (toastTimer) clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => { toastEl.hidden = true; }, 4500);
+      }
+
+      function esc(str) {
+        return String(str == null ? "" : str)
+          .replace(/&/g, "&amp;")
+          .replace(/</g, "&lt;")
+          .replace(/>/g, "&gt;")
+          .replace(/"/g, "&quot;");
+      }
+
+      function applyPaperOrientation(orientation) {
+        const isPortrait = orientation === "portrait";
+        docState.paperOrientation = isPortrait ? "portrait" : "landscape";
+        if (pageSizeStyleEl) {
+          pageSizeStyleEl.textContent = isPortrait
+            ? "@page { size: A4 portrait; margin: 0; }"
+            : "@page { size: A4 landscape; margin: 0; }";
+        }
+        document.body.classList.toggle("is-portrait", isPortrait);
+        if (orientSel) orientSel.value = docState.paperOrientation;
+      }
+
+      function isPhotoVisibleUnderFilter(photo) {
+        if (!photo || photo.hidden || !photo.src) return false;
+        if (docState.filterDate && docState.filterDate !== "all") {
+          const dk = photo.dateKey || "unknown";
+          if (dk !== docState.filterDate) return false;
+        }
+        return true;
+      }
+
+      function isRecordMatchingSearch(rec) {
+        const kw = String(docState.filterKeyword || "").normalize("NFKC").trim().toLowerCase();
+        if (!kw) return true;
+        const kwCompact = kw.replace(/[-_\s\u3000]+/g, "");
+        const hay = [rec.seqNo, rec.custNo, rec.formattedCustNo, rec.addr, rec.code, rec.pole].join(" ").normalize("NFKC").toLowerCase();
+        if (hay.includes(kw)) return true;
+        return Boolean(kwCompact) && hay.replace(/[-_\s\u3000]+/g, "").includes(kwCompact);
+      }
+
+      function paginateOfflinePhotos(photos, layoutMode) {
+        const list = (photos || []).filter(p => p && !p.hidden && p.src);
+        if (!list.length) return [];
+        if (layoutMode === "single") return list.map(p => [p]);
+        const maxPerChunk = layoutMode === "grid4" ? 4 : 2;
+        const splitChunk = (items) => {
+          const chunks = [];
+          let buf = [];
+          for (let i = 0; i < items.length; i++) {
+            const item = items[i];
+            if (item.soloPage) {
+              if (buf.length) { chunks.push(buf); buf = []; }
+              chunks.push([item]);
+            } else {
+              buf.push(item);
+              if (buf.length >= maxPerChunk) { chunks.push(buf); buf = []; }
+            }
+          }
+          if (buf.length) chunks.push(buf);
+          return chunks;
+        };
+        if (layoutMode === "first_solo" && list.length >= 3) {
+          return [[list[0]], ...splitChunk(list.slice(1))];
+        }
+        return splitChunk(list);
+      }
+
+      function sortOfflineRecords(records, sortBy) {
+        const arr = [...(records || [])];
+        if (sortBy === "date_seq") {
+          const getDateKey = (rec) => {
+            const keys = (rec.photos || [])
+              .filter(p => !p.hidden && p.dateKey && p.dateKey !== "unknown")
+              .map(p => String(p.dateKey))
+              .sort();
+            return keys.length ? keys[0] : "9999-99-99";
+          };
+          arr.sort((a, b) => {
+            const da = getDateKey(a), db = getDateKey(b);
+            if (da !== db) return da.localeCompare(db);
+            return (Number(a.seqNo) || a.origIdx) - (Number(b.seqNo) || b.origIdx);
+          });
+        } else if (sortBy === "photo_asc" || sortBy === "photo_desc") {
+          const getTime = (rec) => {
+            const times = (rec.photos || []).filter(p => !p.hidden).map(p => Number(p.createdAt) || 0).filter(t => t > 0);
+            if (!times.length) return null;
+            return sortBy === "photo_asc" ? Math.min(...times) : Math.max(...times);
+          };
+          arr.sort((a, b) => {
+            const ta = getTime(a), tb = getTime(b);
+            if (ta !== null && tb !== null && ta !== tb) return sortBy === "photo_asc" ? (ta - tb) : (tb - ta);
+            if (ta !== null && tb === null) return -1;
+            if (ta === null && tb !== null) return 1;
+            return (Number(a.seqNo) || a.origIdx) - (Number(b.seqNo) || b.origIdx);
+          });
+        } else if (sortBy === "custNo") {
+          arr.sort((a, b) => {
+            const cmp = String(a.custNo || "").localeCompare(String(b.custNo || ""), "zh-Hant", { numeric: true });
+            if (cmp !== 0) return cmp;
+            return (Number(a.seqNo) || a.origIdx) - (Number(b.seqNo) || b.origIdx);
+          });
+        } else {
+          arr.sort((a, b) => a.origIdx - b.origIdx);
+        }
+        return arr;
+      }
+
+      function populateDateFilterOptions() {
+        if (!dateFilterSel) return;
+        const counts = new Map();
+        docState.records.forEach(r => {
+          (r.photos || []).forEach(p => {
+            if (!p.hidden && p.src) {
+              const dk = p.dateKey || "unknown";
+              counts.set(dk, (counts.get(dk) || 0) + 1);
+            }
+          });
+        });
+        const sortedKeys = Array.from(counts.keys()).sort((a, b) => {
+          if (a === "unknown") return 1;
+          if (b === "unknown") return -1;
+          return b.localeCompare(a);
+        });
+        const prev = docState.filterDate || "all";
+        let totalActive = 0;
+        counts.forEach(v => { totalActive += v; });
+        const opts = [\`<option value="all">全部日期 (\${totalActive})</option>\`];
+        sortedKeys.forEach(dk => {
+          const label = dk === "unknown" ? "未註記日期" : dk;
+          opts.push(\`<option value="\${esc(dk)}">\${esc(label)} (\${counts.get(dk)})</option>\`);
+        });
+        dateFilterSel.innerHTML = opts.join("");
+        if (prev !== "all" && !counts.has(prev)) {
+          docState.filterDate = "all";
+        }
+        dateFilterSel.value = docState.filterDate;
+      }
+
+      function applyOfflineTransforms(enabled) {
+        docState.autoRotate = Boolean(enabled);
+        if (lbl) lbl.classList.toggle("is-checked", docState.autoRotate);
+        document.querySelectorAll(".batch-a4-photos-row").forEach(row => {
           row.querySelectorAll(".batch-a4-photo-img-wrap").forEach(wrap => {
             const img = wrap.querySelector("img.batch-a4-photo-img");
             if (!img) return;
             const updateOne = () => {
               const nw = img.naturalWidth || 0;
               const nh = img.naturalHeight || 0;
-              const needsRotate = isSingle ? (nh > nw) : (nw > nh);
-              if (enabled && needsRotate && nw > 0 && nh > 0) {
-                const bw = Math.max(100, wrap.clientWidth - 8);
-                const bh = Math.max(100, wrap.clientHeight - 8);
+              if (!nw || !nh) return;
+              const manualRot = (((Number(img.dataset.rotation) || 0) % 360) + 360) % 360;
+              const manualSwap = (manualRot % 180) !== 0;
+              const effW = manualSwap ? nh : nw;
+              const effH = manualSwap ? nw : nh;
+              const bw = Math.max(40, wrap.clientWidth - 6);
+              const bh = Math.max(40, wrap.clientHeight - 6);
+              const needsAuto = Boolean(enabled) && effW !== effH && ((bw > bh) !== (effW > effH));
+              const totalDeg = (manualRot + (needsAuto ? 90 : 0)) % 360;
+
+              if (totalDeg === 90 || totalDeg === 270) {
                 const s = Math.min(bw / nh, bh / nw);
                 img.style.width = (nw * s).toFixed(1) + "px";
                 img.style.height = (nh * s).toFixed(1) + "px";
                 img.style.maxWidth = "none";
                 img.style.maxHeight = "none";
                 img.style.flex = "0 0 auto";
-                img.style.transform = "rotate(90deg)";
+                img.style.transform = \`rotate(\${totalDeg}deg)\`;
+                img.style.transformOrigin = "center center";
+              } else if (totalDeg === 180) {
+                img.style.width = "";
+                img.style.height = "";
+                img.style.maxWidth = "";
+                img.style.maxHeight = "";
+                img.style.flex = "";
+                img.style.transform = "rotate(180deg)";
                 img.style.transformOrigin = "center center";
               } else {
                 img.style.width = "";
@@ -3623,10 +6894,754 @@
           });
         });
       }
-      if (chk) {
-        chk.addEventListener("change", () => applyOfflineAutoRotate(chk.checked));
-        applyOfflineAutoRotate(chk.checked);
+
+      function renderPhotoBoxHtml(rec, photo, visIdx, visTotal) {
+        const uidAttr = esc(rec.uid);
+        const pidAttr = esc(photo.id);
+        const soloActive = photo.soloPage ? "is-active" : "";
+        const soloLabel = photo.soloPage ? "✓ 獨佔滿版" : "🖼️ 獨佔";
+        const rot = (((Number(photo.rotation) || 0) % 360) + 360) % 360;
+        const rotActive = rot > 0 ? "is-active" : "";
+        const rotLabel = rot > 0 ? \`↻ \${rot}°\` : "↻";
+        const noteText = String(photo.note || "").trim();
+        const noteActive = noteText ? "is-active" : "";
+        const noteLabel = noteText ? "✎ 已註" : "✎ 備註";
+        const noteHtml = noteText
+          ? \`<div class="offline-photo-note">\${esc(noteText)}</div>\`
+          : "";
+        return \`
+          <div class="batch-a4-photo-box">
+            <div class="offline-photo-ctrl no-print">
+              <span class="offline-photo-idx">#\${visIdx + 1}</span>
+              <button type="button" class="offline-ctrl-btn" data-act="prev" data-uid="\${uidAttr}" data-pid="\${pidAttr}" \${visIdx <= 0 ? "disabled" : ""} title="往前移一格">◀</button>
+              <button type="button" class="offline-ctrl-btn" data-act="next" data-uid="\${uidAttr}" data-pid="\${pidAttr}" \${visIdx >= visTotal - 1 ? "disabled" : ""} title="往後移一格">▶</button>
+              <button type="button" class="offline-ctrl-btn is-rot \${rotActive}" data-act="rotate" data-uid="\${uidAttr}" data-pid="\${pidAttr}" title="順時針手動旋轉 90°">\${rotLabel}</button>
+              <button type="button" class="offline-ctrl-btn is-note \${noteActive}" data-act="note" data-uid="\${uidAttr}" data-pid="\${pidAttr}" title="編輯單張照片補註說明">\${noteLabel}</button>
+              <button type="button" class="offline-ctrl-btn is-solo \${soloActive}" data-act="solo" data-uid="\${uidAttr}" data-pid="\${pidAttr}" title="切換此照片獨佔 A4 滿版一頁">\${soloLabel}</button>
+              <button type="button" class="offline-ctrl-btn is-hide" data-act="hide" data-uid="\${uidAttr}" data-pid="\${pidAttr}" title="暫時略過不印（不刪原圖）">✕ 略過</button>
+            </div>
+            <div class="batch-a4-photo-img-wrap">
+              <img class="batch-a4-photo-img" src="\${esc(photo.src)}" data-uid="\${uidAttr}" data-pid="\${pidAttr}" data-rotation="\${rot}" alt="照片\${visIdx + 1}" title="點擊放大檢視" />
+            </div>
+            \${noteHtml}
+          </div>
+        \`;
       }
+
+      function calcTextVisualLen(str) {
+        let len = 0;
+        const s = String(str || "");
+        for (let i = 0; i < s.length; i++) {
+          len += s.charCodeAt(i) > 255 ? 1 : 0.55;
+        }
+        return len;
+      }
+
+      function paginateCoverBlocks(blocks, isPortrait) {
+        if (!blocks || !blocks.length) return [];
+        const addrCap = isPortrait ? 18 : 28;
+        const codeCap = isPortrait ? 13 : 20;
+        const budget = isPortrait ? 34.5 : 22.5;
+        const pages = [];
+        let cur = [];
+        let used = 0;
+        blocks.forEach((b) => {
+          const rec = b.rec || {};
+          const addrLines = Math.max(1, Math.ceil(calcTextVisualLen(rec.addr) / addrCap));
+          const codeStr = String(rec.code || "") + (rec.pole ? " (" + rec.pole + ")" : "");
+          const codeLines = Math.max(1, Math.ceil(calcTextVisualLen(codeStr) / codeCap));
+          const cost = 1 + (Math.max(addrLines, codeLines) - 1) * 0.65;
+          if (cur.length > 0 && used + cost > budget) {
+            pages.push(cur);
+            cur = [];
+            used = 0;
+          }
+          cur.push(b);
+          used += cost;
+        });
+        if (cur.length) pages.push(cur);
+        return pages;
+      }
+
+      function renderCoverPagesHtml(summaryPageChunks, totalRecordsCount, totalPhotosSum) {
+        const coverPageCount = (summaryPageChunks || []).length;
+        if (!coverPageCount) return "";
+        const customTitle = String(docState.reportTitle || "").trim();
+        const inspector = String(docState.inspectorName || "").trim();
+        const mainTitle = customTitle ? \`\${customTitle} — 彙整目錄總表\` : "現場拍照 — 彙整目錄總表";
+        const inspectorSpan = inspector ? \`<span>巡查人員：<strong>\${esc(inspector)}</strong></span>\` : "";
+        const hidePageNums = docState.pageNumMode === "hide";
+        return summaryPageChunks.map((slice, cIdx) => {
+          const isLastCover = cIdx === coverPageCount - 1;
+          const rowsHtml = slice.map(row => \`
+            <tr class="batch-a4-cover-row" data-jump-uid="\${esc(row.rec.uid)}">
+              <td style="text-align:center;font-weight:700;">#\${esc(row.rec.seqNo)}</td>
+              <td style="font-weight:700;">\${esc(row.rec.formattedCustNo)}</td>
+              <td>\${esc(row.rec.addr)}</td>
+              <td>\${esc(row.rec.code)}\${row.rec.pole ? " (" + esc(row.rec.pole) + ")" : ""}</td>
+              <td style="text-align:center;">\${row.photoCount} 張</td>
+              <td>\${esc(row.dateSummary)}</td>
+              \${hidePageNums ? "" : \`<td style="text-align:center;font-weight:700;color:#0f766e;">\${esc(row.pageRangeText)}</td>\`}
+            </tr>
+          \`).join("");
+          return \`
+            <div class="batch-a4-page batch-a4-cover-page \${isLastCover ? 'is-last-cover' : ''}">
+              <div class="batch-a4-header">
+                <div>
+                  <div class="batch-a4-title">\${esc(mainTitle)}</div>
+                  <div class="batch-a4-meta-row" style="margin-top:1.5mm;">
+                    <span>彙整戶數：<strong>\${totalRecordsCount} 戶</strong></span>
+                    <span>總照片數：<strong>\${totalPhotosSum} 張</strong></span>
+                    \${inspectorSpan}
+                  </div>
+                </div>
+                <div style="text-align:right;font-size:9.5pt;color:#475569;">
+                  <div>\${esc(docState.headerDatePrefix)}：<strong>\${esc(docState.headerDateLabel)}</strong></div>
+                  <div style="font-size:9pt;color:#64748b;margin-top:1mm;">目錄 第 \${cIdx + 1} 頁 / 共 \${coverPageCount} 頁</div>
+                </div>
+              </div>
+              <div style="flex:1 1 0;min-height:0;overflow:hidden;">
+                <table class="batch-a4-cover-table">
+                  <thead>
+                    <tr>
+                      <th style="width:6%;text-align:center;">序號</th>
+                      <th style="width:14%;">電號</th>
+                      <th style="width:\${hidePageNums ? '45%' : '36%'};">用電地址</th>
+                      <th style="width:19%;">圖號 / 桿名</th>
+                      <th style="width:6%;text-align:center;">張數</th>
+                      <th style="width:10%;">拍攝日期</th>
+                      \${hidePageNums ? "" : '<th style="width:9%;text-align:center;">頁碼</th>'}
+                    </tr>
+                  </thead>
+                  <tbody>\${rowsHtml}</tbody>
+                </table>
+              </div>
+            </div>
+          \`;
+        }).join("");
+      }
+
+      function renderTocSidebar(orderedAllRecs, summaryByUid) {
+        if (!tocListEl || !tocStatEl) return;
+        const activeCount = summaryByUid.size;
+        const totalCount = orderedAllRecs.length;
+        tocStatEl.textContent = \`\${activeCount}/\${totalCount} 戶\`;
+        tocListEl.innerHTML = orderedAllRecs.map(rec => {
+          const info = summaryByUid.get(rec.uid);
+          if (rec.hidden) {
+            return \`
+              <button type="button" class="offline-toc-item is-skipped" data-toc-restore="\${esc(rec.uid)}" title="點擊還原此戶">
+                <div class="offline-toc-item-main">
+                  <div class="offline-toc-item-title">#\${esc(rec.seqNo)} · \${esc(rec.formattedCustNo)}</div>
+                  <div class="offline-toc-item-sub">\${esc(rec.addr)}</div>
+                </div>
+                <span class="offline-toc-badge is-warn">已略過 ↺</span>
+              </button>
+            \`;
+          }
+          if (!info) return "";
+          const badgeText = docState.pageNumMode === "hide"
+            ? \`\${info.photoCount}張\`
+            : \`\${info.photoCount}張 · P\${info.startPage}\`;
+          return \`
+            <button type="button" class="offline-toc-item" data-toc-uid="\${esc(rec.uid)}" title="跳轉至\${docState.pageNumMode === "hide" ? "#" + esc(rec.seqNo) : esc(info.pageRangeText)}">
+              <div class="offline-toc-item-main">
+                <div class="offline-toc-item-title">#\${esc(rec.seqNo)} · \${esc(rec.formattedCustNo)}</div>
+                <div class="offline-toc-item-sub">\${esc(rec.addr)}</div>
+              </div>
+              <span class="offline-toc-badge">\${badgeText}</span>
+            </button>
+          \`;
+        }).join("");
+      }
+
+      function syncToolbarControls() {
+        if (sortSel) sortSel.value = docState.sortBy || "seq";
+        if (layoutSel) layoutSel.value = docState.layoutMode || "auto";
+        if (orientSel) orientSel.value = docState.paperOrientation || "landscape";
+        if (startPageInput && document.activeElement !== startPageInput) {
+          startPageInput.value = String(Math.max(1, parseInt(docState.startPageOffset, 10) || 1));
+        }
+        if (pageNumModeSel) pageNumModeSel.value = docState.pageNumMode || "full";
+        if (titleInput && titleInput.value !== (docState.reportTitle || "")) {
+          titleInput.value = docState.reportTitle || "";
+        }
+        if (inspectorInput && inspectorInput.value !== (docState.inspectorName || "")) {
+          inspectorInput.value = docState.inspectorName || "";
+        }
+        if (searchInput && searchInput.value !== (docState.filterKeyword || "")) {
+          searchInput.value = docState.filterKeyword || "";
+        }
+        if (coverChk) coverChk.checked = Boolean(docState.includeCover);
+        if (coverLbl) coverLbl.classList.toggle("is-checked", Boolean(docState.includeCover));
+        if (chk) chk.checked = Boolean(docState.autoRotate);
+        if (lbl) lbl.classList.toggle("is-checked", Boolean(docState.autoRotate));
+        const customTitle = String(docState.reportTitle || "").trim();
+        document.title = customTitle || "現場拍照報告";
+      }
+
+      function renderOfflineReport() {
+        applyPaperOrientation(docState.paperOrientation);
+        populateDateFilterOptions();
+        syncToolbarControls();
+
+        const orderedRecs = sortOfflineRecords(docState.records, docState.sortBy);
+        const contentPages = [];
+        const activeRecordBlocks = [];
+        let hiddenPhotoCount = 0;
+        let hiddenRecCount = 0;
+
+        orderedRecs.forEach((rec) => {
+          const allRecPhotos = rec.photos || [];
+          hiddenPhotoCount += allRecPhotos.filter(p => p.hidden).length;
+          if (rec.hidden) {
+            hiddenRecCount++;
+            return;
+          }
+          if (!isRecordMatchingSearch(rec)) return;
+
+          const visPhotos = allRecPhotos.filter(isPhotoVisibleUnderFilter);
+          const visIndexMap = new Map(visPhotos.map((p, idx) => [p.id, idx]));
+          const chunks = paginateOfflinePhotos(visPhotos, docState.layoutMode);
+          if (!chunks.length) {
+            if (!allRecPhotos.length && docState.filterDate === "all") {
+              activeRecordBlocks.push({ rec, visPhotos: [], chunks: [[]], visIndexMap, isEmptyNoPhoto: true });
+            }
+            return;
+          }
+          activeRecordBlocks.push({ rec, visPhotos, chunks, visIndexMap, isEmptyNoPhoto: false });
+        });
+
+        const coverChunks = (docState.includeCover && activeRecordBlocks.length > 0)
+          ? paginateCoverBlocks(activeRecordBlocks, docState.paperOrientation === "portrait")
+          : [];
+        const coverPageCount = coverChunks.length;
+        if (printCoverOnlyBtn) {
+          printCoverOnlyBtn.hidden = !(docState.includeCover && coverPageCount > 0);
+        }
+
+        const basePageNo = Math.max(1, parseInt(docState.startPageOffset, 10) || 1);
+        const summaryRows = [];
+        const summaryByUid = new Map();
+        let totalVisiblePhotosCount = 0;
+        let contentCursor = 0;
+        activeRecordBlocks.forEach((block) => {
+          const startPage = basePageNo + contentCursor;
+          const pageSpan = block.chunks.length;
+          const endPage = startPage + pageSpan - 1;
+          const pageRangeText = startPage === endPage ? \`第 \${startPage} 頁\` : \`第 \${startPage}~\${endPage} 頁\`;
+          const dateSet = Array.from(new Set(
+            block.visPhotos.map(p => p.dateKey).filter(k => k && k !== "unknown")
+          )).sort();
+          const dateSummary = dateSet.length ? dateSet.join("、") : "--";
+          totalVisiblePhotosCount += block.visPhotos.length;
+          const rowInfo = {
+            rec: block.rec,
+            photoCount: block.visPhotos.length,
+            startPage,
+            endPage,
+            pageRangeText,
+            dateSummary
+          };
+          summaryRows.push(rowInfo);
+          summaryByUid.set(block.rec.uid, rowInfo);
+
+          block.chunks.forEach((chunk, subIdx) => {
+            contentPages.push({
+              rec: block.rec,
+              chunk: block.isEmptyNoPhoto ? [] : chunk,
+              subIdx,
+              totalSub: block.chunks.length,
+              totalPhotos: block.visPhotos.length,
+              visTotal: block.visPhotos.length,
+              visIndexMap: block.visIndexMap
+            });
+          });
+          contentCursor += pageSpan;
+        });
+
+        const totalHidden = hiddenRecCount + hiddenPhotoCount;
+        if (restoreBtn) {
+          restoreBtn.hidden = totalHidden === 0;
+          const parts = [];
+          if (hiddenRecCount > 0) parts.push(\`\${hiddenRecCount}戶\`);
+          if (hiddenPhotoCount > 0) parts.push(\`\${hiddenPhotoCount}張\`);
+          restoreBtn.textContent = \`👁️ 還原略過 (\${parts.join("/")})\`;
+        }
+
+        renderTocSidebar(orderedRecs, summaryByUid);
+
+        const contentTotalPages = contentPages.length;
+        if (!contentTotalPages && !coverPageCount) {
+          wrapEl.innerHTML = '<div style="padding:40px;text-align:center;color:#64748b;font-weight:700;">目前篩選條件或略過設定後無可列印的頁面，請調整日期／搜尋關鍵字，或點擊上方「👁️ 還原略過」／「↩️ 回復預設」。</div>';
+          return;
+        }
+
+        const customTitle = String(docState.reportTitle || "").trim();
+        const inspector = String(docState.inspectorName || "").trim();
+        const summaryPageChunks = coverChunks.map(c => c.map(b => summaryByUid.get(b.rec.uid)).filter(Boolean));
+        const coverHtml = renderCoverPagesHtml(summaryPageChunks, summaryRows.length, totalVisiblePhotosCount);
+        const lastPageNo = basePageNo + contentTotalPages - 1;
+
+        const bodyHtml = contentPages.map((item, globalIdx) => {
+          const { rec, chunk, subIdx, totalSub, totalPhotos, visTotal, visIndexMap } = item;
+          let rowHtml = "";
+          if (!chunk.length) {
+            rowHtml = \`
+              <div class="batch-a4-photos-row is-single">
+                <div class="batch-a4-photo-box is-empty-status" style="flex-direction:column;justify-content:center;align-items:center;background:#f8fafc;gap:8px;text-align:center;">
+                  <div style="font-size:16pt;font-weight:700;color:#64748b;">無拍照記錄</div>
+                </div>
+              </div>
+            \`;
+          } else if (chunk.length === 1) {
+            const p0 = chunk[0];
+            rowHtml = \`<div class="batch-a4-photos-row is-single">\${renderPhotoBoxHtml(rec, p0, visIndexMap.get(p0.id) || 0, visTotal)}</div>\`;
+          } else {
+            const rowCls = chunk.length > 2 ? "batch-a4-photos-row is-grid4" : "batch-a4-photos-row";
+            rowHtml = \`<div class="\${rowCls}">\${chunk.map((p, idx) => renderPhotoBoxHtml(rec, p, visIndexMap.get(p.id) ?? idx, visTotal)).join("")}</div>\`;
+          }
+          const subBadge = totalSub > 1
+            ? \` <span style="font-size:10.5pt;font-weight:600;color:#475569;">（第 \${subIdx + 1}/\${totalSub} 頁，共 \${totalPhotos} 張）</span>\`
+            : "";
+          const customTitleHtml = customTitle
+            ? \`<div class="batch-a4-custom-title">\${esc(customTitle)}</div>\`
+            : "";
+          const inspectorMeta = inspector
+            ? \`<span>巡查人員：<strong>\${esc(inspector)}</strong></span>\`
+            : "";
+          const pageNo = basePageNo + globalIdx;
+          const pageNumText = docState.pageNumMode === "hide"
+            ? ""
+            : (docState.pageNumMode === "simple"
+              ? \`第 \${pageNo} 頁\`
+              : \`第 \${pageNo} 頁 / 共 \${lastPageNo} 頁\`);
+          const pageNumHtml = pageNumText
+            ? \`<div class="offline-page-num-label" style="font-size:9pt;color:#64748b;margin-top:0.8mm;">\${pageNumText}</div>\`
+            : "";
+          return \`
+            <div class="batch-a4-page" data-uid="\${esc(rec.uid)}">
+              <div class="batch-a4-header">
+                <div style="min-width:0;flex:1;">
+                  \${customTitleHtml}
+                  <div class="batch-a4-title">現場拍照 #\${esc(rec.seqNo)}\${subBadge}</div>
+                  <div class="batch-a4-meta-row" style="margin-top:1.2mm;">
+                    <span>電號：<strong>\${esc(rec.formattedCustNo)}</strong></span>
+                    <span>用電地址：<strong>\${esc(rec.addr)}</strong></span>
+                    <span>圖號/桿名：<strong>\${esc(rec.code)}\${rec.pole ? " (" + esc(rec.pole) + ")" : ""}</strong></span>
+                    \${inspectorMeta}
+                  </div>
+                </div>
+                <div style="text-align:right;font-size:9.5pt;color:#475569;flex-shrink:0;">
+                  <div>\${esc(docState.headerDatePrefix)}：<strong>\${esc(docState.headerDateLabel)}</strong></div>
+                  \${pageNumHtml}
+                  <button type="button" class="offline-skip-rec-btn no-print" data-act="hideRec" data-uid="\${esc(rec.uid)}" title="暫時略過此戶所有頁面">✕ 略過此戶</button>
+                </div>
+              </div>
+              \${rowHtml}
+            </div>
+          \`;
+        }).join("");
+
+        wrapEl.innerHTML = coverHtml + bodyHtml;
+        applyOfflineTransforms(docState.autoRotate);
+      }
+
+      function findPhotoRecord(uid, pid) {
+        const rec = docState.records.find(r => r.uid === uid);
+        if (!rec) return null;
+        const photo = (rec.photos || []).find(p => p.id === pid);
+        if (!photo) return null;
+        return { rec, photo };
+      }
+
+      function applyLightboxTransform() {
+        if (!lightboxImgEl) return;
+        const rot = (((Number(lightboxImgEl.dataset.rotation) || 0) % 360) + 360) % 360;
+        if (lbZoom <= 1.01) {
+          lbZoom = 1;
+          lbPanX = 0;
+          lbPanY = 0;
+        }
+        const parts = [];
+        if (lbPanX || lbPanY) parts.push(\`translate(\${lbPanX.toFixed(1)}px, \${lbPanY.toFixed(1)}px)\`);
+        if (lbZoom !== 1) parts.push(\`scale(\${lbZoom.toFixed(3)})\`);
+        if (rot) parts.push(\`rotate(\${rot}deg)\`);
+        lightboxImgEl.style.transform = parts.join(" ");
+        lightboxImgEl.style.cursor = lbDragging ? "grabbing" : (lbZoom > 1.01 ? "grab" : "zoom-in");
+        if (lightboxZoomResetBtn) {
+          lightboxZoomResetBtn.textContent = \`\${Math.round(lbZoom * 100)}%\`;
+        }
+      }
+
+      function setLightboxZoom(nextZoom, clientX, clientY) {
+        const clamped = Math.max(1, Math.min(6, nextZoom));
+        const prev = lbZoom;
+        if (Math.abs(clamped - prev) < 0.001) return;
+        if (clamped <= 1.01) {
+          lbZoom = 1;
+          lbPanX = 0;
+          lbPanY = 0;
+        } else {
+          if (lightboxImgEl && Number.isFinite(clientX) && Number.isFinite(clientY)) {
+            const rect = lightboxImgEl.getBoundingClientRect();
+            const curCx = rect.left + rect.width / 2;
+            const curCy = rect.top + rect.height / 2;
+            const k = clamped / prev;
+            lbPanX += (1 - k) * (clientX - curCx);
+            lbPanY += (1 - k) * (clientY - curCy);
+          }
+          lbZoom = clamped;
+        }
+        applyLightboxTransform();
+      }
+
+      function openLightbox(uid, pid, preserveZoom = false) {
+        const found = findPhotoRecord(uid, pid);
+        if (!found || !lightboxEl || !lightboxImgEl) return;
+        activeLightboxTarget = { uid, pid };
+        if (!preserveZoom) {
+          lbZoom = 1;
+          lbPanX = 0;
+          lbPanY = 0;
+        }
+        lbDragging = false;
+        lbDidDrag = false;
+        const { rec, photo } = found;
+        const rot = (((Number(photo.rotation) || 0) % 360) + 360) % 360;
+        lightboxImgEl.src = photo.src;
+        lightboxImgEl.dataset.rotation = String(rot);
+        lightboxImgEl.style.maxWidth = (rot % 180 !== 0) ? "66vh" : "86vw";
+        lightboxImgEl.style.maxHeight = (rot % 180 !== 0) ? "78vw" : "76vh";
+        if (lightboxMetaEl) {
+          lightboxMetaEl.textContent = \`#\${rec.seqNo} ｜ \${rec.formattedCustNo} ｜ \${rec.addr}\${photo.timeStr ? " ｜ " + photo.timeStr : ""}\`;
+        }
+        if (lightboxNoteEl) {
+          const note = String(photo.note || "").trim();
+          lightboxNoteEl.hidden = !note;
+          lightboxNoteEl.textContent = note ? \`備註：\${note}\` : "";
+        }
+        lightboxEl.hidden = false;
+        applyLightboxTransform();
+      }
+
+      function closeLightbox() {
+        if (!lightboxEl) return;
+        lightboxEl.hidden = true;
+        activeLightboxTarget = null;
+        lbZoom = 1;
+        lbPanX = 0;
+        lbPanY = 0;
+        lbDragging = false;
+        lbDidDrag = false;
+      }
+
+      function openNoteModal(uid, pid) {
+        const found = findPhotoRecord(uid, pid);
+        if (!found || !noteModalEl || !noteInputEl) return;
+        activeNoteTarget = { uid, pid };
+        noteInputEl.value = found.photo.note || "";
+        noteModalEl.hidden = false;
+        setTimeout(() => noteInputEl.focus(), 20);
+      }
+
+      function closeNoteModal() {
+        if (!noteModalEl) return;
+        noteModalEl.hidden = true;
+        activeNoteTarget = null;
+      }
+
+      function saveEditedHtml() {
+        docState.autoRotate = Boolean(chk && chk.checked);
+        const clone = document.documentElement.cloneNode(true);
+        const cloneDataEl = clone.querySelector("#offlineInitialData");
+        if (cloneDataEl) {
+          cloneDataEl.textContent = JSON.stringify(docState)
+            .replace(/</g, "\\\\u003c")
+            .replace(/>/g, "\\\\u003e")
+            .replace(/&/g, "\\\\u0026")
+            .replace(/\\u2028/g, "\\\\u2028")
+            .replace(/\\u2029/g, "\\\\u2029");
+        }
+        const lb = clone.querySelector("#offlineLightbox");
+        if (lb) lb.setAttribute("hidden", "");
+        const nm = clone.querySelector("#offlineNoteModal");
+        if (nm) nm.setAttribute("hidden", "");
+        const tst = clone.querySelector("#offlineToast");
+        if (tst) tst.setAttribute("hidden", "");
+        const cloneBody = clone.querySelector("body");
+        if (cloneBody) cloneBody.classList.remove("print-cover-only");
+
+        const htmlStr = "<!DOCTYPE html>\\n" + clone.outerHTML;
+        const blob = new Blob([htmlStr], { type: "text/html;charset=utf-8" });
+        const now = new Date();
+        const pad = (n) => String(n).padStart(2, "0");
+        const stamp = \`\${now.getFullYear()}\${pad(now.getMonth() + 1)}\${pad(now.getDate())}_\${pad(now.getHours())}\${pad(now.getMinutes())}\`;
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = \`現場拍照報告_已排版_\${stamp}.html\`;
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(url), 10000);
+        showOfflineToast("已匯出目前排版 HTML，儲存至與 photos 資料夾同層即可延續編輯。");
+      }
+
+      wrapEl?.addEventListener("click", (e) => {
+        const coverRow = e.target.closest?.(".batch-a4-cover-row[data-jump-uid]");
+        if (coverRow) {
+          const targetPage = wrapEl.querySelector(\`.batch-a4-page[data-uid="\${CSS.escape(coverRow.dataset.jumpUid)}"]\`);
+          targetPage?.scrollIntoView({ behavior: "smooth", block: "start" });
+          return;
+        }
+        const imgEl = e.target.closest?.("img.batch-a4-photo-img");
+        if (imgEl && !e.target.closest?.(".offline-photo-ctrl")) {
+          openLightbox(imgEl.dataset.uid, imgEl.dataset.pid);
+          return;
+        }
+        const btn = e.target.closest?.(".offline-ctrl-btn, .offline-skip-rec-btn");
+        if (!btn) return;
+        const act = btn.dataset.act;
+        const uid = btn.dataset.uid;
+        const pid = btn.dataset.pid;
+        const rec = docState.records.find(r => r.uid === uid);
+        if (!rec) return;
+        if (act === "hideRec") {
+          rec.hidden = true;
+          renderOfflineReport();
+        } else if (act === "solo") {
+          const target = rec.photos.find(p => p.id === pid);
+          if (target) target.soloPage = !target.soloPage;
+          renderOfflineReport();
+        } else if (act === "rotate") {
+          const target = rec.photos.find(p => p.id === pid);
+          if (target) target.rotation = ((Number(target.rotation) || 0) + 90) % 360;
+          renderOfflineReport();
+        } else if (act === "note") {
+          openNoteModal(uid, pid);
+        } else if (act === "hide") {
+          const target = rec.photos.find(p => p.id === pid);
+          if (target) target.hidden = true;
+          renderOfflineReport();
+        } else if (act === "prev" || act === "next") {
+          const visIndices = [];
+          rec.photos.forEach((p, i) => { if (isPhotoVisibleUnderFilter(p)) visIndices.push(i); });
+          const curRawIdx = rec.photos.findIndex(p => p.id === pid);
+          const pos = visIndices.indexOf(curRawIdx);
+          if (pos < 0) return;
+          const targetPos = act === "prev" ? pos - 1 : pos + 1;
+          if (targetPos < 0 || targetPos >= visIndices.length) return;
+          const swapRawIdx = visIndices[targetPos];
+          const tmp = rec.photos[curRawIdx];
+          rec.photos[curRawIdx] = rec.photos[swapRawIdx];
+          rec.photos[swapRawIdx] = tmp;
+          renderOfflineReport();
+        }
+      });
+
+      tocToggleBtn?.addEventListener("click", () => {
+        if (!workspaceEl) return;
+        const collapsed = workspaceEl.classList.toggle("is-toc-collapsed");
+        tocToggleBtn.classList.toggle("is-active", !collapsed);
+        setTimeout(() => applyOfflineTransforms(docState.autoRotate), 50);
+      });
+
+      tocListEl?.addEventListener("click", (e) => {
+        const restoreItem = e.target.closest?.("[data-toc-restore]");
+        if (restoreItem) {
+          const rec = docState.records.find(r => r.uid === restoreItem.dataset.tocRestore);
+          if (rec) {
+            rec.hidden = false;
+            renderOfflineReport();
+          }
+          return;
+        }
+        const jumpItem = e.target.closest?.("[data-toc-uid]");
+        if (jumpItem) {
+          const targetPage = wrapEl?.querySelector(\`.batch-a4-page[data-uid="\${CSS.escape(jumpItem.dataset.tocUid)}"]\`);
+          targetPage?.scrollIntoView({ behavior: "smooth", block: "start" });
+        }
+      });
+
+      dateFilterSel?.addEventListener("change", () => {
+        docState.filterDate = dateFilterSel.value || "all";
+        renderOfflineReport();
+      });
+      searchInput?.addEventListener("input", () => {
+        docState.filterKeyword = searchInput.value || "";
+        renderOfflineReport();
+      });
+      sortSel?.addEventListener("change", () => {
+        docState.sortBy = sortSel.value;
+        renderOfflineReport();
+      });
+      layoutSel?.addEventListener("change", () => {
+        docState.layoutMode = layoutSel.value;
+        renderOfflineReport();
+      });
+      orientSel?.addEventListener("change", () => {
+        docState.paperOrientation = orientSel.value === "portrait" ? "portrait" : "landscape";
+        renderOfflineReport();
+      });
+      startPageInput?.addEventListener("input", () => {
+        const val = parseInt(startPageInput.value, 10);
+        docState.startPageOffset = (Number.isFinite(val) && val >= 1) ? val : 1;
+        renderOfflineReport();
+      });
+      pageNumModeSel?.addEventListener("change", () => {
+        docState.pageNumMode = pageNumModeSel.value || "full";
+        renderOfflineReport();
+      });
+      printCoverOnlyBtn?.addEventListener("click", () => {
+        if (!docState.includeCover) return;
+        document.body.classList.add("print-cover-only");
+        const cleanup = () => document.body.classList.remove("print-cover-only");
+        window.addEventListener("afterprint", cleanup, { once: true });
+        try {
+          window.print();
+        } finally {
+          setTimeout(cleanup, 1200);
+        }
+      });
+      titleInput?.addEventListener("input", () => {
+        docState.reportTitle = titleInput.value || "";
+        renderOfflineReport();
+      });
+      inspectorInput?.addEventListener("input", () => {
+        docState.inspectorName = inspectorInput.value || "";
+        renderOfflineReport();
+      });
+      coverChk?.addEventListener("change", () => {
+        docState.includeCover = Boolean(coverChk.checked);
+        renderOfflineReport();
+      });
+      restoreBtn?.addEventListener("click", () => {
+        docState.records.forEach(r => {
+          r.hidden = false;
+          (r.photos || []).forEach(p => { p.hidden = false; });
+        });
+        renderOfflineReport();
+      });
+      resetBtn?.addEventListener("click", () => {
+        docState = normalizeState(DEFAULT_STATE);
+        renderOfflineReport();
+      });
+      saveHtmlBtn?.addEventListener("click", saveEditedHtml);
+      chk?.addEventListener("change", () => applyOfflineTransforms(chk.checked));
+
+      lightboxCloseBtn?.addEventListener("click", closeLightbox);
+      lightboxEl?.addEventListener("click", (e) => {
+        if (lbDidDrag) {
+          lbDidDrag = false;
+          return;
+        }
+        if (e.target === lightboxEl || e.target === lightboxStageEl) {
+          closeLightbox();
+        }
+      });
+      lightboxZoomInBtn?.addEventListener("click", () => setLightboxZoom(lbZoom * 1.35));
+      lightboxZoomOutBtn?.addEventListener("click", () => setLightboxZoom(lbZoom / 1.35));
+      lightboxZoomResetBtn?.addEventListener("click", () => setLightboxZoom(1));
+      lightboxStageEl?.addEventListener("wheel", (e) => {
+        if (!lightboxEl || lightboxEl.hidden) return;
+        e.preventDefault();
+        const factor = e.deltaY < 0 ? 1.18 : (1 / 1.18);
+        setLightboxZoom(lbZoom * factor, e.clientX, e.clientY);
+      }, { passive: false });
+      lightboxImgEl?.addEventListener("dblclick", (e) => {
+        if (!lightboxEl || lightboxEl.hidden) return;
+        e.preventDefault();
+        setLightboxZoom(lbZoom > 1.05 ? 1 : 2.5, e.clientX, e.clientY);
+      });
+      lightboxImgEl?.addEventListener("mousedown", (e) => {
+        if (e.button !== 0 || lbZoom <= 1.01) return;
+        e.preventDefault();
+        lbDragging = true;
+        lbDidDrag = false;
+        lbDragStartX = e.clientX;
+        lbDragStartY = e.clientY;
+        lbDragBasePanX = lbPanX;
+        lbDragBasePanY = lbPanY;
+        applyLightboxTransform();
+      });
+      window.addEventListener("mousemove", (e) => {
+        if (!lbDragging) return;
+        const dx = e.clientX - lbDragStartX;
+        const dy = e.clientY - lbDragStartY;
+        if (Math.abs(dx) > 3 || Math.abs(dy) > 3) lbDidDrag = true;
+        lbPanX = lbDragBasePanX + dx;
+        lbPanY = lbDragBasePanY + dy;
+        applyLightboxTransform();
+      });
+      window.addEventListener("mouseup", () => {
+        if (!lbDragging) return;
+        lbDragging = false;
+        applyLightboxTransform();
+        if (lbDidDrag) setTimeout(() => { lbDidDrag = false; }, 40);
+      });
+      lightboxRotateBtn?.addEventListener("click", () => {
+        if (!activeLightboxTarget) return;
+        const found = findPhotoRecord(activeLightboxTarget.uid, activeLightboxTarget.pid);
+        if (!found) return;
+        found.photo.rotation = ((Number(found.photo.rotation) || 0) + 90) % 360;
+        renderOfflineReport();
+        openLightbox(activeLightboxTarget.uid, activeLightboxTarget.pid, true);
+      });
+      lightboxNoteBtn?.addEventListener("click", () => {
+        if (!activeLightboxTarget) return;
+        openNoteModal(activeLightboxTarget.uid, activeLightboxTarget.pid);
+      });
+
+      noteSaveBtn?.addEventListener("click", () => {
+        if (!activeNoteTarget || !noteInputEl) return;
+        const found = findPhotoRecord(activeNoteTarget.uid, activeNoteTarget.pid);
+        if (found) {
+          found.photo.note = noteInputEl.value.trim();
+          renderOfflineReport();
+          if (activeLightboxTarget && activeLightboxTarget.uid === found.rec.uid && activeLightboxTarget.pid === found.photo.id && lightboxEl && !lightboxEl.hidden) {
+            openLightbox(found.rec.uid, found.photo.id);
+          }
+        }
+        closeNoteModal();
+      });
+      noteClearBtn?.addEventListener("click", () => {
+        if (noteInputEl) noteInputEl.value = "";
+        noteSaveBtn?.click();
+      });
+      noteCancelBtn?.addEventListener("click", closeNoteModal);
+      noteModalEl?.addEventListener("click", (e) => {
+        if (e.target === noteModalEl) closeNoteModal();
+      });
+
+      document.addEventListener("keydown", (e) => {
+        if (e.key === "Escape") {
+          if (noteModalEl && !noteModalEl.hidden) { closeNoteModal(); return; }
+          if (lightboxEl && !lightboxEl.hidden) { closeLightbox(); return; }
+        }
+        if (lightboxEl && !lightboxEl.hidden && (!noteModalEl || noteModalEl.hidden)) {
+          if (e.key === "+" || e.key === "=") {
+            e.preventDefault();
+            setLightboxZoom(lbZoom * 1.25);
+          } else if (e.key === "-" || e.key === "_") {
+            e.preventDefault();
+            setLightboxZoom(lbZoom / 1.25);
+          } else if (e.key === "0") {
+            e.preventDefault();
+            setLightboxZoom(1);
+          }
+        }
+      });
+
+      let resizeTimer = null;
+      window.addEventListener("resize", () => {
+        if (resizeTimer) clearTimeout(resizeTimer);
+        resizeTimer = setTimeout(() => applyOfflineTransforms(docState.autoRotate), 120);
+      });
+      window.addEventListener("beforeprint", () => {
+        applyPaperOrientation(docState.paperOrientation);
+        applyOfflineTransforms(docState.autoRotate);
+      });
+
+      renderOfflineReport();
     })();
   </script>
 </body>
@@ -3764,8 +7779,8 @@
     }));
   }
 
-  // --- 本機檔案備份與讀取 (免登入、公司內網最佳、外勤手機零門檻互傳) ---
-  function downloadBatchJson() {
+  // --- 本機檔案備份與讀取 (免登入、公司內網最佳、支援含相片完整 ZIP 與純 JSON 向下相容) ---
+  async function downloadBatchJson(formatOverride = null) {
     if (state.isReadOnlyShare) {
       showToast("現場巡查模式禁止下載備份檔！", "dup");
       return;
@@ -3775,11 +7790,96 @@
       return;
     }
     const cleanRecords = getCleanRecords();
-    const jsonStr = JSON.stringify(cleanRecords, null, 2);
-    const blob = new Blob([jsonStr], { type: "application/json;charset=utf-8" });
+    const validUids = new Set(cleanRecords.map(r => r.uid));
+    let validPhotos = [];
+    if (window.BatchPhotoDB) {
+      try {
+        const allPhotos = await window.BatchPhotoDB.getAllPhotos();
+        validPhotos = (allPhotos || []).filter(p => p && p.blob && validUids.has(window.BatchPhotoDB.resolveUid(p)));
+      } catch {}
+    }
+
+    let chosenFormat = (formatOverride === "zip" || formatOverride === "json") ? formatOverride : null;
+    if (!chosenFormat) {
+      if (validPhotos.length > 0 && window.GlobalModal && window.GlobalModal.show) {
+        chosenFormat = await new Promise((resolve) => {
+          window.GlobalModal.show({
+            title: "💾 選擇本機備份格式",
+            content: `本批共 <strong>${cleanRecords.length}</strong> 筆電表與 <strong>${validPhotos.length}</strong> 張現場照片。<br><br>若要完整帶走照片（跨裝置或重整後還原不遺失），建議選「含相片完整備份 (.zip)」。`,
+            type: "confirm",
+            confirmText: `📦 含相片完整備份 (.zip)`,
+            discardText: `📄 僅文字清單 (.json)`,
+            cancelText: "取消",
+            onConfirm: () => resolve("zip"),
+            onDiscard: () => resolve("json"),
+            onCancel: () => resolve("cancel")
+          });
+        });
+        if (chosenFormat === "cancel") return;
+      } else {
+        chosenFormat = "json";
+      }
+    }
+
     const now = new Date();
     const pad = (n) => String(n).padStart(2, "0");
     const timeStr = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}_${pad(now.getHours())}${pad(now.getMinutes())}`;
+
+    if (chosenFormat === "zip" && validPhotos.length > 0) {
+      try {
+        window.__bookmarkDriveProgress?.update("batch", 10, `正在壓縮打包 ${validPhotos.length} 張照片…`);
+        await ensureJSZip();
+        const zip = new JSZip();
+        zip.file("records.json", JSON.stringify(cleanRecords, null, 2), { compression: "DEFLATE", compressionOptions: { level: 6 } });
+        const pFolder = zip.folder("photos");
+        validPhotos.forEach((p, idx) => {
+          pFolder.file(p.id + ".jpg", p.blob, { compression: "STORE" });
+          const rawOrder = p.sortOrder ?? p.meta?.sortOrder;
+          const metaPayload = {
+            ...(p.meta || {}),
+            width: Number(p.width) || 0,
+            height: Number(p.height) || 0,
+            watermarked: (p.watermarked === false || p.meta?.watermarked === false) ? false : true,
+            createdAt: p.createdAt || p.meta?.createdAt || Date.now(),
+            timeStr: p.timeStr || p.meta?.timeStr || "",
+            soloPage: Boolean(p.soloPage || p.meta?.soloPage)
+          };
+          if (rawOrder !== undefined && rawOrder !== null && rawOrder !== "" && Number.isFinite(Number(rawOrder))) {
+            metaPayload.sortOrder = Number(rawOrder);
+          }
+          zip.file("meta_" + p.id + ".json", JSON.stringify(metaPayload), { compression: "DEFLATE", compressionOptions: { level: 6 } });
+          if (idx % 5 === 0 || idx === validPhotos.length - 1) {
+            window.__bookmarkDriveProgress?.update("batch", 15 + Math.round(((idx + 1) / validPhotos.length) * 35), `整理照片 ${idx + 1} / ${validPhotos.length}…`);
+          }
+        });
+        const zipBlob = await zip.generateAsync(
+          { type: "blob", compression: "DEFLATE", compressionOptions: { level: 6 } },
+          (meta) => {
+            const pct = Math.round(meta?.percent || 0);
+            window.__bookmarkDriveProgress?.update("batch", 50 + Math.round(pct * 0.48), `產出本機 ZIP 檔 ${pct}%…`);
+          }
+        );
+        const filename = `批次電表完整備份_${timeStr}_${cleanRecords.length}只_${validPhotos.length}照.zip`;
+        const a = document.createElement("a");
+        a.href = URL.createObjectURL(zipBlob);
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+        window.__bookmarkDriveProgress?.update("batch", 100, "備份完成");
+        showToast(`💾 已下載完整備份 ${cleanRecords.length} 筆、${validPhotos.length} 張照片 (${filename})！`);
+      } catch (err) {
+        console.error("本機 ZIP 備份失敗：", err);
+        showToast("本機 ZIP 備份失敗：" + err.message, "error");
+      } finally {
+        window.__bookmarkDriveProgress?.hide("batch");
+      }
+      return;
+    }
+
+    const jsonStr = JSON.stringify(cleanRecords, null, 2);
+    const blob = new Blob([jsonStr], { type: "application/json;charset=utf-8" });
     const filename = `批次電表標記_${timeStr}.json`;
 
     const a = document.createElement("a");
@@ -3792,81 +7892,161 @@
     showToast(`💾 已下載 ${cleanRecords.length} 筆電表備份檔 (${filename})！`);
   }
 
-  function restoreBatchJson(file) {
+  async function restoreBatchJson(file, modeOverride = null) {
     if (!file) return;
-    const reader = new FileReader();
-    reader.onload = async (e) => {
-      try {
-        const text = e.target.result;
-        const parsed = JSON.parse(text);
-        if (!Array.isArray(parsed)) {
-          showToast("備份檔格式不符（須為 JSON 陣列）！", "error");
+    const isZip = /\.zip$/i.test(file.name || "") || file.type === "application/zip";
+    try {
+      let parsed = null;
+      const pendingPhotoEntries = [];
+
+      if (isZip) {
+        window.__bookmarkDriveProgress?.update("batch", 10, "正在讀取並解壓本機 ZIP 備份…");
+        await ensureJSZip();
+        const zip = await JSZip.loadAsync(file);
+        const recordsFile = zip.file("records.json") || zip.file("batch.json") || zip.file("meters.json");
+        if (!recordsFile) {
+          showToast("ZIP 備份檔缺少 records.json，無法還原！", "error");
           return;
         }
-        if (!parsed.length) {
-          showToast("備份檔為空資料！", "dup");
-          return;
+        parsed = JSON.parse(await recordsFile.async("string"));
+        if (!Array.isArray(parsed) && parsed && typeof parsed === "object") {
+          if (Array.isArray(parsed.records)) parsed = parsed.records;
+          else if (Array.isArray(parsed.meters)) parsed = parsed.meters;
+          else if (Array.isArray(parsed.data)) parsed = parsed.data;
+          else if (Array.isArray(parsed.items)) parsed = parsed.items;
+          else if (Array.isArray(parsed.bookmarks)) parsed = parsed.bookmarks;
         }
-        const incoming = normalizeImportedRecords(parsed);
-        let finalRecords = incoming;
-        let mode = "replace";
-        if (state.records.length > 0 && window.GlobalModal && window.GlobalModal.show) {
-          mode = await new Promise((resolve) => {
-            window.GlobalModal.show({
-              title: "選擇還原方式",
-              content: `備份檔有 <strong>${incoming.length}</strong> 筆，本機目前已有 <strong>${state.records.length}</strong> 筆批次電表。請選擇還原方式（點取消不會異動本機資料）：`,
-              type: "confirm",
-              confirmText: "合併到現有",
-              discardText: "完全取代覆蓋",
-              cancelText: "取消",
-              onConfirm: () => resolve("merge"),
-              onDiscard: () => resolve("replace"),
-              onCancel: () => resolve("cancel")
-            });
-          });
-          if (mode === "cancel") return;
-        }
-        if (mode === "merge") {
-          const getKey = (r) => r.uid || (r.custNo ? `c_${r.custNo}` : (r.addr ? `a_${r.addr}` : JSON.stringify(r)));
-          const incomingMap = new Map();
-          incoming.forEach(r => incomingMap.set(getKey(r), r));
-          const merged = state.records.map(r => {
-            const k = getKey(r);
-            const match = incomingMap.get(k);
-            if (match && match.inspected !== undefined) {
-              return { ...r, inspected: Boolean(match.inspected) };
+        if (window.BatchPhotoDB) {
+          const photoFiles = zip.file(/^photos\//).filter(pf => !pf.dir);
+          for (let idx = 0; idx < photoFiles.length; idx++) {
+            const pf = photoFiles[idx];
+            const pBlob = await pf.async("blob");
+            const pId = pf.name.replace(/^photos\//, "").replace(/\.jpg$/i, "");
+            let meta = {};
+            const metaFile = zip.file("meta_" + pId + ".json");
+            if (metaFile) {
+              try { meta = JSON.parse(await metaFile.async("string")); } catch {}
             }
-            return r;
-          });
-          const existKeys = new Set(merged.map(getKey));
-          const newItems = incoming.filter(r => !existKeys.has(getKey(r)));
-          finalRecords = [...merged, ...newItems];
-        } else if (state.records.length > 0 && window.BatchPhotoDB && typeof window.BatchPhotoDB.clearAllPhotos === "function") {
-          try { await window.BatchPhotoDB.clearAllPhotos(); } catch {}
+            const parts = pId.split("_");
+            const pType = parts.pop();
+            const uid = parts.join("_");
+            const entry = {
+              id: pId,
+              uid,
+              custNo: meta.custNo || "",
+              type: pType || "meter",
+              blob: pBlob,
+              width: Number(meta.width) || 1600,
+              height: Number(meta.height) || 1200,
+              size: pBlob.size,
+              createdAt: Number(meta.createdAt) || Date.now(),
+              timeStr: meta.timeStr || "",
+              watermarked: meta.watermarked === false ? false : true,
+              soloPage: Boolean(meta.soloPage),
+              meta
+            };
+            if (meta.sortOrder !== undefined && meta.sortOrder !== null && meta.sortOrder !== "" && Number.isFinite(Number(meta.sortOrder))) {
+              entry.sortOrder = Number(meta.sortOrder);
+            }
+            pendingPhotoEntries.push(entry);
+            if (idx % 5 === 0 || idx === photoFiles.length - 1) {
+              window.__bookmarkDriveProgress?.update("batch", 15 + Math.round(((idx + 1) / Math.max(1, photoFiles.length)) * 65), `解壓相片 ${idx + 1} / ${photoFiles.length}…`);
+            }
+          }
         }
-        state.records = finalRecords;
-        state.activeFilters = {};
-        localStorage.setItem("tp_batch_meter_bookmarks_v1", JSON.stringify(state.records));
-        hideBackgroundPoleLabels();
-        renderBatchMarkers();
-        renderBatchList();
-        updateSummaryBadges();
-        updateFilterStatusUI(state.records.length);
-        switchTab("list");
-        const map = getMap();
-        if (map && state.records.length > 0) {
-          const bounds = getBatchRecordsBounds();
-          if (bounds && bounds.isValid()) map.fitBounds(bounds, { padding: [50, 50], maxZoom: 18 });
-        }
-        showToast(mode === "merge"
-          ? `📂 已合併匯入批次電表，目前共 ${state.records.length} 筆！`
-          : `📂 成功還原 ${state.records.length} 筆電表標記！`);
-      } catch (err) {
-        showToast("解析備份檔失敗：" + err.message, "error");
+      } else {
+        const text = await file.text();
+        parsed = JSON.parse(text);
       }
-    };
-    reader.readAsText(file, "utf-8");
+
+      if (!Array.isArray(parsed)) {
+        showToast("備份檔格式不符（須為 JSON 陣列或完整 ZIP）！", "error");
+        return;
+      }
+      if (!parsed.length) {
+        showToast("備份檔為空資料！", "dup");
+        return;
+      }
+
+      const incoming = normalizeImportedRecords(parsed);
+      let finalRecords = incoming;
+      let mode = (modeOverride === "merge" || modeOverride === "replace") ? modeOverride : "replace";
+      if (!modeOverride && state.records.length > 0 && window.GlobalModal && window.GlobalModal.show) {
+        const photoHint = pendingPhotoEntries.length > 0 ? `（含 <strong>${pendingPhotoEntries.length}</strong> 張相片）` : "";
+        mode = await new Promise((resolve) => {
+          window.GlobalModal.show({
+            title: "選擇還原方式",
+            content: `備份檔有 <strong>${incoming.length}</strong> 筆${photoHint}，本機目前已有 <strong>${state.records.length}</strong> 筆批次電表。請選擇還原方式（點取消不會異動本機資料）：`,
+            type: "confirm",
+            confirmText: "合併到現有",
+            discardText: "完全取代覆蓋",
+            cancelText: "取消",
+            onConfirm: () => resolve("merge"),
+            onDiscard: () => resolve("replace"),
+            onCancel: () => resolve("cancel")
+          });
+        });
+        if (mode === "cancel") return;
+      }
+
+      if (mode === "merge") {
+        const getKey = (r) => r.uid || (r.custNo ? `c_${r.custNo}` : (r.addr ? `a_${r.addr}` : JSON.stringify(r)));
+        const incomingMap = new Map();
+        incoming.forEach(r => incomingMap.set(getKey(r), r));
+        const merged = state.records.map(r => {
+          const k = getKey(r);
+          const match = incomingMap.get(k);
+          if (match && match.inspected !== undefined) {
+            return { ...r, inspected: Boolean(match.inspected) };
+          }
+          return r;
+        });
+        const existKeys = new Set(merged.map(getKey));
+        const newItems = incoming.filter(r => !existKeys.has(getKey(r)));
+        finalRecords = [...merged, ...newItems];
+      } else if (window.BatchPhotoDB) {
+        try {
+          if (typeof window.BatchPhotoDB.clearOwnPhotos === "function") await window.BatchPhotoDB.clearOwnPhotos();
+          else if (typeof window.BatchPhotoDB.clearAllPhotos === "function") await window.BatchPhotoDB.clearAllPhotos();
+        } catch {}
+      }
+
+      let restoredPhotosCount = 0;
+      if (pendingPhotoEntries.length > 0 && window.BatchPhotoDB) {
+        window.__bookmarkDriveProgress?.update("batch", 85, `寫入 ${pendingPhotoEntries.length} 張相片至本機…`);
+        restoredPhotosCount = await window.BatchPhotoDB.importPhotoEntries(pendingPhotoEntries);
+      }
+
+      state.records = finalRecords;
+      state.activeFilters = {};
+      state.photoStatusFilter = "all";
+      clearQuickSearchInput(false);
+      localStorage.setItem("tp_batch_meter_bookmarks_v1", JSON.stringify(state.records));
+      hideBackgroundPoleLabels();
+      renderBatchMarkers();
+      renderBatchList();
+      updateSummaryBadges();
+      updateFilterStatusUI(state.records.length);
+      switchTab("list");
+      const map = getMap();
+      if (map && state.records.length > 0) {
+        const bounds = getBatchRecordsBounds();
+        if (bounds && bounds.isValid()) map.fitBounds(bounds, { padding: [50, 50], maxZoom: 18 });
+      }
+      window.__bookmarkDriveProgress?.update("batch", 100, "還原完成");
+      const photoMsg = restoredPhotosCount > 0 ? `（含 ${restoredPhotosCount} 張現場相片）` : "";
+      showToast(mode === "merge"
+        ? `📂 已合併匯入批次電表${photoMsg}，目前共 ${state.records.length} 筆！`
+        : `📂 成功還原 ${state.records.length} 筆電表標記${photoMsg}！`);
+    } catch (err) {
+      console.error("解析備份檔失敗：", err);
+      showToast("解析備份檔失敗：" + err.message, "error");
+    } finally {
+      window.__bookmarkDriveProgress?.hide("batch");
+    }
   }
+  window.__downloadBatchBackup = downloadBatchJson;
+  window.__restoreBatchBackup = restoreBatchJson;
 
   // --- Google Drive 備份、還原與刪除 (獨立批次電表清單) ---
   window.__getBatchRecords = () => getCleanRecords();
@@ -3969,19 +8149,29 @@
     if (state.layerGroup) state.layerGroup.clearLayers();
     state.records = [];
     state.activeFilters = {};
+    state.photoStatusFilter = "all";
+    clearQuickSearchInput(false);
     updateFilterStatusUI(0);
+    updatePhotoFilterUI();
+    updateBatchPhotoStorageStat();
     localStorage.removeItem("tp_batch_meter_bookmarks_v1");
-    // 同步清空批次相片資料庫，徹底杜絕幽靈相片殘留
+    // 同步清空個人批次相片資料庫（保留進行中的派工分享照片）
     if (window.BatchPhotoDB) {
-      try { await window.BatchPhotoDB.clearAllPhotos(); } catch (e) {}
+      try {
+        if (typeof window.BatchPhotoDB.clearOwnPhotos === "function") await window.BatchPhotoDB.clearOwnPhotos();
+        else if (typeof window.BatchPhotoDB.clearAllPhotos === "function") await window.BatchPhotoDB.clearAllPhotos();
+      } catch (e) {}
     }
     renderBatchList();
     updateSummaryBadges(0, 0, 0);
-    showToast("🗑️ 已清空批次電表標記、清單與存證相片");
+    showToast("🗑️ 已清空批次電表標記、清單與現場相片");
   }
 
   // 綁定所有使用者介面事件
+  let _eventsBound = false;
   function bindEvents() {
+    if (_eventsBound) return;
+    _eventsBound = true;
     document.addEventListener("v2-cadastre-open", () => setPanelOpen(false));
     document.addEventListener("v2-address-open", () => setPanelOpen(false));
     document.addEventListener("v2-inspection-open", () => setPanelOpen(false));
@@ -4044,12 +8234,30 @@
     controls.fitBoundsBtn?.addEventListener("click", () => {
       const map = getMap();
       if (map && state.records.length > 0) {
-        if (!state.showLabels) {
-          toggleBatchLabels(true); // 點擊全體視野時自動還原顯示
+        let switchedToShowAll = false;
+        if (state.hideInspected !== false) {
+          state.hideInspected = false;
+          switchedToShowAll = true;
+          updatePatrolToggleUI();
+          state.records.forEach(r => {
+            r._keepVisibleWhileEditing = false;
+            r._tempInspectPeek = false;
+            updateCardInspectedUI(r);
+          });
+          updateSummaryBadges();
         }
+        if (!state.showLabels) {
+          toggleBatchLabels(true); // 點擊全體視野時自動還原批次標記
+        } else if (switchedToShowAll) {
+          updateBatchViewportCulling();
+        }
+        hideBackgroundPoleLabels(); // 總覽整批點位時一併隱藏底圖設備標籤，保持地圖清爽
         const bounds = getBatchRecordsBounds();
         if (bounds && bounds.isValid()) {
           map.fitBounds(bounds, { padding: [50, 50], maxZoom: 18 });
+        }
+        if (switchedToShowAll) {
+          showToast("🔍 全體視野：已自動切換為「全部顯示」（已跑＋待跑一併檢視）");
         }
       }
     });
@@ -4075,12 +8283,42 @@
     controls.toggleLabelsBtn?.addEventListener("click", () => toggleBatchLabels());
 
     // 本機檔案備份與還原 (公司內網 / 手機互傳)
-    controls.downloadJsonBtn?.addEventListener("click", downloadBatchJson);
+    controls.downloadJsonBtn?.addEventListener("click", () => downloadBatchJson());
     controls.restoreJsonBtn?.addEventListener("click", () => controls.jsonFileInput?.click());
     controls.jsonFileInput?.addEventListener("change", (e) => {
       const file = e.target.files && e.target.files[0];
       if (file) restoreBatchJson(file);
       e.target.value = "";
+    });
+
+    // 拍照狀態快速篩選膠囊
+    controls.photoFilterRow?.addEventListener("click", (e) => {
+      const btn = e.target.closest?.(".batch-photo-filter-pill");
+      if (!btn) return;
+      const nextFilter = btn.dataset.photoFilter || "all";
+      state.photoStatusFilter = nextFilter;
+      clearTempInspectPeeks();
+      updatePhotoFilterUI();
+      applyBatchCardVisibility();
+      updateBatchViewportCulling();
+    });
+
+    // 單行快速搜尋（支援免打 "-" 搜電號、序號、地址、桿名）
+    controls.quickSearchInput?.addEventListener("input", () => {
+      state.quickSearchQuery = controls.quickSearchInput.value || "";
+      applyBatchCardVisibility();
+    });
+    controls.quickSearchInput?.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") {
+        clearQuickSearchInput(true);
+        controls.quickSearchInput.blur();
+      } else if (e.key === "Enter") {
+        controls.quickSearchInput.blur();
+      }
+    });
+    controls.quickSearchClearBtn?.addEventListener("click", () => {
+      clearQuickSearchInput(true);
+      controls.quickSearchInput?.focus();
     });
 
     // 專屬分享短網址 (訪客唯讀巡查模式)
@@ -4093,6 +8331,8 @@
     controls.templateBtn?.addEventListener("click", downloadStandardTemplate);
     controls.a4ReportBtn?.addEventListener("click", openA4PrintReport);
     controls.exportZipBtn?.addEventListener("click", exportAllPhotosZip);
+    controls.shareUploadResultBtn?.addEventListener("click", () => uploadShareResultZipToDrive());
+    controls.exitShareBtn?.addEventListener("click", exitReadOnlyShareMode);
     controls.a4AutoRotateChk?.addEventListener("change", (e) => {
       const checked = Boolean(e.target.checked);
       state.a4AutoRotate = checked;
@@ -4170,6 +8410,7 @@
         if (Array.isArray(saved) && saved.length > 0) {
           state.records = normalizeImportedRecords(saved);
           state.activeFilters = {};
+          clearQuickSearchInput(false);
           localStorage.setItem("tp_batch_meter_bookmarks_v1", JSON.stringify(state.records));
           hideBackgroundPoleLabels();
           renderBatchMarkers();
@@ -4198,6 +8439,12 @@
     if (controls.toggleHideDoneBtn) {
       controls.toggleHideDoneBtn.addEventListener("click", () => {
         toggleHideInspected();
+      });
+    }
+    if (controls.viewModeBtn) {
+      controls.viewModeBtn.addEventListener("click", () => {
+        const nextMode = state.listViewMode === "compact" ? "full" : "compact";
+        applyListViewMode(nextMode, { persist: true });
       });
     }
 
@@ -4234,9 +8481,16 @@
   window.__toggleBatchInspected = function(uid) { toggleRecordInspected(uid); };
   window.__removeBatchMeter = function(uid) { removeRecordByUid(uid); };
 
+  window.__toggleBatchCardExpand = function(uid) {
+    const card = document.querySelector(`.v2-batch-item[data-meter-uid="${uid}"]`);
+    if (!card) return;
+    card.classList.toggle("is-expanded");
+  };
+
   function syncHoldBarDOM(container, record, hintText) {
     if (!container || !record) return;
-    const showHold = Boolean(state.hideInspected !== false && record.inspected && record._keepVisibleWhileEditing && !state.isReadOnlyShare);
+    const showHold = Boolean(state.hideInspected !== false && record.inspected && record._keepVisibleWhileEditing);
+    container.classList.toggle("has-editing-hold", showHold);
     let bar = container.querySelector(".batch-editing-hold-bar");
     if (showHold) {
       if (!bar) {
@@ -4276,7 +8530,7 @@
         const span = document.createElement("span");
         span.className = "v2-batch-badge-inspected";
         span.textContent = "✓ 已跑";
-        titleSpan.appendChild(span);
+        titleSpan.prepend(span);
       } else if (!record.inspected && badge) {
         badge.remove();
       }
@@ -4405,7 +8659,7 @@
       getMap()?.closePopup();
     }
 
-    // 4. 同步清除該點位存證照片，避免成為無主幽靈相片
+    // 4. 同步清除該點位現場照片，避免成為無主幽靈相片
     if (window.BatchPhotoDB) {
       try { window.BatchPhotoDB.deletePhotosForUid(uid); } catch (e) {}
     }
@@ -4423,13 +8677,14 @@
     const isHiding = state.hideInspected !== false;
     state.records.forEach(r => {
       r._keepVisibleWhileEditing = false;
+      r._tempInspectPeek = false;
       updateCardInspectedUI(r);
     });
 
     // 2. 地圖圖層與視野動態裁切
     updateBatchViewportCulling();
 
-    if (isHiding) {
+    if (isHiding && state.photoStatusFilter !== "has_photo" && state.photoStatusFilter !== "today_photo") {
       // 若當前開啟的彈窗所屬點位已被隱藏，關閉彈窗
       const activePopupUid = document.querySelector(".batch-popup-meter-item")?.dataset?.popupMeterUid;
       if (activePopupUid) {
@@ -4454,6 +8709,9 @@
         renderBatchList();
         updateSummaryBadges();
         updateFilterStatusUI(state.records.length);
+      } else {
+        updatePhotoFilterUI();
+        updateBatchPhotoStorageStat();
       }
     } catch (err) {
       console.error("restoreLocalCachedBatch error:", err);
@@ -4605,8 +8863,34 @@
     if (!state.isReadOnlyShare || !state.shareHash) return;
     try {
       const inspectedSeqNos = state.records.filter(r => r.inspected).map(r => r.seqNo);
-      sessionStorage.setItem("tp_guest_inspected_" + state.shareHash, JSON.stringify(inspectedSeqNos));
+      localStorage.setItem(getShareInspectedKey(state.shareHash), JSON.stringify(inspectedSeqNos));
+      touchShareRegistry(state.shareHash, state.shareTitle);
     } catch (e) {}
+  }
+
+  function applyDeterministicShareUids(records, shareHash) {
+    const pfx = getShareUidPrefix(shareHash);
+    return (records || []).map((r, idx) => {
+      const seq = r.seqNo || (idx + 1);
+      const cleanCust = String(r.custNo || r.code || idx).replace(/[^a-zA-Z0-9_-]/g, "") || String(idx);
+      return {
+        ...r,
+        seqNo: seq,
+        uid: `${pfx}${seq}_${cleanCust}`
+      };
+    });
+  }
+
+  function loadGuestInspectedSeqSet(shareHash) {
+    try {
+      const rawSaved = localStorage.getItem(getShareInspectedKey(shareHash))
+        || sessionStorage.getItem("tp_guest_inspected_" + shareHash);
+      if (!rawSaved) return null;
+      const arr = JSON.parse(rawSaved);
+      return Array.isArray(arr) ? new Set(arr) : null;
+    } catch {
+      return null;
+    }
   }
 
   async function createShortUrl(longUrl) {
@@ -4648,10 +8932,10 @@
     return longUrl;
   }
 
-  // 點擊「分享連結」時：優先走 Google 雲端分享（可隨時作廢），備用純網址壓縮
+  // 點擊「分享連結」時：先命名派工任務與決定是否重置為待跑，再上傳至 Google 雲端（可隨時作廢）
   async function handleShareLinkClick() {
     if (state.isReadOnlyShare) {
-      showToast("現場巡查模式禁止再次分享！", "dup");
+      showToast("現場派工巡查模式禁止再次分享！", "dup");
       return;
     }
     if (!state.records || !state.records.length) {
@@ -4659,15 +8943,52 @@
       return;
     }
 
+    let shareOpts = { shareTitle: "", resetInspected: true };
+    if (window.GlobalModal && window.GlobalModal.show) {
+      const doneCount = state.records.filter(r => r.inspected).length;
+      const modalRes = await new Promise((resolve) => {
+        window.GlobalModal.show({
+          title: "🔗 建立現場派工分享連結",
+          content: `
+            <div style="font-size:13px;line-height:1.5;color:#334155;">
+              <div style="margin-bottom:10px;">
+                請輸入此批派工名稱（自己與同仁皆可一眼辨識，最多 40 字；可留空）：
+                <input id="bmShareTitleInput" type="text" maxlength="40" placeholder="例：新化洋子段巡檢、王小明 12/06"
+                  style="width:100%;margin-top:6px;padding:8px 10px;border:1px solid #cbd5e1;border-radius:6px;font-size:13px;box-sizing:border-box;" />
+              </div>
+              <label style="display:flex;align-items:flex-start;gap:8px;padding:8px 10px;background:#f0fdf4;border:1px solid #bbf7d0;border-radius:6px;cursor:pointer;font-size:12px;color:#065f46;">
+                <input id="bmShareResetInspectedChk" type="checkbox" checked style="margin-top:2px;flex-shrink:0;" />
+                <span>
+                  <strong>全部重置為「待跑」給同仁重新巡查</strong>（推薦）<br>
+                  <span style="color:#047857;">目前本機已有 ${doneCount} / ${state.records.length} 戶為已跑；勾選後同仁點開會看見完整 ${state.records.length} 戶待跑，不影響您本機進度。</span>
+                </span>
+              </label>
+            </div>
+          `,
+          type: "confirm",
+          confirmText: "☁️ 建立分享連結",
+          cancelText: "取消",
+          onConfirm: () => {
+            const titleVal = document.getElementById("bmShareTitleInput")?.value?.trim() || "";
+            const resetVal = Boolean(document.getElementById("bmShareResetInspectedChk")?.checked);
+            resolve({ ok: true, shareTitle: titleVal, resetInspected: resetVal });
+          },
+          onCancel: () => resolve({ ok: false })
+        });
+      });
+      if (!modalRes || !modalRes.ok) return;
+      shareOpts = { shareTitle: modalRes.shareTitle, resetInspected: modalRes.resetInspected };
+    }
+
     if (window.__bookmarkDrive && window.__bookmarkDrive.share) {
-      window.__bookmarkDrive.share("batch");
+      window.__bookmarkDrive.share("batch", shareOpts);
     } else {
-      generateDirectHashShareLink();
+      generateDirectHashShareLink(shareOpts);
     }
   }
 
   // Google Drive 上傳成功後調用此展示分享彈窗
-  window.__showBatchShareModal = async function(targetUrl, count, fileName) {
+  window.__showBatchShareModal = async function(targetUrl, count, fileName, shareTitle = "") {
     showToast("正在產生專屬短網址…");
     const shortUrl = await createShortUrl(targetUrl);
     const isShort = Boolean(shortUrl && shortUrl !== targetUrl);
@@ -4682,13 +9003,15 @@
       console.warn("自動寫入剪貼簿失敗：", clipErr);
     }
 
-    showShareModal(shortUrl, targetUrl, count, copied, isShort, fileName);
+    showShareModal(shortUrl, targetUrl, count, copied, isShort, fileName, shareTitle);
   };
 
   // 離線/未登入時的備用純前端壓縮分享
-  async function generateDirectHashShareLink() {
+  async function generateDirectHashShareLink(options = {}) {
     try {
       showToast("正在產生專屬短網址…");
+      const resetInspected = options?.resetInspected !== false;
+      const shareTitle = String(options?.shareTitle || "").trim();
       const compact = state.records.map(r => [
         r.seqNo,
         Number(Number(r.lat).toFixed(5)),
@@ -4700,7 +9023,7 @@
         r.meterNo || "",
         r.inspectTerm || "",
         r.locType === "doorplate" ? 1 : 0,
-        r.inspected ? 1 : 0,
+        resetInspected ? 0 : (r.inspected ? 1 : 0),
         cleanExtraForShare(r.extra, r)
       ]);
 
@@ -4717,26 +9040,30 @@
         }
       } catch (clipErr) {}
 
-      showShareModal(shortUrl, longUrl, state.records.length, copied, isShort, "");
+      showShareModal(shortUrl, longUrl, state.records.length, copied, isShort, "", shareTitle);
     } catch (err) {
       console.error("產生分享連結失敗：", err);
       showToast("產生分享連結失敗：" + err.message, "error");
     }
   }
 
-  function showShareModal(shortUrl, longUrl, count, autoCopied, isShort, fileName) {
+  function showShareModal(shortUrl, longUrl, count, autoCopied, isShort, fileName, shareTitle = "") {
     const displayUrl = shortUrl || longUrl;
     const isCloudShare = Boolean(longUrl.includes("#drive="));
+    const titleBannerHtml = shareTitle
+      ? `<div style="background:#f0f9ff;border:1px solid #bae6fd;border-radius:6px;padding:6px 10px;color:#0369a1;font-weight:700;margin-bottom:8px;">🏷️ 派工名稱：${escapeHtml(shareTitle)}</div>`
+      : "";
 
     const content = `
       <div style="font-size:13px;line-height:1.5;color:#334155;">
+        ${titleBannerHtml}
         <div style="margin-bottom:10px;">
           ${autoCopied 
             ? `<div style="background:#ecfdf5;border:1px solid #10b981;border-radius:6px;padding:6px 10px;color:#065f46;font-weight:700;display:flex;align-items:center;gap:6px;margin-bottom:8px;">
                  <span>✅</span><span>專屬短網址已自動複製到剪貼簿！可直接貼至 LINE 或 Teams。</span>
                </div>`
             : ''}
-          已將 <strong>${count}</strong> 只電表打包發布為專屬巡查分享連結：
+          已將 <strong>${count}</strong> 只電表打包發布為現場派工分享連結：
         </div>
 
         <div style="display:flex;gap:6px;align-items:center;margin-bottom:8px;">
@@ -4764,10 +9091,10 @@
         <div style="font-size:11px;color:#0f766e;background:#f0fdf4;border:1px solid #bbf7d0;border-radius:6px;padding:8px 10px;line-height:1.4;">
           🛡️ <strong>Google 雲端作廢控制與安全保證：</strong><br>
           ${isCloudShare ? `
-            • 🗑️ <strong>隨時作廢</strong>：若欲收回此連結，請直接點擊下方「<strong>🗑️ 刪除雲端</strong>」，勾選此筆 <code>${escapeHtml(fileName || '[分享] 檔案')}</code> 刪除，對方的短網址將<strong>立刻永久失效</strong>！<br>
+            • 🗑️ <strong>隨時作廢</strong>：若欲收回此連結，請直接點擊下方「<strong>🗑️ 刪除雲端</strong>」，勾選此筆 <code>${escapeHtml(fileName || '[分享] 檔案')}</code> 刪除，對方短網址將<strong>立刻失效並自動清除本機暫存照片</strong>！<br>
           ` : ''}
-          • 🧭 <strong>安全唯讀巡查</strong>：他人點開後只能檢視、導航與標記已跑，<strong>絕對無法刪除或竄改母檔</strong>。<br>
-          • 💬 <strong>極簡短網址防斷字</strong>：推薦直接傳送短網址至 LINE，字數極短絕不斷字，對方點開秒開地圖。
+          • 📸 <strong>派工實作與回傳</strong>：同仁可現場拍照並一鍵上傳「已拍成果 ZIP」至自己 Google 雲端回電腦列印；但<strong>嚴禁匯出 Excel、整批備份或再轉分享</strong>。<br>
+          • 💬 <strong>極簡短網址防斷字</strong>：推薦直接傳送短網址至 LINE（提醒同仁改以 Safari / Chrome 開啟最佳）。
         </div>
       </div>
     `;
@@ -4842,17 +9169,12 @@
   function applyReadOnlyShareUI(totalCount) {
     if (!state.isReadOnlyShare) return;
 
-    // 1. 隱藏巡查排程列上的清除全部按鈕
+    // 1. 隱藏巡查排程列上的清除全部按鈕與嚴禁外洩的母檔匯出／備份按鈕
+    document.getElementById("batchExportGrid")?.classList.add("is-share-mode");
     if (controls.clearAllBtn) controls.clearAllBtn.style.display = "none";
-
-    // 2. 隱藏「地圖視野與匯出管理」中的「📥 匯出 Excel」，僅保留「🔍 全體視野」
     if (controls.exportBtn) controls.exportBtn.style.display = "none";
-
-    // 3. 徹底隱藏整個「🧰 跨裝置雲端與本機備份」折疊區塊 (含下載備份檔、分享連結、雲端備份等)
     const backupAccordion = document.getElementById("batchBackupAccordion");
     if (backupAccordion) backupAccordion.style.display = "none";
-
-    // 備援：確保所有備份/匯出子按鈕皆同步隱藏
     const downloadJsonBtn = document.getElementById("batchDownloadJsonBtn");
     const shareBtn = document.getElementById("batchShareBtn");
     const driveUploadBtn = document.getElementById("batchDriveUploadBtn");
@@ -4866,54 +9188,93 @@
     if (driveDeleteBtn) driveDeleteBtn.style.display = "none";
     if (restoreJsonBtn) restoreJsonBtn.style.display = "none";
 
+    // 2. 開放現場拍照、報告排版與「☁️ 上傳成果 ZIP 至 Google 雲端」（將安全退出按鈕收納進工具總抽屜底部防誤觸）
+    if (controls.a4ReportBtn) controls.a4ReportBtn.style.display = "";
+    if (controls.exportZipBtn) controls.exportZipBtn.style.display = "";
+    if (controls.a4AutoRotateWrap) controls.a4AutoRotateWrap.style.display = "";
+    if (controls.watermarkModeWrap) controls.watermarkModeWrap.style.display = "";
+    if (controls.shareUploadResultBtn) controls.shareUploadResultBtn.style.display = "";
+    if (controls.shareExitSection) controls.shareExitSection.style.display = "";
+
+    const anchorNode = document.getElementById("batchPatrolBar") || document.querySelector(".v2-batch-trio-row");
+
+    let inAppWarn = document.getElementById("batchInAppBrowserWarn");
+    if (isInAppSocialBrowser()) {
+      if (!inAppWarn) {
+        inAppWarn = document.createElement("div");
+        inAppWarn.id = "batchInAppBrowserWarn";
+        inAppWarn.className = "batch-inapp-warn";
+        inAppWarn.innerHTML = `
+          <strong>⚠️ 目前位於 LINE／社群內建瀏覽器</strong><br>
+          若直接在此拍照，照片可能無法跨分頁留存，且 Google 雲端登入會遭阻擋。<br>
+          請點擊角落選單改用 <strong>Safari（iPhone）或 Chrome（Android）</strong>開啟此連結！
+        `;
+        if (anchorNode && anchorNode.parentNode) {
+          anchorNode.parentNode.insertBefore(inAppWarn, anchorNode);
+        } else if (controls.panel) {
+          controls.panel.querySelector(".v2-cadastre-body")?.prepend(inAppWarn);
+        }
+      }
+    } else if (inAppWarn) {
+      inAppWarn.remove();
+    }
+
+    const titleText = state.shareTitle ? `📋 ${escapeHtml(state.shareTitle)}` : "📋 現場派工巡查模式";
+    const metaParts = [`共 <strong id="batchShareBannerCount">${totalCount}</strong> 只電表`, "可拍照・出報告・上傳雲端"];
+    if (state.shareCreatedAt) metaParts.push(`派工於 ${escapeHtml(state.shareCreatedAt)}`);
     let banner = document.getElementById("batchShareBanner");
     if (!banner) {
       banner = document.createElement("div");
       banner.id = "batchShareBanner";
-      banner.style.cssText = "display:flex;align-items:center;justify-content:space-between;background:#ecfdf5;border:1px solid #10b981;border-radius:6px;padding:8px 10px;margin:2px 0 8px;font-size:12px;color:#065f46;";
-      banner.innerHTML = `
-        <div style="min-width:0;flex:1;padding-right:8px;">
-          <strong style="display:flex;align-items:center;gap:4px;font-size:13px;color:#065f46;">
-            <span>📋</span><span>現場巡查模式 (唯讀保護)</span>
-          </strong>
-          <div style="font-size:11px;color:#047857;margin-top:2px;">
-            共 <strong id="batchShareBannerCount">${totalCount}</strong> 只電表 · 可導航、縮放、標記已跑
-          </div>
-        </div>
-        <button id="batchExitShareBtn" type="button" 
-          style="background:#fff;border:1px solid #cbd5e1;border-radius:5px;padding:5px 9px;font-size:11px;font-weight:700;color:#475569;cursor:pointer;white-space:nowrap;box-shadow:0 1px 2px rgba(0,0,0,0.05);"
-          title="退出此分享畫面並恢復您本機的電表清單">
-          ✕ 退出巡查
-        </button>
-      `;
-
-      const trioRow = document.querySelector(".v2-batch-trio-row");
-      if (trioRow && trioRow.parentNode) {
-        trioRow.parentNode.insertBefore(banner, trioRow);
+      banner.style.cssText = "background:#ecfdf5;border:1px solid #10b981;border-radius:6px;padding:7px 10px;margin:2px 0 8px;font-size:12px;color:#065f46;";
+      if (anchorNode && anchorNode.parentNode) {
+        anchorNode.parentNode.insertBefore(banner, anchorNode);
       } else if (controls.panel) {
         controls.panel.querySelector(".v2-cadastre-body")?.prepend(banner);
       }
-
-      const exitBtn = document.getElementById("batchExitShareBtn");
-      if (exitBtn) {
-        exitBtn.onclick = () => exitReadOnlyShareMode();
-      }
     }
+    banner.innerHTML = `
+      <div style="min-width:0;">
+        <strong style="display:flex;align-items:center;gap:4px;font-size:13px;color:#065f46;">
+          <span>${titleText}</span>
+        </strong>
+        <div style="font-size:11px;color:#047857;margin-top:2px;">
+          ${metaParts.join(" · ")}
+        </div>
+      </div>
+    `;
   }
 
-  function exitReadOnlyShareMode() {
-    const doExit = () => {
-      let newHash = window.location.hash
-        .replace(/[#&]drive=[A-Za-z0-9_-]+/, "")
-        .replace(/[#&]share=[A-Za-z0-9_-]+/, "");
-      if (newHash === "#" || !newHash) newHash = "";
-      history.replaceState(null, "", window.location.pathname + window.location.search + newHash);
+  async function exitReadOnlyShareMode() {
+    const shareHash = state.shareHash;
+    let sharePhotoCount = 0;
+    if (shareHash && window.BatchPhotoDB) {
+      try {
+        const allPhotos = await window.BatchPhotoDB.getAllPhotos();
+        const prefix = getShareUidPrefix(shareHash);
+        sharePhotoCount = (allPhotos || []).filter(p => window.BatchPhotoDB.resolveUid(p).startsWith(prefix)).length;
+      } catch {}
+    }
+
+    const doExit = async (clearSharePhotos) => {
+      stripShareParamsFromUrl();
+
+      if (clearSharePhotos && shareHash) {
+        await purgeShareLocalData(shareHash);
+      }
 
       state.isReadOnlyShare = false;
       state.shareHash = "";
+      state.shareTitle = "";
+      state.shareCreatedAt = "";
+      state.photoStatusFilter = "all";
+      clearQuickSearchInput(false);
 
-      const banner = document.getElementById("batchShareBanner");
-      if (banner) banner.remove();
+      document.getElementById("batchShareBanner")?.remove();
+      document.getElementById("batchInAppBrowserWarn")?.remove();
+      document.getElementById("batchExportGrid")?.classList.remove("is-share-mode");
+      if (controls.shareUploadResultBtn) controls.shareUploadResultBtn.style.display = "none";
+      if (controls.shareExitSection) controls.shareExitSection.style.display = "none";
 
       if (controls.clearAllBtn) controls.clearAllBtn.style.display = "";
       if (controls.exportBtn) controls.exportBtn.style.display = "";
@@ -4935,13 +9296,37 @@
       if (restoreJsonBtn) restoreJsonBtn.style.display = "";
 
       restoreLocalCachedBatch();
-      showToast("已退出現場巡查模式，已恢復本機電表資料！");
+      updatePatrolToggleUI();
+      if (typeof refreshAllBatchPhotoSlots === "function") {
+        await refreshAllBatchPhotoSlots();
+      }
+      showToast(clearSharePhotos
+        ? "已清除本次派工暫存資料並恢復本機電表清單！"
+        : "已退出現場巡查模式，本批相片暫存仍為您保留（30 天內點原連結可續拍）！");
     };
 
-    if (window.GlobalModal && window.GlobalModal.confirm) {
-      window.GlobalModal.confirm("確定退出現場巡查模式？將清除此分享畫面並恢復您本機的電表清單。", doExit);
+    if (sharePhotoCount > 0 && window.GlobalModal && window.GlobalModal.show) {
+      const choice = await new Promise((resolve) => {
+        window.GlobalModal.show({
+          title: "🚪 確認退出本次派工巡查？",
+          content: `目前本任務尚有 <strong>${sharePhotoCount}</strong> 張現場照片暫存於此裝置：<br><br>
+            • 若還沒上傳至 Google 雲端或印出報表，請選「<strong>僅退出（保留相片稍後續拍）</strong>」。<br>
+            • 若已完成交件不再需要，可選「<strong>清空本次相片並退出</strong>」釋放空間。`,
+          type: "confirm",
+          confirmText: "僅退出（保留相片）",
+          discardText: "🗑️ 清空相片並退出",
+          cancelText: "取消",
+          onConfirm: () => resolve("keep"),
+          onDiscard: () => resolve("purge"),
+          onCancel: () => resolve("cancel")
+        });
+      });
+      if (choice === "purge") await doExit(true);
+      else if (choice === "keep") await doExit(false);
+    } else if (window.GlobalModal && window.GlobalModal.confirm) {
+      window.GlobalModal.confirm("確定退出本次派工巡查？將關閉分享畫面並恢復您本機的電表清單。", () => doExit(true));
     } else {
-      if (window.confirm("確定退出現場巡查模式？將恢復您本機的電表清單。")) doExit();
+      if (window.confirm("確定退出本次派工巡查？將恢復您本機的電表清單。")) await doExit(true);
     }
   }
 
@@ -4963,16 +9348,66 @@
     }
 
     if (driveFileId) {
+      const targetShareHash = hashString(driveFileId);
       try {
-        showToast("正在載入雲端巡查分享資料…");
+        showToast("正在載入雲端派工分享資料…");
         const proxyUrl = getDriveShareProxyUrl(driveFileId);
         const res = await fetch(proxyUrl);
 
         if (res.status === 404) {
-          if (window.GlobalModal && window.GlobalModal.alert) {
-            window.GlobalModal.alert("❌ <strong>此現場巡查分享已被發布者刪除作廢！</strong><br><br>發布同仁已從 Google 雲端刪除此批次分享檔，該網址已永久失效。");
+          if (window.__skipRevoked404PromptOnce) {
+            window.__skipRevoked404PromptOnce = false;
+            return false;
+          }
+          const sharePhotos = await getShareLocalPhotos(targetShareHash);
+          if (!sharePhotos.length) {
+            await purgeShareLocalData(targetShareHash);
+            if (window.GlobalModal && window.GlobalModal.alert) {
+              window.GlobalModal.alert("❌ <strong>此現場巡查分享已被發布者刪除作廢！</strong><br><br>發布同仁已從 Google 雲端刪除此批次分享檔，該網址已永久失效。");
+            } else {
+              alert("❌ 此現場巡查分享已被發布者刪除作廢！");
+            }
+            return false;
+          }
+
+          const reg = readShareRegistry();
+          const rawSavedTitle = reg[targetShareHash]?.title || "";
+          const savedTitleHint = rawSavedTitle ? `（${escapeHtml(rawSavedTitle)}）` : "";
+          if (window.GlobalModal && window.GlobalModal.show) {
+            const choice = await new Promise((resolve) => {
+              window.GlobalModal.show({
+                title: "⚠️ 此分享連結已遭發布者刪除作廢",
+                content: `<div style="font-size:13px;line-height:1.6;color:#1e293b;">
+                  發布同仁已從 Google 雲端刪除此派工分享檔${savedTitleHint}，<strong>未拍照的派工名單已無法開啟</strong>。<br><br>
+                  <div style="background:#fffbeb;border:1px solid #f59e0b;border-radius:6px;padding:8px 10px;color:#92400e;">
+                    📸 偵測到此裝置尚有您已拍攝的 <strong>${sharePhotos.length} 張現場照片</strong>！<br>
+                    為避免心血遺失，可先上傳備份至您的<strong>個人 Google 雲端硬碟</strong>，上傳完成後系統將自動清除本機暫存相片。
+                  </div>
+                </div>`,
+                type: "confirm",
+                confirmText: "☁️ 先上傳至雲端並清除",
+                discardText: "🗑️ 直接清除暫存相片",
+                cancelText: "稍後處理",
+                onConfirm: () => resolve("upload"),
+                onDiscard: () => resolve("purge"),
+                onCancel: () => resolve("later")
+              });
+            });
+            if (choice === "upload") {
+              await rescueUploadRevokedSharePhotos(targetShareHash, rawSavedTitle);
+            } else if (choice === "purge") {
+              const clearedCount = await purgeShareLocalData(targetShareHash);
+              stripShareParamsFromUrl();
+              showToast(`已清除本機 ${clearedCount} 張作廢分享暫存相片`);
+            } else {
+              showToast(`已暫時保留本機 ${sharePhotos.length} 張現場照片`, "dup");
+            }
           } else {
-            alert("❌ 此現場巡查分享已被發布者刪除作廢！");
+            const wantPurge = window.confirm(`❌ 此現場巡查分享已被發布者刪除作廢！\n\n本機尚有 ${sharePhotos.length} 張已拍攝的現場照片。\n按「確定」立即清除本機暫存相片；按「取消」暫時保留照片。`);
+            if (wantPurge) {
+              await purgeShareLocalData(targetShareHash);
+              stripShareParamsFromUrl();
+            }
           }
           return false;
         }
@@ -4982,31 +9417,34 @@
           return false;
         }
 
-        const rawRecords = await res.json();
+        const rawPayload = await res.json();
+        const isV2Obj = Boolean(rawPayload && !Array.isArray(rawPayload) && typeof rawPayload === "object" && Array.isArray(rawPayload.records));
+        const rawRecords = isV2Obj ? rawPayload.records : rawPayload;
         if (!Array.isArray(rawRecords) || !rawRecords.length) {
           showToast("雲端資料格式錯誤或為空", "error");
           return false;
         }
 
         state.isReadOnlyShare = true;
-        state.shareHash = hashString(driveFileId);
-        state.records = normalizeImportedRecords(rawRecords);
+        state.shareHash = targetShareHash;
+        state.shareTitle = isV2Obj ? String(rawPayload.shareTitle || "").trim() : "";
+        state.shareCreatedAt = isV2Obj ? String(rawPayload.createdAt || "").trim() : "";
+        state.photoStatusFilter = "all";
+        clearQuickSearchInput(false);
+        state.records = applyDeterministicShareUids(normalizeImportedRecords(rawRecords), state.shareHash);
 
-        try {
-          const rawSaved = sessionStorage.getItem("tp_guest_inspected_" + state.shareHash);
-          if (rawSaved) {
-            const guestInspected = JSON.parse(rawSaved);
-            if (Array.isArray(guestInspected)) {
-              const set = new Set(guestInspected);
-              state.records.forEach(r => {
-                r.inspected = set.has(r.seqNo);
-              });
-            }
-          }
-        } catch (e) {}
+        const guestSet = loadGuestInspectedSeqSet(state.shareHash);
+        if (guestSet) {
+          state.records.forEach(r => {
+            if (guestSet.has(r.seqNo)) r.inspected = true;
+          });
+        }
+        touchShareRegistry(state.shareHash, state.shareTitle);
 
+        hideBackgroundPoleLabels();
         renderBatchMarkers();
         renderBatchList();
+        await refreshAllBatchPhotoSlots();
         updatePatrolToggleUI();
         updateSummaryBadges();
         updateFilterStatusUI(state.records.length);
@@ -5016,14 +9454,16 @@
         if (map && state.records.length > 0) {
           const bounds = getBatchRecordsBounds();
           if (bounds && bounds.isValid()) {
-            map.fitBounds(bounds, { padding: [50, 50], maxZoom: 18 });
+            map.fitBounds(bounds, { padding: [50, 50], maxZoom: 18, animate: false });
           }
         }
 
         switchTab("list");
         setPanelOpen(true);
+        setTimeout(() => { switchTab("list"); setPanelOpen(true); }, 350);
 
-        showToast(`📋 已載入現場巡查分享（共 ${state.records.length} 只電表，唯讀保護）`);
+        const labelPrefix = state.shareTitle ? `「${state.shareTitle}」` : "";
+        showToast(`📋 已載入派工分享${labelPrefix}（共 ${state.records.length} 只電表）`);
         return true;
       } catch (err) {
         console.error("載入雲端分享失敗：", err);
@@ -5056,38 +9496,40 @@
 
       state.isReadOnlyShare = true;
       state.shareHash = hashString(raw);
-      state.records = records;
+      state.shareTitle = "";
+      state.shareCreatedAt = "";
+      state.photoStatusFilter = "all";
+      clearQuickSearchInput(false);
+      state.records = applyDeterministicShareUids(records, state.shareHash);
 
-      try {
-        const rawSaved = sessionStorage.getItem("tp_guest_inspected_" + state.shareHash);
-        if (rawSaved) {
-          const guestInspected = JSON.parse(rawSaved);
-          if (Array.isArray(guestInspected)) {
-            const set = new Set(guestInspected);
-            state.records.forEach(r => {
-              r.inspected = set.has(r.seqNo);
-            });
-          }
-        }
-      } catch (e) {}
+      const guestSet = loadGuestInspectedSeqSet(state.shareHash);
+      if (guestSet) {
+        state.records.forEach(r => {
+          if (guestSet.has(r.seqNo)) r.inspected = true;
+        });
+      }
+      touchShareRegistry(state.shareHash, "");
 
+      hideBackgroundPoleLabels();
       renderBatchMarkers();
       renderBatchList();
+      await refreshAllBatchPhotoSlots();
       updatePatrolToggleUI();
       updateSummaryBadges();
       updateFilterStatusUI(state.records.length);
-      applyReadOnlyShareUI(records.length);
+      applyReadOnlyShareUI(state.records.length);
 
       const map = getMap();
       if (map && state.records.length > 0) {
         const bounds = getBatchRecordsBounds();
         if (bounds && bounds.isValid()) {
-          map.fitBounds(bounds, { padding: [50, 50], maxZoom: 18 });
+          map.fitBounds(bounds, { padding: [50, 50], maxZoom: 18, animate: false });
         }
       }
 
       switchTab("list");
       setPanelOpen(true);
+      setTimeout(() => { switchTab("list"); setPanelOpen(true); }, 350);
 
       showToast(`📋 已載入現場巡查分享（共 ${records.length} 只電表，唯讀保護）`);
       return true;
@@ -5098,33 +9540,32 @@
     }
   }
 
-    async function boot(attempt = 0) {
+  let _bootStarted = false;
+  async function boot(attempt = 0) {
     if (document.readyState === "loading") {
       document.addEventListener("DOMContentLoaded", () => boot(0), { once: true });
       return;
     }
-    initControls();
-    bindEvents();
-
-    const loadedShare = await checkAndLoadSharedBatch();
-    if (!loadedShare) {
-      restoreLocalCachedBatch();
-    }
-
     const map = getMap();
     if (!map && attempt < 40) {
       setTimeout(() => boot(attempt + 1), 100);
       return;
     }
+    if (_bootStarted) return;
+    _bootStarted = true;
+
+    initControls();
+    bindEvents();
     if (map) {
       setupMapViewportEvents(map);
-      if (loadedShare && state.records.length > 0) {
-        const bounds = getBatchRecordsBounds();
-        if (bounds && bounds.isValid()) {
-          map.fitBounds(bounds, { padding: [50, 50], maxZoom: 18 });
-        }
-      }
     }
+
+    _sharedBatchReadyPromise = checkAndLoadSharedBatch();
+    const loadedShare = await _sharedBatchReadyPromise;
+    if (!loadedShare) {
+      restoreLocalCachedBatch();
+    }
+    cleanupExpiredShareData(30, state.shareHash);
   }
 
   boot();

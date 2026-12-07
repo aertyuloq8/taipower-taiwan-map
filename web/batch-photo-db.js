@@ -1,6 +1,6 @@
 /**
  * 批次電表獨立照片儲存與浮水印模組 (Batch Photo IndexedDB Storage Module)
- * 專屬於批次電表巡檢外勤存證使用，徹底與 localStorage 及系統其他資料庫隔離 (Zero-Pollution)
+ * 專屬於批次電表巡檢外勤拍照使用，徹底與 localStorage 及系統其他資料庫隔離 (Zero-Pollution)
  */
 (() => {
   "use strict";
@@ -352,6 +352,54 @@
         const store = tx.objectStore(STORE_NAME);
         list.forEach(p => store.delete(p.id));
         tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+    },
+
+    // 依 UID 前綴刪除專屬照片（供分享模式清除／作廢時徹底銷毀）
+    async deletePhotosByPrefix(prefix) {
+      const pfx = String(prefix || "");
+      if (!pfx) return 0;
+      const db = await getDb();
+      return new Promise((resolve, reject) => {
+        const tx = db.transaction(STORE_NAME, "readwrite");
+        const store = tx.objectStore(STORE_NAME);
+        const req = store.getAll();
+        let deleted = 0;
+        req.onsuccess = () => {
+          const rows = req.result || [];
+          rows.forEach((row) => {
+            const rUid = resolveBatchPhotoUid(row);
+            if (rUid.startsWith(pfx) && row && row.id) {
+              store.delete(row.id);
+              deleted++;
+            }
+          });
+        };
+        tx.oncomplete = () => resolve(deleted);
+        tx.onerror = () => reject(tx.error);
+      });
+    },
+
+    // 清空個人非分享照片（保留進行中的派工分享照片）
+    async clearOwnPhotos() {
+      const db = await getDb();
+      return new Promise((resolve, reject) => {
+        const tx = db.transaction(STORE_NAME, "readwrite");
+        const store = tx.objectStore(STORE_NAME);
+        const req = store.getAll();
+        let deleted = 0;
+        req.onsuccess = () => {
+          const rows = req.result || [];
+          rows.forEach((row) => {
+            const rUid = resolveBatchPhotoUid(row);
+            if (!rUid.startsWith("share_") && row && row.id) {
+              store.delete(row.id);
+              deleted++;
+            }
+          });
+        };
+        tx.oncomplete = () => resolve(deleted);
         tx.onerror = () => reject(tx.error);
       });
     },

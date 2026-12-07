@@ -1247,7 +1247,7 @@
 }
 
 
-/* --- 批次巡檢卡片多張拍照存證樣式 --- */
+/* --- 批次巡檢卡片多張現場拍照樣式 --- */
 .batch-card-photo-actions {
   display: flex;
   flex-direction: column;
@@ -1259,8 +1259,24 @@
   border: 1px dashed #cbd5e1;
   box-sizing: border-box;
 }
-.batch-photo-add-btn {
+.batch-photo-btn-row {
+  display: flex;
+  align-items: stretch;
+  gap: 6px;
   width: 100%;
+}
+.batch-photo-add-btn {
+  flex: 1.5;
+  width: auto;
+  min-width: 0;
+}
+.batch-photo-gallery-btn {
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  background: #f8fafc;
+  color: #0f766e;
+  border-color: #99f6e4;
 }
 .batch-photo-thumbs-grid {
   display: grid;
@@ -1284,9 +1300,22 @@
   display: flex;
   align-items: center;
   gap: 12px;
-  margin-top: 10px;
+  margin-top: 8px;
+  flex-shrink: 0;
+  position: relative;
+  z-index: 2;
 }
-.batch-photo-lightbox-nav-btn {
+#batchPhotoLightboxModal button {
+  -webkit-tap-highlight-color: transparent;
+  touch-action: manipulation;
+  transition: transform 0.12s ease, background-color 0.15s ease, filter 0.12s ease, border-color 0.15s ease;
+}
+#batchPhotoLightboxModal button:active:not(:disabled) {
+  transform: scale(0.93);
+  filter: brightness(1.22);
+}
+#batchPhotoLightboxModal button.batch-photo-lightbox-nav-btn,
+#batchPhotoLightboxModal button.batch-photo-lightbox-nav-btn:hover {
   padding: 6px 14px;
   background: #1e293b;
   color: #fff;
@@ -1296,8 +1325,10 @@
   font-weight: 700;
   cursor: pointer;
 }
-.batch-photo-lightbox-nav-btn:hover {
-  background: #334155;
+@media (hover: hover) and (pointer: fine) {
+  #batchPhotoLightboxModal button.batch-photo-lightbox-nav-btn:hover:not(:disabled) {
+    background: #334155;
+  }
 }
 .batch-photo-lightbox-counter {
   color: #e2e8f0;
@@ -1370,25 +1401,69 @@
 .batch-photo-lightbox {
   position: fixed;
   inset: 0;
-  background: rgba(0, 0, 0, 0.85);
+  background: rgba(0, 0, 0, 0.88);
   z-index: 100000;
   display: flex;
   flex-direction: column;
   justify-content: center;
   align-items: center;
-  padding: 16px;
+  padding: 14px;
   box-sizing: border-box;
+}
+.batch-photo-lightbox-stage {
+  flex: 1 1 auto;
+  min-height: 0;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  position: relative;
+  user-select: none;
+  touch-action: none;
 }
 .batch-photo-lightbox-img {
   max-width: 95vw;
-  max-height: 82vh;
+  max-height: 100%;
   object-fit: contain;
   border-radius: 6px;
   box-shadow: 0 10px 25px rgba(0,0,0,0.5);
   background: #000;
+  user-select: none;
+  -webkit-user-drag: none;
+  transform-origin: center center;
+  cursor: zoom-in;
 }
-.batch-photo-lightbox-close {
-  margin-top: 12px;
+.batch-photo-lightbox-zoom-row {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 8px;
+  flex-shrink: 0;
+  position: relative;
+  z-index: 2;
+}
+#batchPhotoLightboxModal button.batch-photo-lightbox-zoom-btn,
+#batchPhotoLightboxModal button.batch-photo-lightbox-zoom-btn:hover {
+  padding: 5px 12px;
+  min-height: 32px;
+  background: rgba(30, 41, 59, 0.92);
+  color: #f8fafc;
+  border: 1px solid rgba(148, 163, 184, 0.45);
+  border-radius: 999px;
+  font-size: 12.5px;
+  font-weight: 700;
+  cursor: pointer;
+}
+@media (hover: hover) and (pointer: fine) {
+  #batchPhotoLightboxModal button.batch-photo-lightbox-zoom-btn:hover:not(:disabled) {
+    background: rgba(51, 65, 85, 0.96);
+  }
+}
+#batchPhotoLightboxModal button.batch-photo-lightbox-close,
+#batchPhotoLightboxModal button.batch-photo-lightbox-close:hover {
+  margin-top: 8px;
   padding: 8px 24px;
   background: #334155;
   color: #fff;
@@ -1397,9 +1472,14 @@
   font-size: 14px;
   font-weight: 700;
   cursor: pointer;
+  flex-shrink: 0;
+  position: relative;
+  z-index: 2;
 }
-.batch-photo-lightbox-close:hover {
-  background: #475569;
+@media (hover: hover) and (pointer: fine) {
+  #batchPhotoLightboxModal button.batch-photo-lightbox-close:hover:not(:disabled) {
+    background: #475569;
+  }
 }
 
 /* --- 報表雙照橫圖轉直放大開關 (桌機與手機抽屜自適應) --- */
@@ -1494,7 +1574,7 @@
   }
 }
 
-/* --- 批次存證相片浮水印樣式切換（內嵌底部 / 底部延伸不遮圖 / 關閉） --- */
+/* --- 批次現場相片浮水印樣式切換（內嵌底部 / 底部延伸不遮圖 / 關閉） --- */
 .batch-wm-mode-wrap {
   margin-top: 6px;
   padding: 6px 8px;
@@ -1594,13 +1674,25 @@
   display: none;
 }
 
-/* --- A4 橫式滿版列印專用樣式 --- */
+/* --- A4 直式／橫式滿版列印專用樣式（預設直式） --- */
 @media print {
   @page {
-    size: A4 landscape;
+    size: A4 portrait;
     margin: 0;
   }
-  html, body {
+  html {
+    margin: 0 !important;
+    padding: 0 !important;
+    background: #ffffff !important;
+    width: auto !important;
+    height: auto !important;
+    min-height: 0 !important;
+    max-height: none !important;
+    overflow: visible !important;
+    display: block !important;
+    position: static !important;
+  }
+  body {
     margin: 0 !important;
     padding: 0 !important;
     background: #ffffff !important;
@@ -1612,8 +1704,14 @@
     display: block !important;
     position: static !important;
   }
+  body.batch-a4-portrait {
+    width: 210mm !important;
+  }
   /* 將非列印主體徹底移出排版流，避免隱形 DOM 佔據千像素引發空白分頁 */
   body > :not(#batchA4PrintContainer) {
+    display: none !important;
+  }
+  .batch-export-scope-modal {
     display: none !important;
   }
   #batchA4PrintContainer {
@@ -1624,6 +1722,9 @@
     margin: 0 !important;
     padding: 0 !important;
     background: #ffffff !important;
+  }
+  body.batch-a4-portrait #batchA4PrintContainer {
+    width: 210mm !important;
   }
   .batch-a4-page {
     width: 297mm !important;
@@ -1639,6 +1740,12 @@
     overflow: hidden !important;
     background: #ffffff !important;
     border: none !important;
+  }
+  body.batch-a4-portrait .batch-a4-page {
+    width: 210mm !important;
+    height: 289mm !important;
+    max-height: 289mm !important;
+    padding: 8mm 10mm !important;
   }
   .batch-a4-page:last-child {
     page-break-after: avoid !important;
@@ -1664,6 +1771,11 @@
     display: flex !important;
     gap: 5mm !important;
   }
+  body.batch-a4-portrait .batch-a4-meta-row {
+    flex-wrap: wrap !important;
+    gap: 2mm 4mm !important;
+    font-size: 9.5pt !important;
+  }
   .batch-a4-photos-row {
     display: grid !important;
     grid-template-columns: 1fr 1fr !important;
@@ -1674,6 +1786,15 @@
   }
   .batch-a4-photos-row.is-single {
     grid-template-columns: 1fr !important;
+  }
+  body.batch-a4-portrait .batch-a4-photos-row {
+    grid-template-columns: 1fr !important;
+    grid-template-rows: minmax(0, 1fr) minmax(0, 1fr) !important;
+    height: calc(289mm - 40mm) !important;
+    max-height: calc(289mm - 40mm) !important;
+  }
+  body.batch-a4-portrait .batch-a4-photos-row.is-single {
+    grid-template-rows: minmax(0, 1fr) !important;
   }
   .batch-a4-photo-box {
     border: 1px solid #cbd5e1 !important;
@@ -1751,4 +1872,991 @@
   align-items: center;
   gap: 2px;
   line-height: 1.2;
+}
+
+/* --- 批次輸出範圍 / 拍照日期選擇視窗 --- */
+.batch-export-scope-modal {
+  position: fixed;
+  inset: 0;
+  z-index: 9500;
+  background: rgba(15, 23, 42, 0.56);
+  display: none;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  box-sizing: border-box;
+}
+.batch-export-scope-dialog {
+  width: min(460px, 100%);
+  max-height: calc(100dvh - 32px);
+  background: #ffffff;
+  border-radius: 14px;
+  box-shadow: 0 20px 45px rgba(15, 23, 42, 0.28);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border: 1px solid #cbd5e1;
+}
+.batch-export-scope-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 16px;
+  border-bottom: 1px solid #e2e8f0;
+  background: #f8fafc;
+}
+.batch-export-scope-head h3 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 800;
+  color: #0f172a;
+}
+.batch-export-scope-close {
+  border: none;
+  background: transparent;
+  font-size: 22px;
+  line-height: 1;
+  color: #64748b;
+  cursor: pointer;
+  padding: 2px 6px;
+  border-radius: 6px;
+}
+.batch-export-scope-close:hover {
+  background: #e2e8f0;
+  color: #0f172a;
+}
+.batch-export-scope-body {
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  overflow-y: auto;
+  min-height: 0;
+}
+.batch-export-scope-notice {
+  background: #fffbeb;
+  border: 1px solid #fde68a;
+  color: #92400e;
+  border-radius: 8px;
+  padding: 8px 10px;
+  font-size: 12px;
+  line-height: 1.45;
+}
+.batch-export-scope-option {
+  display: block;
+  border: 1.5px solid #e2e8f0;
+  border-radius: 10px;
+  padding: 10px 12px;
+  background: #ffffff;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+.batch-export-scope-option.is-selected {
+  border-color: #0284c7;
+  background: #f0f9ff;
+}
+.batch-export-scope-option.is-disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+.batch-export-scope-radio-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.batch-export-scope-radio-row input[type="radio"] {
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  accent-color: #0284c7;
+  flex-shrink: 0;
+}
+.batch-export-scope-opt-title {
+  font-size: 13.5px;
+  font-weight: 700;
+  color: #0f172a;
+  flex: 1 1 auto;
+}
+.batch-export-scope-opt-badge {
+  font-size: 12px;
+  font-weight: 700;
+  color: #0369a1;
+  background: #e0f2fe;
+  padding: 2px 8px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+.batch-export-date-panel {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px dashed #bae6fd;
+}
+.batch-export-date-shortcuts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+.batch-export-mini-btn {
+  background: #ffffff;
+  border: 1px solid #94a3b8;
+  border-radius: 6px;
+  color: #334155;
+  font-size: 11.5px;
+  font-weight: 700;
+  padding: 4px 8px;
+  cursor: pointer;
+}
+.batch-export-mini-btn:hover {
+  background: #e0f2fe;
+  border-color: #0284c7;
+  color: #0369a1;
+}
+.batch-export-date-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 190px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+.batch-export-date-chip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  background: #ffffff;
+  border: 1px solid #cbd5e1;
+  border-radius: 8px;
+  cursor: pointer;
+  font-size: 13px;
+}
+.batch-export-date-chip:hover {
+  border-color: #38bdf8;
+}
+.batch-export-date-chip input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  accent-color: #0284c7;
+  flex-shrink: 0;
+}
+.batch-export-date-main {
+  flex: 1 1 auto;
+  font-weight: 700;
+  color: #1e293b;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.batch-export-today-tag {
+  font-size: 10.5px;
+  font-weight: 800;
+  color: #047857;
+  background: #d1fae5;
+  padding: 1px 6px;
+  border-radius: 999px;
+}
+.batch-export-date-stat {
+  font-size: 12px;
+  font-weight: 700;
+  color: #475569;
+  white-space: nowrap;
+}
+.batch-export-date-empty {
+  font-size: 12.5px;
+  color: #64748b;
+  padding: 6px 2px;
+}
+.batch-export-scope-hint {
+  margin-top: 8px;
+  font-size: 11.5px;
+  color: #475569;
+  line-height: 1.4;
+}
+.batch-export-scope-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 12px 16px;
+  border-top: 1px solid #e2e8f0;
+  background: #f8fafc;
+}
+.batch-export-scope-actions .v2-batch-btn-secondary,
+.batch-export-scope-actions .v2-batch-btn-primary {
+  min-height: 38px;
+  padding: 8px 14px;
+  font-size: 13px;
+}
+.batch-export-scope-actions .v2-batch-btn-primary:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+/* --- v2.8.14 新增樣式：照片獨佔滿版徽章、Lightbox 工具列、快篩膠囊、用量統計與排序排版 --- */
+.batch-photo-solo-badge {
+  position: absolute;
+  left: 3px;
+  bottom: 3px;
+  background: #0284c7;
+  color: #ffffff;
+  font-size: 9.5px;
+  font-weight: 800;
+  padding: 1px 4px;
+  border-radius: 3px;
+  line-height: 1.25;
+  pointer-events: none;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.28);
+}
+
+.batch-photo-lightbox-tools {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+  flex-shrink: 0;
+  position: relative;
+  z-index: 2;
+}
+
+#batchPhotoLightboxModal button.batch-photo-lightbox-tool-btn,
+#batchPhotoLightboxModal button.batch-photo-lightbox-tool-btn:hover {
+  background: rgba(30, 41, 59, 0.88);
+  color: #ffffff;
+  border: 1px solid rgba(255, 255, 255, 0.35);
+  border-radius: 8px;
+  padding: 7px 12px;
+  font-size: 13px;
+  font-weight: 700;
+  cursor: pointer;
+  min-height: 36px;
+}
+#batchPhotoLightboxModal button.batch-photo-lightbox-tool-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+#batchPhotoLightboxModal button.batch-photo-lightbox-tool-btn.is-solo.is-active,
+#batchPhotoLightboxModal button.batch-photo-lightbox-tool-btn.is-solo.is-active:hover {
+  background: #0284c7;
+  border-color: #38bdf8;
+  color: #ffffff;
+}
+#batchPhotoLightboxModal button.batch-photo-lightbox-tool-btn.is-share,
+#batchPhotoLightboxModal button.batch-photo-lightbox-tool-btn.is-share:hover {
+  background: #0f766e;
+  border-color: #14b8a6;
+  color: #ffffff;
+}
+@media (hover: hover) and (pointer: fine) {
+  #batchPhotoLightboxModal button.batch-photo-lightbox-tool-btn:hover:not(:disabled) {
+    background: rgba(71, 85, 105, 0.94);
+  }
+  #batchPhotoLightboxModal button.batch-photo-lightbox-tool-btn.is-solo.is-active:hover:not(:disabled) {
+    background: #0369a1;
+  }
+  #batchPhotoLightboxModal button.batch-photo-lightbox-tool-btn.is-share:hover:not(:disabled) {
+    background: #115e59;
+  }
+}
+
+.batch-photo-filter-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin: 4px 0 6px;
+}
+.batch-photo-filter-pill {
+  flex: 1 1 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  background: #f8fafc;
+  border: 1px solid #cbd5e1;
+  border-radius: 999px;
+  color: #475569;
+  font-size: 11.5px;
+  font-weight: 700;
+  padding: 4px 8px;
+  min-height: 28px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.batch-photo-filter-pill:hover {
+  background: #f1f5f9;
+  border-color: #94a3b8;
+}
+.batch-photo-filter-pill.is-active {
+  background: #0f766e;
+  border-color: #0f766e;
+  color: #ffffff;
+}
+.batch-pf-cnt {
+  background: rgba(15, 23, 42, 0.09);
+  padding: 0 5px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  line-height: 1.45;
+}
+.batch-photo-filter-pill.is-active .batch-pf-cnt {
+  background: rgba(255, 255, 255, 0.24);
+  color: #ffffff;
+}
+
+.batch-photo-storage-stat {
+  margin-top: 8px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  color: #475569;
+  font-size: 11.5px;
+  font-weight: 700;
+}
+
+.batch-drive-backup-summary {
+  margin-top: 6px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  background: #fffbeb;
+  border: 1px solid #fde68a;
+  color: #92400e;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1.4;
+}
+.batch-drive-backup-summary-line1,
+.batch-drive-backup-summary-line2 {
+  display: block;
+  line-height: 1.45;
+}
+.batch-drive-backup-summary-line2 {
+  margin-top: 1px;
+  color: #78350f;
+}
+
+.batch-export-filter-link-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  background: #ecfdf5;
+  border: 1px solid #a7f3d0;
+  border-radius: 8px;
+  padding: 8px 10px;
+  color: #065f46;
+  font-size: 12.5px;
+  font-weight: 700;
+  cursor: pointer;
+}
+.batch-export-filter-link-bar input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  accent-color: #059669;
+  margin: 0;
+  flex-shrink: 0;
+}
+
+.batch-export-prefs-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  padding-top: 4px;
+}
+@media (max-width: 520px) {
+  .batch-export-prefs-grid {
+    grid-template-columns: 1fr;
+  }
+}
+.batch-export-pref-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.batch-export-pref-field span {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: #475569;
+}
+.batch-export-pref-field select {
+  width: 100%;
+  border: 1px solid #cbd5e1;
+  border-radius: 7px;
+  padding: 6px 8px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #0f766e;
+  background: #ffffff;
+  min-height: 34px;
+}
+
+/* =========================================================
+   手機端可視空間最佳化：單一捲動 × 工具收合 × 單行篩選 × 精簡列表
+   （嚴格限定在 #v2BatchMeterPanel 內，不影響地籍與門牌面板）
+   ========================================================= */
+
+/* 方案 1：取消內層雙重捲軸，改由 .v2-batch-inner 單一順滑捲動 */
+#v2BatchMeterPanel .v2-batch-inner {
+  gap: 6px;
+  padding: 10px 10px 8px;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+}
+#v2BatchMeterPanel .v2-batch-head {
+  padding-bottom: 6px;
+}
+#v2BatchMeterPanel .v2-tab-pane {
+  overflow-y: visible;
+  overflow-x: visible;
+  flex: 0 0 auto;
+  min-height: auto;
+  padding: 2px 0 0;
+  gap: 6px;
+}
+#v2BatchMeterPanel .v2-batch-list {
+  overflow-y: visible;
+  max-height: none;
+  min-height: 60px;
+  gap: 6px;
+}
+#v2BatchMeterPanel .v2-cadastre-disclaimer {
+  margin-top: 8px !important;
+  padding-top: 6px !important;
+  font-size: 11px;
+}
+
+/* 方案 2：單一工具總抽屜＋單行進度操作＋單行 4 等分拍照膠囊 */
+.v2-batch-master-fold > .v2-batch-master-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-height: 34px;
+  padding: 5px 10px;
+  font-size: 12px;
+  font-weight: 800;
+  color: #0f766e;
+  background: #f8fafc;
+}
+.v2-batch-master-fold > .v2-batch-master-summary::after {
+  margin-left: 4px;
+}
+.v2-batch-master-stat {
+  margin-left: auto;
+  font-size: 11px;
+  font-weight: 700;
+  color: #475569;
+  background: #ffffff;
+  border: 1px solid #e2e8f0;
+  border-radius: 999px;
+  padding: 1px 7px;
+  white-space: nowrap;
+}
+.v2-batch-master-fold > .panel-fold-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 6px;
+}
+.v2-batch-master-fold .v2-batch-trio-row {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 5px;
+  margin-bottom: 0;
+}
+.v2-batch-master-fold .v2-batch-trio-row .v2-batch-patrol-clear-btn {
+  justify-content: center;
+  width: 100%;
+  min-height: 32px;
+  padding: 6px 4px;
+  font-size: 11.5px;
+  border-radius: 7px;
+}
+
+#v2BatchMeterPanel .v2-batch-patrol-bar {
+  padding: 4px 6px;
+  margin: 0;
+  gap: 4px;
+}
+#v2BatchMeterPanel .v2-batch-patrol-stats {
+  gap: 4px;
+}
+#v2BatchMeterPanel .v2-batch-patrol-pill {
+  padding: 2px 5px;
+  font-size: 10.5px;
+}
+#v2BatchMeterPanel .v2-batch-patrol-actions {
+  gap: 4px;
+  flex-wrap: nowrap;
+}
+#v2BatchMeterPanel .v2-batch-patrol-toggle-btn {
+  min-height: 28px;
+  padding: 2px 7px;
+  font-size: 11px;
+}
+.v2-batch-view-mode-btn.is-active {
+  background: #f0fdfa;
+  color: #0f766e;
+  border-color: #0f766e;
+}
+
+#v2BatchMeterPanel .batch-photo-filter-row {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 4px;
+  margin: 0;
+}
+#v2BatchMeterPanel .batch-photo-filter-pill {
+  flex: none;
+  min-width: 0;
+  width: 100%;
+  padding: 4px 3px;
+  font-size: 11px;
+  min-height: 28px;
+  gap: 3px;
+}
+#v2BatchMeterPanel .batch-pf-cnt {
+  padding: 0 4px;
+  font-size: 10px;
+}
+
+@media (max-width: 390px) {
+  #v2BatchMeterPanel .v2-batch-patrol-bar {
+    padding: 4px 5px;
+    gap: 3px;
+  }
+  #v2BatchMeterPanel .v2-batch-patrol-stats {
+    gap: 3px;
+  }
+  #v2BatchMeterPanel .v2-batch-patrol-actions {
+    gap: 3px;
+  }
+  #v2BatchMeterPanel .v2-batch-patrol-toggle-btn {
+    padding: 2px 5px;
+    font-size: 10.5px;
+  }
+  #v2BatchMeterPanel .v2-batch-patrol-pill {
+    padding: 2px 4px;
+    font-size: 10px;
+  }
+  #v2BatchMeterPanel .batch-photo-filter-pill {
+    font-size: 10.5px;
+    padding: 4px 2px;
+  }
+}
+
+/* 方案 3：精簡列表模式（一屏顯示 5～6 戶，點擊可單獨展開或切回完整） */
+.v2-batch-item-title-text {
+  font-weight: 700;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+.v2-batch-item-badges {
+  display: flex;
+  gap: 4px;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.v2-batch-compact-actions {
+  display: none;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.v2-batch-compact-collapse-btn {
+  display: none;
+  background: #f1f5f9;
+  color: #475569;
+  border: 1px solid #cbd5e1;
+  border-radius: 5px;
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 2px 7px;
+  min-height: 26px !important;
+  height: 26px;
+  cursor: pointer;
+}
+.v2-batch-compact-collapse-btn:hover {
+  background: #e2e8f0;
+}
+
+#batchMeterList.is-compact {
+  gap: 4px;
+}
+#batchMeterList.is-compact .v2-batch-item {
+  padding: 6px 8px;
+  gap: 2px;
+  border-radius: 7px;
+}
+#batchMeterList.is-compact .v2-batch-item:not(.is-expanded) .v2-batch-item-title {
+  gap: 6px;
+}
+#batchMeterList.is-compact .v2-batch-item:not(.is-expanded) .v2-batch-item-title-text {
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  display: block;
+  font-size: 12.5px;
+  line-height: 1.3;
+}
+#batchMeterList.is-compact .v2-batch-item:not(.is-expanded) .v2-batch-item-badges,
+#batchMeterList.is-compact .v2-batch-item:not(.is-expanded) .v2-batch-chips-row,
+#batchMeterList.is-compact .v2-batch-item:not(.is-expanded) .v2-batch-card-details,
+#batchMeterList.is-compact .v2-batch-item:not(.is-expanded) .v2-batch-item-footer {
+  display: none;
+}
+#batchMeterList.is-compact .v2-batch-item:not(.is-expanded):not(.has-editing-hold) .batch-card-photo-actions {
+  display: none;
+}
+#batchMeterList.is-compact .v2-batch-item:not(.is-expanded) .v2-batch-item-meta {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 10.5px;
+  line-height: 1.3;
+}
+#batchMeterList.is-compact .v2-batch-item:not(.is-expanded) .v2-batch-compact-actions {
+  display: inline-flex;
+}
+#batchMeterList.is-compact .v2-batch-item:not(.is-expanded) .v2-batch-badge-inspected {
+  margin-right: 4px;
+  vertical-align: middle;
+}
+#batchMeterList.is-compact .v2-batch-item.is-expanded .v2-batch-compact-collapse-btn {
+  display: inline-flex;
+  align-items: center;
+}
+
+.batch-compact-act-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 30px;
+  min-height: 30px !important;
+  height: 30px;
+  padding: 0 7px;
+  font-size: 11.5px;
+  font-weight: 700;
+  border-radius: 6px;
+  border: 1px solid #cbd5e1;
+  background: #ffffff;
+  color: #334155;
+  cursor: pointer;
+  line-height: 1;
+  white-space: nowrap;
+}
+.batch-compact-act-btn.is-photo {
+  background: #f0fdfa;
+  color: #0f766e;
+  border-color: #99f6e4;
+}
+.batch-compact-act-btn.is-photo.has-photos {
+  background: #0f766e;
+  color: #ffffff;
+  border-color: #0f766e;
+}
+.batch-compact-act-btn.is-expand {
+  color: #64748b;
+  background: #f8fafc;
+  padding: 0 6px;
+}
+
+.batch-share-exit-safe-btn {
+  width: 100%;
+  padding: 7px 10px;
+  min-height: 34px;
+  border-radius: 6px;
+  border: 1px solid #fecaca;
+  background: #fef2f2;
+  color: #b91c1c;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+}
+.batch-share-exit-safe-btn:hover {
+  background: #fee2e2;
+  border-color: #fca5a5;
+  color: #991b1b;
+}
+
+.batch-inapp-warn {
+  background: #fffbeb;
+  border: 1px solid #f59e0b;
+  border-radius: 7px;
+  padding: 8px 10px;
+  margin: 0 0 8px;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: #92400e;
+}
+.batch-inapp-warn strong {
+  color: #78350f;
+}
+
+@media (max-width: 768px) {
+  #batchA4ReportBtn,
+  #batchA4AutoRotateWrap {
+    display: none !important;
+  }
+  #v2BatchMeterPanel .batch-quick-search-row {
+    height: 34px;
+    min-height: 34px;
+    margin: 0 0 4px;
+  }
+  #v2BatchMeterPanel input.batch-quick-search-input[type="search"] {
+    font-size: 13px;
+    height: 100%;
+    min-height: 0;
+  }
+}
+
+/* 批次清單單行快速搜尋列（支援免打 "-" 搜電號；以 ID 權重覆蓋 main.css 全域 input/button min-height） */
+#v2BatchMeterPanel .batch-quick-search-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  height: 34px;
+  min-height: 34px;
+  margin: 0 0 6px;
+  padding: 0 6px 0 9px;
+  background: #ffffff;
+  border: 1px solid #cbd5e1;
+  border-radius: 8px;
+  box-sizing: border-box;
+  flex-shrink: 0;
+  overflow: hidden;
+}
+#v2BatchMeterPanel .batch-quick-search-row:focus-within {
+  border-color: #0f766e;
+  box-shadow: 0 0 0 2px rgba(15, 118, 110, 0.14);
+}
+#v2BatchMeterPanel .batch-quick-search-icon {
+  font-size: 12px;
+  color: #64748b;
+  flex-shrink: 0;
+  line-height: 1;
+}
+#v2BatchMeterPanel input.batch-quick-search-input[type="search"] {
+  flex: 1 1 auto;
+  min-width: 0;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  border: none;
+  border-radius: 0;
+  outline: none;
+  box-shadow: none;
+  background: transparent;
+  font-size: 12.5px;
+  line-height: 1.2;
+  color: #0f172a;
+  padding: 0;
+  margin: 0;
+}
+#v2BatchMeterPanel input.batch-quick-search-input[type="search"]::-webkit-search-cancel-button {
+  -webkit-appearance: none;
+  appearance: none;
+}
+#v2BatchMeterPanel .batch-quick-search-count {
+  font-size: 10.5px;
+  font-weight: 700;
+  color: #0f766e;
+  background: #ecfdf5;
+  border: 1px solid #a7f3d0;
+  border-radius: 999px;
+  padding: 1px 6px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+#v2BatchMeterPanel button.batch-quick-search-clear {
+  border: none;
+  background: #e2e8f0;
+  color: #475569;
+  width: 20px;
+  height: 20px;
+  min-width: 20px;
+  min-height: 0;
+  border-radius: 50%;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  padding: 0;
+  margin: 0;
+  box-shadow: none;
+}
+#v2BatchMeterPanel button.batch-quick-search-clear:hover {
+  background: #cbd5e1;
+  color: #0f172a;
+}
+#v2BatchMeterPanel .batch-quick-search-count[hidden],
+#v2BatchMeterPanel button.batch-quick-search-clear[hidden] {
+  display: none !important;
+}
+.batch-quick-search-empty {
+  padding: 16px 10px;
+  text-align: center;
+  font-size: 12.5px;
+  color: #64748b;
+  background: #f8fafc;
+  border: 1px dashed #cbd5e1;
+  border-radius: 8px;
+  margin-top: 4px;
+}
+
+.batch-orphan-photo-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-top: 5px;
+  padding: 5px 7px;
+  background: #fffbeb;
+  border: 1px solid #fcd34d;
+  border-radius: 6px;
+  color: #92400e;
+  font-size: 11px;
+  line-height: 1.35;
+}
+#v2BatchMeterPanel button.batch-orphan-clean-btn {
+  flex-shrink: 0;
+  border: 1px solid #f59e0b;
+  background: #fef3c7;
+  color: #92400e;
+  border-radius: 5px;
+  padding: 3px 7px;
+  font-size: 11px;
+  font-weight: 700;
+  min-height: 0;
+  height: auto;
+  line-height: 1.3;
+  cursor: pointer;
+}
+#v2BatchMeterPanel button.batch-orphan-clean-btn:hover {
+  background: #fde68a;
+}
+
+.v2-filter-common-box {
+  background: #f8fafc;
+  border: 1px solid #cbd5e1;
+  border-radius: 8px;
+  padding: 8px 10px;
+  margin-bottom: 10px;
+}
+.v2-filter-common-title {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: #475569;
+  margin-bottom: 6px;
+}
+.v2-filter-common-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.v2-filter-common-pill {
+  display: inline-flex;
+  align-items: center;
+  background: #ffffff;
+  border: 1px solid #e2e8f0;
+  border-radius: 999px;
+  padding: 2px 8px;
+  font-size: 11px;
+  color: #334155;
+}
+.v2-filter-common-empty {
+  padding: 12px 10px;
+  border-radius: 8px;
+  border: 1px dashed #cbd5e1;
+  background: #f8fafc;
+  color: #64748b;
+  font-size: 12px;
+  line-height: 1.5;
+  text-align: center;
+}
+
+/* 瘦身後扁平 3 排工具面板樣式 */
+#v2BatchMeterPanel button.v2-batch-trio-btn,
+#v2BatchMeterPanel button.v2-batch-patrol-clear-btn {
+  min-height: 32px;
+  height: 32px;
+  padding: 4px 4px;
+  font-size: 11.5px;
+  line-height: 1.2;
+}
+.v2-batch-export-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+#v2BatchMeterPanel .v2-batch-export-grid > button {
+  width: 100%;
+  margin: 0;
+  min-height: 32px;
+  height: auto;
+  padding: 5px 6px;
+  font-size: 12px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  white-space: nowrap;
+}
+@media (max-width: 768px) {
+  .v2-batch-export-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 5px;
+  }
+  .v2-batch-export-grid.is-share-mode {
+    grid-template-columns: 1fr;
+  }
+  #v2BatchMeterPanel .v2-batch-export-grid > button {
+    padding: 5px 4px;
+    font-size: 11.5px;
+  }
+  #batchMeterExportBtn { order: 1; }
+  #batchShareBtn { order: 2; }
+  #batchExportZipBtn { order: 3; }
+}
+.v2-batch-cloud-box {
+  padding-top: 6px;
+  border-top: 1px dashed #cbd5e1;
+}
+.v2-batch-cloud-box > .folder-btn-group > button {
+  min-height: 32px;
+  padding: 5px 4px;
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+.v2-batch-adv-fold {
+  margin-bottom: 0;
+  margin-top: 2px;
+}
+.v2-batch-adv-fold > summary {
+  font-size: 11.5px;
+  color: #475569;
+  padding: 6px 8px;
+}
+.v2-batch-adv-local-row {
+  margin-top: 8px;
+  margin-bottom: 0;
+}
+#v2BatchMeterPanel .v2-batch-adv-local-row > button {
+  min-height: 30px;
+  height: auto;
+  padding: 4px;
+  font-size: 11px;
+  white-space: nowrap;
 }
