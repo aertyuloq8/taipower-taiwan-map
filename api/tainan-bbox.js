@@ -12,6 +12,91 @@ const PARCEL_QUERY_URL = "https://ldmap.tainan.gov.tw/arcgis/rest/services/MapDa
 
 const TAINAN_BOUNDS = { minLng: 119.95, maxLng: 120.75, minLat: 22.8, maxLat: 23.5 };
 const MAX_SPAN_DEG = 0.012;
+const SESSION_TTL_MS = 180_000;
+const BBOX_CACHE_TTL_MS = 180_000;
+const BBOX_CACHE_MAX = 40;
+const MAX_ATTEMPTS = 3;
+
+let cachedSession = null; // { token, cookie, expiresAt }
+const bboxCache = new Map(); // key -> { value, expiresAt }
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function getBboxCacheKey(xmin, ymin, xmax, ymax) {
+  return [xmin, ymin, xmax, ymax].map((n) => n.toFixed(4)).join(",");
+}
+
+function readBboxCache(key) {
+  const hit = bboxCache.get(key);
+  if (!hit) return null;
+  if (Date.now() > hit.expiresAt) {
+    bboxCache.delete(key);
+    return null;
+  }
+  return hit.value;
+}
+
+function writeBboxCache(key, value) {
+  if (bboxCache.size >= BBOX_CACHE_MAX) {
+    const oldestKey = bboxCache.keys().next().value;
+    if (oldestKey !== undefined) bboxCache.delete(oldestKey);
+  }
+  bboxCache.set(key, { value, expiresAt: Date.now() + BBOX_CACHE_TTL_MS });
+}
+
+async function fetchFreshSession() {
+  const landingRes = await fetch(LANDMAP_PAGE_URL, {
+    headers: {
+      "User-Agent": "Mozilla/5.0",
+      "Accept": "text/html,application/xhtml+xml",
+    },
+    signal: AbortSignal.timeout(8000),
+  });
+  if (!landingRes.ok) {
+    const err = new Error("臺南圖台首頁無法連線");
+    err.stage = "landing";
+    err.upstreamStatus = landingRes.status;
+    throw err;
+  }
+  const cookie = extractCookies(landingRes);
+
+  const tokenHeaders = {
+    "User-Agent": "Mozilla/5.0",
+    "Accept": "application/json, text/plain, */*",
+    "Referer": LANDMAP_PAGE_URL,
+  };
+  if (cookie) tokenHeaders.Cookie = cookie;
+  const tokenRes = await fetch(`${TOKEN_URL}?t=${Date.now()}`, {
+    headers: tokenHeaders,
+    signal: AbortSignal.timeout(8000),
+  });
+  if (!tokenRes.ok) {
+    const err = new Error("臺南圖台 Token 端點無法連線");
+    err.stage = "token";
+    err.upstreamStatus = tokenRes.status;
+    throw err;
+  }
+  const tokenJson = await tokenRes.json();
+  const token = String(tokenJson?.token || "").trim();
+  if (token.length < 16) {
+    const err = new Error("臺南圖台未提供可用 Token");
+    err.stage = "token";
+    err.upstreamStatus = tokenRes.status;
+    throw err;
+  }
+  const session = { token, cookie, expiresAt: Date.now() + SESSION_TTL_MS };
+  cachedSession = session;
+  return session;
+}
+
+async function getSession(forceFresh = false) {
+  if (!forceFresh && cachedSession && Date.now() < cachedSession.expiresAt) {
+    return cachedSession;
+  }
+  return fetchFreshSession();
+}
 
 const FIELD_ALIASES = {
   OBJECTID: "地籍編號",
@@ -181,115 +266,125 @@ export default async function handler(req, res) {
     return sendResponse(400, { ok: false, stage: "validate", error: `單次框選範圍過大（經緯跨距上限 ${MAX_SPAN_DEG}°）` });
   }
 
+  const cacheKey = getBboxCacheKey(xmin, ymin, xmax, ymax);
+  const cachedResult = readBboxCache(cacheKey);
+  if (cachedResult) {
+    return sendResponse(200, {
+      ...cachedResult,
+      cached: true,
+      attempts: 0,
+      elapsedMs: 0,
+    });
+  }
+
   const t0 = Date.now();
-  let stage = "landing";
-  try {
-    // 1. Landing page取得工作階段 Cookie
-    const landingRes = await fetch(LANDMAP_PAGE_URL, {
-      headers: {
-        "User-Agent": "Mozilla/5.0",
-        "Accept": "text/html,application/xhtml+xml",
-      },
-      signal: AbortSignal.timeout(8000),
-    });
-    if (!landingRes.ok) {
-      return sendResponse(502, { ok: false, stage, upstreamStatus: landingRes.status, error: "臺南圖台首頁無法連線" });
-    }
-    const cookie = extractCookies(landingRes);
+  const envelope = JSON.stringify({
+    xmin,
+    ymin,
+    xmax,
+    ymax,
+    spatialReference: { wkid: 4326 },
+  });
 
-    // 2. 取得短效 ArcGIS Token
-    stage = "token";
-    const tokenHeaders = {
-      "User-Agent": "Mozilla/5.0",
-      "Accept": "application/json, text/plain, */*",
-      "Referer": LANDMAP_PAGE_URL,
-    };
-    if (cookie) tokenHeaders.Cookie = cookie;
-    const tokenRes = await fetch(`${TOKEN_URL}?t=${Date.now()}`, {
-      headers: tokenHeaders,
-      signal: AbortSignal.timeout(8000),
-    });
-    if (!tokenRes.ok) {
-      return sendResponse(502, { ok: false, stage, upstreamStatus: tokenRes.status, error: "臺南圖台 Token 端點無法連線" });
-    }
-    const tokenJson = await tokenRes.json();
-    const token = String(tokenJson?.token || "").trim();
-    if (token.length < 16) {
-      return sendResponse(502, { ok: false, stage, upstreamStatus: tokenRes.status, error: "臺南圖台未提供可用 Token" });
-    }
+  let lastErr = null;
+  let attempts = 0;
 
-    // 3. 空間框選查詢（不傳 resultRecordCount，避免 MapServer 回 Pagination is not supported）
-    stage = "query";
-    const envelope = JSON.stringify({
-      xmin,
-      ymin,
-      xmax,
-      ymax,
-      spatialReference: { wkid: 4326 },
-    });
-    const params = new URLSearchParams({
-      f: "json",
-      where: "1=1",
-      geometry: envelope,
-      geometryType: "esriGeometryEnvelope",
-      inSR: "4326",
-      spatialRel: "esriSpatialRelIntersects",
-      outFields: "*",
-      returnGeometry: "true",
-      outSR: "4326",
-      token,
-    });
-    const queryRes = await fetch(`${PARCEL_QUERY_URL}?${params.toString()}`, {
-      headers: {
+  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+    attempts = attempt;
+    let stage = "session";
+    try {
+      const session = await getSession(attempt > 1);
+      stage = "query";
+      const params = new URLSearchParams({
+        f: "json",
+        where: "1=1",
+        geometry: envelope,
+        geometryType: "esriGeometryEnvelope",
+        inSR: "4326",
+        spatialRel: "esriSpatialRelIntersects",
+        outFields: "*",
+        returnGeometry: "true",
+        outSR: "4326",
+        token: session.token,
+      });
+      const queryHeaders = {
         "User-Agent": "Mozilla/5.0",
         "Accept": "application/json",
         "Referer": LANDMAP_PAGE_URL,
-      },
-      signal: AbortSignal.timeout(12000),
-    });
-    if (!queryRes.ok) {
-      return sendResponse(502, { ok: false, stage, upstreamStatus: queryRes.status, error: "臺南地籍圖層 HTTP 失敗" });
-    }
-    const payload = await queryRes.json();
-    if (payload?.error) {
-      return sendResponse(502, {
-        ok: false,
-        stage,
-        upstreamStatus: Number(payload.error.code || 0),
-        error: String(payload.error.message || "MapServer 拒絕查詢"),
+      };
+      if (session.cookie) queryHeaders.Cookie = session.cookie;
+
+      const queryRes = await fetch(`${PARCEL_QUERY_URL}?${params.toString()}`, {
+        headers: queryHeaders,
+        signal: AbortSignal.timeout(12000),
       });
+      if (!queryRes.ok) {
+        const err = new Error("臺南地籍圖層 HTTP 失敗");
+        err.stage = stage;
+        err.upstreamStatus = queryRes.status;
+        throw err;
+      }
+      const payload = await queryRes.json();
+      if (payload?.error) {
+        const err = new Error(String(payload.error.message || "MapServer 拒絕查詢"));
+        err.stage = stage;
+        err.upstreamStatus = Number(payload.error.code || 0);
+        throw err;
+      }
+
+      const rawFeatures = Array.isArray(payload?.features) ? payload.features : [];
+      const features = rawFeatures
+        .map((f) => {
+          const geometry = esriGeometryToGeoJson(f?.geometry);
+          if (!geometry) return null;
+          return {
+            type: "Feature",
+            geometry,
+            properties: publicProperties(f?.attributes || {}),
+          };
+        })
+        .filter(Boolean);
+
+      const responseBody = {
+        ok: true,
+        count: features.length,
+        exceededTransferLimit: Boolean(payload?.exceededTransferLimit),
+        geojson: {
+          type: "FeatureCollection",
+          meta: { fieldAliases: FIELD_ALIASES },
+          features,
+        },
+      };
+      // 僅快取合理大小結果，避免 warm instance 記憶體過高
+      if (features.length > 0 && features.length <= 1200) {
+        writeBboxCache(cacheKey, responseBody);
+      }
+
+      return sendResponse(200, {
+        ...responseBody,
+        cached: false,
+        attempts,
+        elapsedMs: Date.now() - t0,
+      });
+    } catch (err) {
+      cachedSession = null;
+      lastErr = {
+        stage: err?.stage || stage,
+        upstreamStatus: err?.upstreamStatus || 0,
+        error: String(err?.message || "連線逾時或失敗"),
+      };
+      if (attempt < MAX_ATTEMPTS) {
+        await sleep(250 * attempt);
+      }
     }
-
-    const rawFeatures = Array.isArray(payload?.features) ? payload.features : [];
-    const features = rawFeatures
-      .map((f) => {
-        const geometry = esriGeometryToGeoJson(f?.geometry);
-        if (!geometry) return null;
-        return {
-          type: "Feature",
-          geometry,
-          properties: publicProperties(f?.attributes || {}),
-        };
-      })
-      .filter(Boolean);
-
-    return sendResponse(200, {
-      ok: true,
-      count: features.length,
-      elapsedMs: Date.now() - t0,
-      exceededTransferLimit: Boolean(payload?.exceededTransferLimit),
-      geojson: {
-        type: "FeatureCollection",
-        meta: { fieldAliases: FIELD_ALIASES },
-        features,
-      },
-    });
-  } catch (err) {
-    return sendResponse(502, {
-      ok: false,
-      stage,
-      elapsedMs: Date.now() - t0,
-      error: String(err?.message || "連線逾時或失敗"),
-    });
   }
+
+  return sendResponse(502, {
+    ok: false,
+    stage: lastErr?.stage || "query",
+    upstreamStatus: lastErr?.upstreamStatus || 0,
+    attempts,
+    elapsedMs: Date.now() - t0,
+    error: lastErr?.error || "連線逾時或失敗",
+  });
 }
