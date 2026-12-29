@@ -22,8 +22,28 @@ const EXCLUDE_MODEL_RE = /(embedding|imagen|veo|tts|audio|live|aqa|robotics|comp
 const STANDARD_MODEL_RE = /^gemini-(?:\d+(?:\.\d+)?-)?(?:flash|pro)/i;
 
 let discoveredCache = { models: null, expiresAt: 0 };
+let lastGoodModel = "";
+const modelCooldownUntil = new Map(); // model -> { until, status }
+
+const COOLDOWN_404_MS = 30 * 60 * 1000;
+const COOLDOWN_TRANSIENT_MS = 60 * 1000;
+const MAX_ATTEMPT_CANDIDATES = 10;
 
 const ipHits = new Map(); // ip -> number[]
+
+function getActiveCooldown(model, now = Date.now()) {
+  const entry = modelCooldownUntil.get(model);
+  if (!entry) return null;
+  if (entry.until <= now) {
+    modelCooldownUntil.delete(model);
+    return null;
+  }
+  return entry;
+}
+
+function setModelCooldown(model, status, durationMs) {
+  modelCooldownUntil.set(model, { until: Date.now() + durationMs, status });
+}
 
 function scoreModelId(id) {
   const lower = id.toLowerCase();
@@ -53,39 +73,80 @@ function scoreModelId(id) {
   return score;
 }
 
-function selectAttemptCandidates(rankedModels) {
-  const list = dedupeModels(rankedModels);
-  if (list.length <= 4) return list;
-
-  const preferred = String(process.env.GEMINI_MODEL || "").replace(/^models\//, "").trim();
-  const picked = [];
+function orderByGenerationBuckets(pool) {
+  const out = [];
   const add = (id) => {
-    if (id && !picked.includes(id) && picked.length < 4) picked.push(id);
+    if (id && pool.includes(id) && !out.includes(id)) out.push(id);
   };
-
-  if (preferred && list.includes(preferred)) {
-    add(preferred);
-  }
-
   const isLite = (id) => id.toLowerCase().includes("flash-lite");
   const isFlash = (id) => id.toLowerCase().includes("flash") && !isLite(id);
+  const isPro = (id) => id.toLowerCase().includes("pro");
 
-  let flashCount = picked.filter(isFlash).length;
+  // 1. 最高分 gemini-3.x-flash（非 lite）
+  add(pool.find((id) => /^gemini-3(?:\.\d+)?-flash$/i.test(id)));
+  // 2. gemini-3.5-flash（若非 #1）
+  add("gemini-3.5-flash");
+  // 3. 最高分 gemini-3.x-flash-lite
+  add(pool.find((id) => /^gemini-3(?:\.\d+)?-flash-lite$/i.test(id)));
+  // 4. gemini-3.1-flash-lite / preview
+  add("gemini-3.1-flash-lite");
+  add("gemini-3.1-flash-lite-preview");
+  // 5. gemini-3-flash-preview
+  add("gemini-3-flash-preview");
+  // 6. 2.5 世代（獨立配額與負載池）
+  add("gemini-2.5-flash");
+  add("gemini-2.5-flash-lite");
+  // 7. latest 別名
+  add("gemini-flash-latest");
+  add("gemini-flash-lite-latest");
+  // 8. 其餘 flash 模型
+  for (const id of pool) {
+    if (isFlash(id) || isLite(id)) add(id);
+  }
+  // 9. pro 備援
+  add("gemini-3.1-pro-preview");
+  add("gemini-2.5-pro");
+  add("gemini-pro-latest");
+  for (const id of pool) {
+    if (isPro(id)) add(id);
+  }
+  // 10. 其他未分類模型
+  for (const id of pool) add(id);
+  return out;
+}
+
+function selectAttemptCandidates(rankedModels) {
+  const list = dedupeModels(rankedModels);
+  const now = Date.now();
+  const preferred = String(process.env.GEMINI_MODEL || "").replace(/^models\//, "").trim();
+
+  const healthy = [];
+  const cooledNon404 = [];
   for (const id of list) {
-    if (flashCount >= 2) break;
-    if (isFlash(id) && !picked.includes(id)) {
-      add(id);
-      flashCount += 1;
-    }
+    const cd = getActiveCooldown(id, now);
+    if (!cd) healthy.push(id);
+    else if (cd.status !== 404) cooledNon404.push(id);
   }
 
-  if (!picked.some(isLite)) {
-    const topLite = list.find(isLite);
-    if (topLite) add(topLite);
+  const picked = [];
+  const add = (id) => {
+    if (id && !picked.includes(id) && picked.length < MAX_ATTEMPT_CANDIDATES) picked.push(id);
+  };
+
+  if (preferred) {
+    const prefCd = getActiveCooldown(preferred, now);
+    if (!prefCd || prefCd.status !== 404) add(preferred);
+  }
+  if (lastGoodModel && healthy.includes(lastGoodModel)) {
+    add(lastGoodModel);
   }
 
-  for (const id of list) {
-    if (picked.length >= 4) break;
+  for (const id of orderByGenerationBuckets(healthy)) {
+    if (picked.length >= MAX_ATTEMPT_CANDIDATES) break;
+    add(id);
+  }
+  for (const id of orderByGenerationBuckets(cooledNon404)) {
+    if (picked.length >= MAX_ATTEMPT_CANDIDATES) break;
     add(id);
   }
   return picked;
@@ -293,6 +354,7 @@ async function callGemini(apiKey, mimeType, cleanBase64) {
   let lastError = null;
   let triedModels = 0;
   let rateLimitedModels = 0;
+  let overloadedModels = 0;
 
   for (const model of candidates) {
     if (deadline - Date.now() < 4_000) break;
@@ -305,7 +367,7 @@ async function callGemini(apiKey, mimeType, cleanBase64) {
       const useThinkingConfig = modes[mi];
       const remaining = deadline - Date.now();
       if (remaining < 4_000) break;
-      const attemptTimeout = Math.min(24_000, Math.max(5_000, remaining));
+      const attemptTimeout = Math.min(16_000, Math.max(5_000, remaining));
       const a0 = Date.now();
 
       const body = {
@@ -349,6 +411,7 @@ async function callGemini(apiKey, mimeType, cleanBase64) {
 
         if (resp.status === 429) {
           rateLimitedModels += 1;
+          setModelCooldown(model, 429, COOLDOWN_TRANSIENT_MS);
           const reason = String(json?.error?.message || `模型 ${model} 額度已滿（HTTP 429）`).slice(0, 160);
           attemptsLog.push({ model, status: 429, ms, reason });
           lastError = new Error(reason);
@@ -356,7 +419,20 @@ async function callGemini(apiKey, mimeType, cleanBase64) {
           break;
         }
 
-        if ([400, 404, 500, 502, 503, 504].includes(resp.status)) {
+        if (resp.status === 503) {
+          overloadedModels += 1;
+          setModelCooldown(model, 503, COOLDOWN_TRANSIENT_MS);
+          const reason = String(json?.error?.message || `模型 ${model} 暫時尖峰擁塞（HTTP 503）`).slice(0, 160);
+          attemptsLog.push({ model, status: 503, ms, reason });
+          lastError = new Error(reason);
+          lastError.status = 503;
+          break;
+        }
+
+        if ([400, 404, 500, 502, 504].includes(resp.status)) {
+          if (resp.status === 404) {
+            setModelCooldown(model, 404, COOLDOWN_404_MS);
+          }
           const reason = String(json?.error?.message || `模型 ${model} 不可用（HTTP ${resp.status}）`).slice(0, 160);
           attemptsLog.push({ model, status: resp.status, ms, reason });
           lastError = new Error(reason);
@@ -381,6 +457,8 @@ async function callGemini(apiKey, mimeType, cleanBase64) {
           break;
         }
         const parsed = parseJsonObject(rawOutput);
+        lastGoodModel = model;
+        modelCooldownUntil.delete(model);
         attemptsLog.push({ model, status: resp.status, ms, reason: "ok" });
         return { model, parsed };
       } catch (err) {
@@ -403,6 +481,12 @@ async function callGemini(apiKey, mimeType, cleanBase64) {
   if (triedModels > 0 && rateLimitedModels === triedModels) {
     const err = new Error("免費 AI 辨識額度暫時已滿，請稍候再試");
     err.status = 429;
+    err.attempts = attemptsLog;
+    throw err;
+  }
+  if (triedModels > 0 && (overloadedModels + rateLimitedModels) === triedModels && overloadedModels > 0) {
+    const err = new Error("目前 Google AI 辨識服務尖峰擁塞，請稍候幾秒再重試");
+    err.status = 503;
     err.attempts = attemptsLog;
     throw err;
   }
@@ -443,6 +527,8 @@ export default async function handler(req, res) {
         ok: true,
         configured: true,
         models,
+        candidates: selectAttemptCandidates(models),
+        lastGoodModel,
         discovered,
       });
     }
@@ -513,7 +599,7 @@ export default async function handler(req, res) {
       elapsedMs: Date.now() - t0,
     });
   } catch (err) {
-    const status = err?.status === 429 ? 429 : 502;
+    const status = err?.status === 429 ? 429 : err?.status === 503 ? 503 : 502;
     const payload = {
       ok: false,
       error: String(err?.message || "AI 辨識服務暫時無法使用"),
