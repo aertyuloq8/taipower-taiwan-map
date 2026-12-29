@@ -1,0 +1,256 @@
+/**
+ * 地籍圖圖片 AI 辨識 API（方案 B：全體同仁免填 Key、由後端 Vercel 共用 1 組免費 GEMINI_API_KEY）
+ *
+ * GET  -> 健康檢查（僅回報是否已設定 GEMINI_API_KEY，絕不回傳金鑰）
+ * POST -> { imageBase64, mimeType } -> 呼叫 Gemini Vision 辨識縣市、行政區、地段、地號清單
+ */
+
+const ALLOWED_MIME_TYPES = new Set(["image/jpeg", "image/png", "image/webp"]);
+const MAX_BASE64_LEN = Math.ceil((4 * 1024 * 1024 * 4) / 3); // ~4MB raw image
+const MAX_PARCELS = 120;
+const RATE_LIMIT_PER_MIN = 15;
+const MODELS = ["gemini-2.5-flash", "gemini-2.0-flash"];
+
+const ipHits = new Map(); // ip -> number[]
+
+function checkRateLimit(ip) {
+  const now = Date.now();
+  const windowStart = now - 60_000;
+  const list = (ipHits.get(ip) || []).filter((t) => t > windowStart);
+  if (list.length >= RATE_LIMIT_PER_MIN) {
+    ipHits.set(ip, list);
+    return false;
+  }
+  list.push(now);
+  ipHits.set(ip, list);
+  if (ipHits.size > 500) {
+    for (const [k, v] of ipHits.entries()) {
+      if (!v.some((t) => t > windowStart)) ipHits.delete(k);
+    }
+  }
+  return true;
+}
+
+function normalizeParcelList(rawParcels) {
+  if (!Array.isArray(rawParcels)) return [];
+  const seen = new Set();
+  const valid = [];
+  for (const item of rawParcels) {
+    let s = String(item ?? "")
+      .normalize("NFKC")
+      .replace(/[－—–之]/g, "-")
+      .replace(/地號|號/g, "")
+      .replace(/\s+/g, "")
+      .trim();
+    if (/^\d{8}$/.test(s)) {
+      const p = String(Number(s.slice(0, 4)));
+      const c = Number(s.slice(4));
+      s = c ? `${p}-${c}` : p;
+    }
+    if (!/^\d{1,4}(?:-\d{1,4})?$/.test(s)) continue;
+    const parts = s.split("-");
+    const norm = parts.length === 2 && Number(parts[1]) > 0
+      ? `${Number(parts[0])}-${Number(parts[1])}`
+      : String(Number(parts[0]));
+    if (Number(parts[0]) <= 0 || seen.has(norm)) continue;
+    seen.add(norm);
+    valid.push(norm);
+    if (valid.length >= MAX_PARCELS) break;
+  }
+  valid.sort((a, b) => {
+    const [ap, ac = 0] = a.split("-").map(Number);
+    const [bp, bc = 0] = b.split("-").map(Number);
+    return ap !== bp ? ap - bp : ac - bc;
+  });
+  return valid;
+}
+
+async function readJsonBody(req) {
+  if (req.body && typeof req.body === "object") return req.body;
+  if (typeof req.body === "string") return JSON.parse(req.body);
+  const chunks = [];
+  let total = 0;
+  for await (const chunk of req) {
+    total += chunk.length;
+    if (total > MAX_BASE64_LEN + 65536) {
+      throw new Error("圖片檔案過大（上限 4 MB）");
+    }
+    chunks.push(chunk);
+  }
+  const text = Buffer.concat(chunks).toString("utf8");
+  return text ? JSON.parse(text) : {};
+}
+
+const OCR_PROMPT = `你是台灣地籍圖專業辨識助手。請仔細閱讀這張圖片（可能是國土測繪圖資服務雲截圖、LINE 圖片或紙本地籍／設計圖），萃取出行政區地段資訊與圖面上所有清晰可見的地號。
+
+請嚴格遵守以下規則：
+1. 優先從右側查詢面板、標題或圖例讀取：
+   - city：縣市名稱（例如 "臺南市"）
+   - town：鄉鎮市區名稱（例如 "新化區"）
+   - sectionName：地段名稱（例如 "新化段太子廟小段"）
+   - sectionCode：若有看到地段代碼（例如 "6700" 或 "DH6700-3"），取出純數字代碼如 "6700"
+2. parcels：列出圖面上清晰可見的地籍地號（字串陣列）：
+   - 支援母號（如 "1405"）與母子號（如 "1405-1"），將全形符號或「之」統一轉為半形 "-"。
+   - **務必忽略**以下非地號數字：
+     * NLSC 浮水印（如 "NLSC 202611"、"NLSC 2023"）
+     * 路名編號、縣道鄉道編號（如 "南119"、"19甲"、"314巷"）
+     * 比例尺（如 "20 m"）、等高線高程、座標
+     * 台電電桿編號（如 "化農22右10"、"尖山3右13"）
+     * 網頁 UI／瀏覽器分頁上的無關數字
+   - 若圖面有多個地段，請在 notes 簡短提醒（例如「右側結果顯示竹子腳段與新化段太子廟小段」）。
+3. 僅回傳 JSON，格式固定如下，不要加任何額外文字：
+{
+  "city": "",
+  "town": "",
+  "sectionName": "",
+  "sectionCode": "",
+  "parcels": [],
+  "notes": ""
+}`;
+
+async function callGemini(apiKey, mimeType, cleanBase64) {
+  let lastError = null;
+  for (const model of MODELS) {
+    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`;
+    const body = {
+      contents: [
+        {
+          parts: [
+            { text: OCR_PROMPT },
+            { inline_data: { mime_type: mimeType, data: cleanBase64 } },
+          ],
+        },
+      ],
+      generationConfig: {
+        temperature: 0.1,
+        responseMimeType: "application/json",
+      },
+    };
+    const resp = await fetch(endpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(25_000),
+    });
+    const text = await resp.text();
+    let json = null;
+    try { json = JSON.parse(text); } catch {}
+
+    if (resp.status === 404) {
+      lastError = new Error(`模型 ${model} 不可用`);
+      continue;
+    }
+    if (!resp.ok) {
+      const msg = json?.error?.message || `Gemini API 錯誤（HTTP ${resp.status}）`;
+      const err = new Error(msg);
+      err.status = resp.status;
+      throw err;
+    }
+
+    const rawOutput = json?.candidates?.[0]?.content?.parts?.[0]?.text || "";
+    if (!rawOutput) {
+      throw new Error("AI 未回傳可解析的辨識結果");
+    }
+    const cleaned = rawOutput.replace(/^```(?:json)?\s*/i, "").replace(/```$/i, "").trim();
+    const parsed = JSON.parse(cleaned);
+    return { model, parsed };
+  }
+  throw lastError || new Error("目前無可用的 Gemini 辨識模型");
+}
+
+export default async function handler(req, res) {
+  res.setHeader("Access-Control-Allow-Origin", "*");
+  res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type, Origin, Accept");
+  res.setHeader("Cache-Control", "no-store");
+
+  if (req.method === "OPTIONS") {
+    res.statusCode = 204;
+    res.end();
+    return;
+  }
+
+  const apiKey = String(process.env.GEMINI_API_KEY || "").trim();
+
+  const sendJson = (status, data) => {
+    res.statusCode = status;
+    res.setHeader("Content-Type", "application/json; charset=utf-8");
+    res.end(JSON.stringify(data));
+  };
+
+  if (req.method === "GET") {
+    return sendJson(200, {
+      ok: true,
+      configured: Boolean(apiKey),
+      models: MODELS,
+    });
+  }
+
+  if (req.method !== "POST") {
+    return sendJson(405, { ok: false, error: "僅支援 GET / POST" });
+  }
+
+  if (!apiKey) {
+    return sendJson(503, {
+      ok: false,
+      code: "API_KEY_NOT_CONFIGURED",
+      error: "尚未在 Vercel 設定 GEMINI_API_KEY 環境變數，請管理員先完成設定。",
+    });
+  }
+
+  const ip = String(req.headers["x-forwarded-for"] || req.socket?.remoteAddress || "unknown").split(",")[0].trim();
+  if (!checkRateLimit(ip)) {
+    return sendJson(429, {
+      ok: false,
+      code: "RATE_LIMITED",
+      error: "圖片辨識請求較頻繁，請稍候 1 分鐘再試。",
+    });
+  }
+
+  const t0 = Date.now();
+  try {
+    const body = await readJsonBody(req);
+    let imageBase64 = String(body?.imageBase64 || "").trim();
+    let mimeType = String(body?.mimeType || "image/jpeg").trim().toLowerCase();
+
+    const dataUrlMatch = imageBase64.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.*)$/s);
+    if (dataUrlMatch) {
+      mimeType = dataUrlMatch[1].toLowerCase();
+      imageBase64 = dataUrlMatch[2];
+    }
+    imageBase64 = imageBase64.replace(/\s+/g, "");
+
+    if (!imageBase64) {
+      return sendJson(400, { ok: false, error: "缺少圖片資料（imageBase64）" });
+    }
+    if (!ALLOWED_MIME_TYPES.has(mimeType)) {
+      return sendJson(400, { ok: false, error: "不支援的圖片格式（僅支援 JPG、PNG、WebP）" });
+    }
+    if (imageBase64.length > MAX_BASE64_LEN) {
+      return sendJson(413, { ok: false, error: "圖片檔案過大（上限 4 MB）" });
+    }
+
+    const { model, parsed } = await callGemini(apiKey, mimeType, imageBase64);
+    const parcels = normalizeParcelList(parsed?.parcels);
+
+    return sendJson(200, {
+      ok: true,
+      model,
+      city: String(parsed?.city || "").trim(),
+      town: String(parsed?.town || "").trim(),
+      sectionName: String(parsed?.sectionName || "").trim(),
+      sectionCode: String(parsed?.sectionCode || "").replace(/\D/g, "").slice(0, 8),
+      parcels,
+      count: parcels.length,
+      notes: String(parsed?.notes || "").trim(),
+      elapsedMs: Date.now() - t0,
+    });
+  } catch (err) {
+    const status = err?.status === 429 ? 429 : 502;
+    return sendJson(status, {
+      ok: false,
+      error: String(err?.message || "AI 辨識服務暫時無法使用"),
+      elapsedMs: Date.now() - t0,
+    });
+  }
+}
