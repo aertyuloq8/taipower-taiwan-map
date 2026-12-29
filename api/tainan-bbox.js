@@ -52,7 +52,7 @@ async function fetchFreshSession() {
       "User-Agent": "Mozilla/5.0",
       "Accept": "text/html,application/xhtml+xml",
     },
-    signal: AbortSignal.timeout(8000),
+    signal: AbortSignal.timeout(5000),
   });
   if (!landingRes.ok) {
     const err = new Error("臺南圖台首頁無法連線");
@@ -70,7 +70,7 @@ async function fetchFreshSession() {
   if (cookie) tokenHeaders.Cookie = cookie;
   const tokenRes = await fetch(`${TOKEN_URL}?t=${Date.now()}`, {
     headers: tokenHeaders,
-    signal: AbortSignal.timeout(8000),
+    signal: AbortSignal.timeout(5000),
   });
   if (!tokenRes.ok) {
     const err = new Error("臺南圖台 Token 端點無法連線");
@@ -290,6 +290,7 @@ export default async function handler(req, res) {
   let attempts = 0;
 
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+    if (attempt > 1 && (Date.now() - t0) > 9000) break;
     attempts = attempt;
     let stage = "session";
     try {
@@ -316,7 +317,7 @@ export default async function handler(req, res) {
 
       const queryRes = await fetch(`${PARCEL_QUERY_URL}?${params.toString()}`, {
         headers: queryHeaders,
-        signal: AbortSignal.timeout(12000),
+        signal: AbortSignal.timeout(8000),
       });
       if (!queryRes.ok) {
         const err = new Error("臺南地籍圖層 HTTP 失敗");
@@ -373,8 +374,10 @@ export default async function handler(req, res) {
         upstreamStatus: err?.upstreamStatus || 0,
         error: String(err?.message || "連線逾時或失敗"),
       };
-      if (attempt < MAX_ATTEMPTS) {
+      if (attempt < MAX_ATTEMPTS && (Date.now() - t0) <= 9000) {
         await sleep(250 * attempt);
+      } else {
+        break;
       }
     }
   }
