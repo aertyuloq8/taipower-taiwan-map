@@ -25,6 +25,7 @@ let discoveredCache = { models: null, expiresAt: 0 };
 let lastGoodModel = "";
 const modelCooldownUntil = new Map(); // model -> { until, status }
 
+const PROMPT_VERSION = "v2";
 const COOLDOWN_404_MS = 30 * 60 * 1000;
 const COOLDOWN_TRANSIENT_MS = 60 * 1000;
 const MAX_ATTEMPT_CANDIDATES = 10;
@@ -269,15 +270,30 @@ function checkRateLimit(ip) {
   return true;
 }
 
+function normalizeSectionCode(raw) {
+  const s = String(raw ?? "").normalize("NFKC").trim();
+  if (!s) return "";
+  const officeMatch = s.match(/[A-Z]{2}(\d{4})(?:-\d+)?/i);
+  if (officeMatch) return officeMatch[1];
+  const digits = s.replace(/-\d+\s*$/, "").replace(/\D/g, "");
+  if (digits.length >= 1 && digits.length <= 4) {
+    return digits.padStart(4, "0");
+  }
+  return "";
+}
+
 function normalizeParcelList(rawParcels) {
   if (!Array.isArray(rawParcels)) return [];
   const seen = new Set();
   const valid = [];
   for (const item of rawParcels) {
-    let s = String(item ?? "")
-      .normalize("NFKC")
+    const rawStr = String(item ?? "").normalize("NFKC").trim();
+    if (!rawStr) continue;
+    // 攔截帶「號」卻未含「地號」的建物門牌（例如黑字門牌）
+    if (/號/.test(rawStr) && !/地號/.test(rawStr)) continue;
+    let s = rawStr
       .replace(/[－—–之]/g, "-")
-      .replace(/地號|號/g, "")
+      .replace(/地號/g, "")
       .replace(/\s+/g, "")
       .trim();
     if (/^\d{8}$/.test(s)) {
@@ -319,24 +335,34 @@ async function readJsonBody(req) {
   return text ? JSON.parse(text) : {};
 }
 
-const OCR_PROMPT = `你是台灣地籍圖專業辨識助手。請仔細閱讀這張圖片（可能是國土測繪圖資服務雲截圖、LINE 圖片或紙本地籍／設計圖），萃取出行政區地段資訊與圖面上所有清晰可見的地號。
+const OCR_PROMPT = `你是台灣地籍圖專業辨識助手。請只根據「這張圖片裡肉眼明確看得到的文字與數字」萃取資訊，絕不可猜測、推論或編造圖中未出現的內容。
 
 請嚴格遵守以下規則：
-1. 優先從右側查詢面板、標題或圖例讀取：
-   - city：縣市名稱（例如 "臺南市"）
-   - town：鄉鎮市區名稱（例如 "新化區"）
-   - sectionName：地段名稱（例如 "新化段太子廟小段"）
-   - sectionCode：若有看到地段代碼（例如 "6700" 或 "DH6700-3"），取出純數字代碼如 "6700"
-2. parcels：列出圖面上清晰可見的地籍地號（字串陣列）：
-   - 支援母號（如 "1405"）與母子號（如 "1405-1"），將全形符號或「之」統一轉為半形 "-"。
-   - **務必忽略**以下非地號數字：
-     * NLSC 浮水印（如 "NLSC 202611"、"NLSC 2023"）
-     * 路名編號、縣道鄉道編號（如 "南119"、"19甲"、"314巷"）
-     * 比例尺（如 "20 m"）、等高線高程、座標
-     * 台電電桿編號（如 "化農22右10"、"尖山3右13"）
-     * 網頁 UI／瀏覽器分頁上的無關數字
-   - 若圖面有多個地段，請在 notes 簡短提醒（例如「右側結果顯示竹子腳段與新化段太子廟小段」）。
-3. 僅回傳 JSON，格式固定如下，不要加任何額外文字：
+1. 行政區與地段欄位（city / town / sectionName / sectionCode）：
+   - 只有當圖中文字明確出現時才能填入（例如：右側「定位查詢」面板、「查詢結果」彈窗內的「行政區:...」與「(XX0000-0)...段 ...地號」、圖面上的「XX區XX里」標示、或紙本地籍圖標題）。
+   - **若圖中沒有明確印出該欄位文字，必須回傳空字串 ""，嚴禁自行猜測、沿用常識或填寫不存在的縣市／區名／地段／代碼！**
+   - town：只保留鄉鎮市區名稱（以「區／鎮／鄉／市」結尾），絕對不要包含村名或里名。
+   - sectionName：完整地段名稱（若圖中無明確地段文字則必須為 ""）。
+   - sectionCode：若圖中出現括號內的事務所與地段代碼（例如「(XX0000-0)」），請只取中間的 4 碼純數字（例如「0000」）；若無明確代碼則必須為 ""。
+
+2. parcels（地籍地號陣列）：
+   - **只萃取下列兩類真正地號**：
+     (a) 電子地圖地籍線內以**洋紅色／粉紅色／紫色**印製的**獨立純數字**或連字號母子號（不含「號」字，例如 "NNN"、"NNN-M"）；
+     (b) 「查詢結果」彈窗、查詢清單或紙本地籍圖中明確標示為「NNN地號」（必須同時出現「地號」二字）的號碼。
+   - 將全形數字／符號或地號中的「之」統一轉為半形 "-"。
+   - **嚴格忽略下列所有非地號文字**：
+     * **所有黑色字體且帶有「號」或「號之X」的建物門牌號碼**（非常關鍵！這類文字是門牌，不是地號，即使有「之」也絕對不可放入 parcels！）
+     * 路名、段、巷、弄編號與縣道／省道編號
+     * 圖面年份浮水印（如 "NLSC" 後方的年月數字）
+     * 比例尺、等高線高程、經緯度與 TWD97 坐標數字
+     * 電桿或電力設備編號
+     * 瀏覽器分頁、網址列或系統 UI 上的任何無關數字
+   - **嚴禁自行補齊或推估未清楚看到的連續地號**，只列出畫面中確實可辨識的號碼。
+
+3. notes：
+   - 若圖中沒有明確印出行政區或地段文字，或右側結果同時出現多個地段，請簡短說明；若無特別事項則留空字串 ""。
+
+4. 僅回傳 JSON，格式固定如下，不要加任何額外文字：
 {
   "city": "",
   "town": "",
@@ -526,6 +552,7 @@ export default async function handler(req, res) {
       return sendJson(200, {
         ok: true,
         configured: true,
+        promptVersion: PROMPT_VERSION,
         models,
         candidates: selectAttemptCandidates(models),
         lastGoodModel,
@@ -535,6 +562,7 @@ export default async function handler(req, res) {
     return sendJson(200, {
       ok: true,
       configured: Boolean(apiKey),
+      promptVersion: PROMPT_VERSION,
       models: discoveredCache.models || FALLBACK_MODELS,
     });
   }
@@ -592,7 +620,7 @@ export default async function handler(req, res) {
       city: String(parsed?.city || "").trim(),
       town: String(parsed?.town || "").trim(),
       sectionName: String(parsed?.sectionName || "").trim(),
-      sectionCode: String(parsed?.sectionCode || "").replace(/\D/g, "").slice(0, 8),
+      sectionCode: normalizeSectionCode(parsed?.sectionCode),
       parcels,
       count: parcels.length,
       notes: String(parsed?.notes || "").trim(),
