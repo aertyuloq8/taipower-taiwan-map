@@ -9,9 +9,130 @@ const ALLOWED_MIME_TYPES = new Set(["image/jpeg", "image/png", "image/webp"]);
 const MAX_BASE64_LEN = Math.ceil((4 * 1024 * 1024 * 4) / 3); // ~4MB raw image
 const MAX_PARCELS = 120;
 const RATE_LIMIT_PER_MIN = 15;
-const MODELS = ["gemini-2.5-flash", "gemini-2.0-flash"];
+const FALLBACK_MODELS = [
+  "gemini-3.5-flash",
+  "gemini-3.5-flash-lite",
+  "gemini-3-flash-preview",
+  "gemini-2.5-flash",
+  "gemini-2.5-flash-lite",
+  "gemini-flash-latest",
+];
+const DISCOVERY_TTL_MS = 30 * 60 * 1000;
+const EXCLUDE_MODEL_RE = /(embedding|imagen|veo|tts|audio|live|aqa|robotics|computer-use|deep-research|nano|image-generation|image-preview|-image\b|customtools|learnlm)/i;
+
+let discoveredCache = { models: null, expiresAt: 0 };
 
 const ipHits = new Map(); // ip -> number[]
+
+function scoreModelId(id) {
+  const lower = id.toLowerCase();
+  const verMatch = lower.match(/^gemini-(\d+)(?:\.(\d+))?-/);
+  const major = verMatch ? Number(verMatch[1]) : 0;
+  const minor = verMatch && verMatch[2] ? Number(verMatch[2]) : 0;
+  let score = major * 1000 + minor * 100;
+
+  if (lower.includes("-flash-lite")) {
+    score += 35;
+  } else if (lower.includes("-flash")) {
+    score += 50;
+  } else if (lower.includes("-pro")) {
+    score += 20;
+  } else if (lower === "gemini-flash-latest") {
+    score += 15;
+  }
+
+  if (lower.includes("-preview") || lower.includes("-exp")) {
+    score -= 8;
+  }
+  if (/-\d{2}-\d{4}$|-\d{3}$/.test(lower)) {
+    score -= 4;
+  }
+  return score;
+}
+
+function dedupeModels(list) {
+  const seen = new Set();
+  const out = [];
+  for (const raw of list) {
+    const id = String(raw || "").replace(/^models\//, "").trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    out.push(id);
+  }
+  return out;
+}
+
+async function discoverModels(apiKey, forceRefresh = false) {
+  const preferred = String(process.env.GEMINI_MODEL || "").trim();
+  const now = Date.now();
+  if (!forceRefresh && discoveredCache.models && discoveredCache.expiresAt > now) {
+    return dedupeModels([preferred, ...discoveredCache.models]);
+  }
+
+  try {
+    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models?pageSize=100&key=${encodeURIComponent(apiKey)}`;
+    const resp = await fetch(endpoint, {
+      method: "GET",
+      signal: AbortSignal.timeout(8_000),
+    });
+    if (!resp.ok) {
+      throw new Error(`HTTP ${resp.status}`);
+    }
+    const json = await resp.json();
+    const rawModels = Array.isArray(json?.models) ? json.models : [];
+    const candidates = rawModels
+      .filter((m) => {
+        const methods = Array.isArray(m?.supportedGenerationMethods) ? m.supportedGenerationMethods : [];
+        if (!methods.includes("generateContent")) return false;
+        const id = String(m?.name || "").replace(/^models\//, "").trim();
+        if (!id.startsWith("gemini-")) return false;
+        if (EXCLUDE_MODEL_RE.test(id)) return false;
+        return true;
+      })
+      .map((m) => String(m.name || "").replace(/^models\//, "").trim());
+
+    const ranked = dedupeModels(candidates).sort((a, b) => scoreModelId(b) - scoreModelId(a));
+    if (ranked.length > 0) {
+      discoveredCache = { models: ranked, expiresAt: now + DISCOVERY_TTL_MS };
+      return dedupeModels([preferred, ...ranked]);
+    }
+  } catch {
+    // 失敗時回退至內建清單
+  }
+
+  return dedupeModels([preferred, ...(discoveredCache.models || FALLBACK_MODELS)]);
+}
+
+function extractResponseText(json) {
+  const parts = json?.candidates?.[0]?.content?.parts;
+  if (!Array.isArray(parts)) return "";
+  const nonThought = parts
+    .filter((p) => !p?.thought && typeof p?.text === "string" && p.text.trim())
+    .map((p) => p.text);
+  if (nonThought.length > 0) return nonThought.join("\n").trim();
+  return parts
+    .filter((p) => typeof p?.text === "string" && p.text.trim())
+    .map((p) => p.text)
+    .join("\n")
+    .trim();
+}
+
+function parseJsonObject(rawOutput) {
+  const cleaned = String(rawOutput || "")
+    .replace(/^```(?:json)?\s*/i, "")
+    .replace(/```$/i, "")
+    .trim();
+  try {
+    return JSON.parse(cleaned);
+  } catch {
+    const start = cleaned.indexOf("{");
+    const end = cleaned.lastIndexOf("}");
+    if (start !== -1 && end > start) {
+      return JSON.parse(cleaned.slice(start, end + 1));
+    }
+    throw new Error("AI 回傳格式無法解析為 JSON");
+  }
+}
 
 function checkRateLimit(ip) {
   const now = Date.now();
@@ -109,8 +230,13 @@ const OCR_PROMPT = `你是台灣地籍圖專業辨識助手。請仔細閱讀這
 }`;
 
 async function callGemini(apiKey, mimeType, cleanBase64) {
+  const candidates = (await discoverModels(apiKey)).slice(0, 6);
   let lastError = null;
-  for (const model of MODELS) {
+  let attempts = 0;
+  let rateLimitedCount = 0;
+
+  for (const model of candidates) {
+    attempts += 1;
     const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`;
     const body = {
       contents: [
@@ -126,34 +252,65 @@ async function callGemini(apiKey, mimeType, cleanBase64) {
         responseMimeType: "application/json",
       },
     };
-    const resp = await fetch(endpoint, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(25_000),
-    });
-    const text = await resp.text();
-    let json = null;
-    try { json = JSON.parse(text); } catch {}
 
-    if (resp.status === 404) {
-      lastError = new Error(`模型 ${model} 不可用`);
-      continue;
-    }
-    if (!resp.ok) {
-      const msg = json?.error?.message || `Gemini API 錯誤（HTTP ${resp.status}）`;
-      const err = new Error(msg);
-      err.status = resp.status;
-      throw err;
-    }
+    try {
+      const resp = await fetch(endpoint, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(20_000),
+      });
+      const text = await resp.text();
+      let json = null;
+      try { json = JSON.parse(text); } catch {}
 
-    const rawOutput = json?.candidates?.[0]?.content?.parts?.[0]?.text || "";
-    if (!rawOutput) {
-      throw new Error("AI 未回傳可解析的辨識結果");
+      if (resp.status === 401 || resp.status === 403) {
+        const err = new Error("GEMINI_API_KEY 無效或無權限，請確認 Vercel 環境變數設定");
+        err.status = resp.status;
+        throw err;
+      }
+
+      if (resp.status === 429) {
+        rateLimitedCount += 1;
+        lastError = new Error(json?.error?.message || `模型 ${model} 額度已滿（HTTP 429）`);
+        lastError.status = 429;
+        continue;
+      }
+
+      if ([400, 404, 500, 502, 503, 504].includes(resp.status)) {
+        lastError = new Error(json?.error?.message || `模型 ${model} 不可用（HTTP ${resp.status}）`);
+        lastError.status = resp.status;
+        continue;
+      }
+
+      if (!resp.ok) {
+        const msg = json?.error?.message || `Gemini API 錯誤（HTTP ${resp.status}）`;
+        const err = new Error(msg);
+        err.status = resp.status;
+        throw err;
+      }
+
+      const rawOutput = extractResponseText(json);
+      if (!rawOutput) {
+        lastError = new Error(`模型 ${model} 未回傳可解析的辨識結果`);
+        continue;
+      }
+      const parsed = parseJsonObject(rawOutput);
+      return { model, parsed };
+    } catch (err) {
+      if (err?.status === 401 || err?.status === 403) throw err;
+      if (err?.name === "TimeoutError" || err?.name === "AbortError" || err?.name === "TypeError") {
+        lastError = new Error(`模型 ${model} 連線逾時或失敗`);
+        continue;
+      }
+      lastError = err;
     }
-    const cleaned = rawOutput.replace(/^```(?:json)?\s*/i, "").replace(/```$/i, "").trim();
-    const parsed = JSON.parse(cleaned);
-    return { model, parsed };
+  }
+
+  if (attempts > 0 && rateLimitedCount === attempts) {
+    const err = new Error("免費 AI 辨識額度暫時已滿，請稍候再試");
+    err.status = 429;
+    throw err;
   }
   throw lastError || new Error("目前無可用的 Gemini 辨識模型");
 }
@@ -179,10 +336,24 @@ export default async function handler(req, res) {
   };
 
   if (req.method === "GET") {
+    let probe = false;
+    try {
+      probe = new URL(req.url || "/", "http://localhost").searchParams.get("probe") === "1";
+    } catch {}
+    if (probe && apiKey) {
+      const models = await discoverModels(apiKey, true);
+      const discovered = Boolean(discoveredCache.models && discoveredCache.models.length > 0);
+      return sendJson(200, {
+        ok: true,
+        configured: true,
+        models,
+        discovered,
+      });
+    }
     return sendJson(200, {
       ok: true,
       configured: Boolean(apiKey),
-      models: MODELS,
+      models: discoveredCache.models || FALLBACK_MODELS,
     });
   }
 
