@@ -18,7 +18,8 @@ const FALLBACK_MODELS = [
   "gemini-flash-latest",
 ];
 const DISCOVERY_TTL_MS = 30 * 60 * 1000;
-const EXCLUDE_MODEL_RE = /(embedding|imagen|veo|tts|audio|live|aqa|robotics|computer-use|deep-research|nano|image-generation|image-preview|-image\b|customtools|learnlm)/i;
+const EXCLUDE_MODEL_RE = /(embedding|imagen|veo|tts|audio|live|aqa|robotics|computer-use|deep-research|nano|image-generation|image-preview|-image\b|customtools|learnlm|transcribe|omni)/i;
+const STANDARD_MODEL_RE = /^gemini-(?:\d+(?:\.\d+)?-)?(?:flash|pro)/i;
 
 let discoveredCache = { models: null, expiresAt: 0 };
 
@@ -29,16 +30,18 @@ function scoreModelId(id) {
   const verMatch = lower.match(/^gemini-(\d+)(?:\.(\d+))?-/);
   const major = verMatch ? Number(verMatch[1]) : 0;
   const minor = verMatch && verMatch[2] ? Number(verMatch[2]) : 0;
-  let score = major * 1000 + minor * 100;
+  let score = 0;
 
-  if (lower.includes("-flash-lite")) {
-    score += 35;
+  if (lower === "gemini-flash-latest") {
+    score = 9600;
+  } else if (lower === "gemini-flash-lite-latest") {
+    score = 8600;
+  } else if (lower.includes("-flash-lite")) {
+    score = 9000 + major * 100 + minor * 10;
   } else if (lower.includes("-flash")) {
-    score += 50;
-  } else if (lower.includes("-pro")) {
-    score += 20;
-  } else if (lower === "gemini-flash-latest") {
-    score += 15;
+    score = 10000 + major * 100 + minor * 10;
+  } else if (lower.includes("-pro") || lower === "gemini-pro-latest") {
+    score = 5000 + major * 100 + minor * 10;
   }
 
   if (lower.includes("-preview") || lower.includes("-exp")) {
@@ -48,6 +51,59 @@ function scoreModelId(id) {
     score -= 4;
   }
   return score;
+}
+
+function selectAttemptCandidates(rankedModels) {
+  const list = dedupeModels(rankedModels);
+  if (list.length <= 4) return list;
+
+  const preferred = String(process.env.GEMINI_MODEL || "").replace(/^models\//, "").trim();
+  const picked = [];
+  const add = (id) => {
+    if (id && !picked.includes(id) && picked.length < 4) picked.push(id);
+  };
+
+  if (preferred && list.includes(preferred)) {
+    add(preferred);
+  }
+
+  const isLite = (id) => id.toLowerCase().includes("flash-lite");
+  const isFlash = (id) => id.toLowerCase().includes("flash") && !isLite(id);
+
+  let flashCount = picked.filter(isFlash).length;
+  for (const id of list) {
+    if (flashCount >= 2) break;
+    if (isFlash(id) && !picked.includes(id)) {
+      add(id);
+      flashCount += 1;
+    }
+  }
+
+  if (!picked.some(isLite)) {
+    const topLite = list.find(isLite);
+    if (topLite) add(topLite);
+  }
+
+  for (const id of list) {
+    if (picked.length >= 4) break;
+    add(id);
+  }
+  return picked;
+}
+
+function buildGenerationConfig(model, useThinkingConfig = true) {
+  const cfg = {
+    temperature: 0.1,
+    responseMimeType: "application/json",
+  };
+  if (useThinkingConfig) {
+    if (/^gemini-3/i.test(model)) {
+      cfg.thinkingConfig = { thinkingLevel: "low" };
+    } else if (/^gemini-2\.5/i.test(model)) {
+      cfg.thinkingConfig = { thinkingBudget: 0 };
+    }
+  }
+  return cfg;
 }
 
 function dedupeModels(list) {
@@ -85,7 +141,7 @@ async function discoverModels(apiKey, forceRefresh = false) {
         const methods = Array.isArray(m?.supportedGenerationMethods) ? m.supportedGenerationMethods : [];
         if (!methods.includes("generateContent")) return false;
         const id = String(m?.name || "").replace(/^models\//, "").trim();
-        if (!id.startsWith("gemini-")) return false;
+        if (!STANDARD_MODEL_RE.test(id)) return false;
         if (EXCLUDE_MODEL_RE.test(id)) return false;
         return true;
       })
@@ -230,89 +286,129 @@ const OCR_PROMPT = `你是台灣地籍圖專業辨識助手。請仔細閱讀這
 }`;
 
 async function callGemini(apiKey, mimeType, cleanBase64) {
-  const candidates = (await discoverModels(apiKey)).slice(0, 6);
+  const ranked = await discoverModels(apiKey);
+  const candidates = selectAttemptCandidates(ranked);
+  const deadline = Date.now() + 48_000;
+  const attemptsLog = [];
   let lastError = null;
-  let attempts = 0;
-  let rateLimitedCount = 0;
+  let triedModels = 0;
+  let rateLimitedModels = 0;
 
   for (const model of candidates) {
-    attempts += 1;
+    if (deadline - Date.now() < 4_000) break;
+    triedModels += 1;
     const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`;
-    const body = {
-      contents: [
-        {
-          parts: [
-            { text: OCR_PROMPT },
-            { inline_data: { mime_type: mimeType, data: cleanBase64 } },
-          ],
-        },
-      ],
-      generationConfig: {
-        temperature: 0.1,
-        responseMimeType: "application/json",
-      },
-    };
+    const hasThinkingOpt = /^gemini-(?:3|2\.5)/i.test(model);
+    const modes = hasThinkingOpt ? [true, false] : [false];
 
-    try {
-      const resp = await fetch(endpoint, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
-        signal: AbortSignal.timeout(20_000),
-      });
-      const text = await resp.text();
-      let json = null;
-      try { json = JSON.parse(text); } catch {}
+    for (let mi = 0; mi < modes.length; mi += 1) {
+      const useThinkingConfig = modes[mi];
+      const remaining = deadline - Date.now();
+      if (remaining < 4_000) break;
+      const attemptTimeout = Math.min(24_000, Math.max(5_000, remaining));
+      const a0 = Date.now();
 
-      if (resp.status === 401 || resp.status === 403) {
-        const err = new Error("GEMINI_API_KEY 無效或無權限，請確認 Vercel 環境變數設定");
-        err.status = resp.status;
-        throw err;
-      }
+      const body = {
+        contents: [
+          {
+            parts: [
+              { text: OCR_PROMPT },
+              { inline_data: { mime_type: mimeType, data: cleanBase64 } },
+            ],
+          },
+        ],
+        generationConfig: buildGenerationConfig(model, useThinkingConfig),
+      };
 
-      if (resp.status === 429) {
-        rateLimitedCount += 1;
-        lastError = new Error(json?.error?.message || `模型 ${model} 額度已滿（HTTP 429）`);
-        lastError.status = 429;
-        continue;
-      }
+      try {
+        const resp = await fetch(endpoint, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+          signal: AbortSignal.timeout(attemptTimeout),
+        });
+        const text = await resp.text();
+        let json = null;
+        try { json = JSON.parse(text); } catch {}
+        const ms = Date.now() - a0;
 
-      if ([400, 404, 500, 502, 503, 504].includes(resp.status)) {
-        lastError = new Error(json?.error?.message || `模型 ${model} 不可用（HTTP ${resp.status}）`);
-        lastError.status = resp.status;
-        continue;
-      }
+        if (resp.status === 401 || resp.status === 403) {
+          const reason = "GEMINI_API_KEY 無效或無權限，請確認 Vercel 環境變數設定";
+          attemptsLog.push({ model, status: resp.status, ms, reason });
+          const err = new Error(reason);
+          err.status = resp.status;
+          err.attempts = attemptsLog;
+          throw err;
+        }
 
-      if (!resp.ok) {
-        const msg = json?.error?.message || `Gemini API 錯誤（HTTP ${resp.status}）`;
-        const err = new Error(msg);
-        err.status = resp.status;
-        throw err;
-      }
+        if (resp.status === 400 && useThinkingConfig && mi === 0) {
+          const reason = String(json?.error?.message || "HTTP 400 (retry without thinkingConfig)").slice(0, 160);
+          attemptsLog.push({ model, status: 400, ms, reason: `no-thinking retry: ${reason}` });
+          continue;
+        }
 
-      const rawOutput = extractResponseText(json);
-      if (!rawOutput) {
-        lastError = new Error(`模型 ${model} 未回傳可解析的辨識結果`);
-        continue;
+        if (resp.status === 429) {
+          rateLimitedModels += 1;
+          const reason = String(json?.error?.message || `模型 ${model} 額度已滿（HTTP 429）`).slice(0, 160);
+          attemptsLog.push({ model, status: 429, ms, reason });
+          lastError = new Error(reason);
+          lastError.status = 429;
+          break;
+        }
+
+        if ([400, 404, 500, 502, 503, 504].includes(resp.status)) {
+          const reason = String(json?.error?.message || `模型 ${model} 不可用（HTTP ${resp.status}）`).slice(0, 160);
+          attemptsLog.push({ model, status: resp.status, ms, reason });
+          lastError = new Error(reason);
+          lastError.status = resp.status;
+          break;
+        }
+
+        if (!resp.ok) {
+          const reason = String(json?.error?.message || `Gemini API 錯誤（HTTP ${resp.status}）`).slice(0, 160);
+          attemptsLog.push({ model, status: resp.status, ms, reason });
+          const err = new Error(reason);
+          err.status = resp.status;
+          err.attempts = attemptsLog;
+          throw err;
+        }
+
+        const rawOutput = extractResponseText(json);
+        if (!rawOutput) {
+          const reason = `模型 ${model} 未回傳可解析的辨識結果`;
+          attemptsLog.push({ model, status: resp.status, ms, reason });
+          lastError = new Error(reason);
+          break;
+        }
+        const parsed = parseJsonObject(rawOutput);
+        attemptsLog.push({ model, status: resp.status, ms, reason: "ok" });
+        return { model, parsed };
+      } catch (err) {
+        if (err?.status === 401 || err?.status === 403) throw err;
+        const ms = Date.now() - a0;
+        if (err?.name === "TimeoutError" || err?.name === "AbortError" || err?.name === "TypeError") {
+          const reason = `連線逾時或失敗（${err?.name || "error"}）`;
+          attemptsLog.push({ model, status: "timeout", ms, reason });
+          lastError = new Error(`模型 ${model} ${reason}`);
+          break;
+        }
+        const reason = String(err?.message || "未知錯誤").slice(0, 160);
+        attemptsLog.push({ model, status: err?.status || "error", ms, reason });
+        lastError = err;
+        break;
       }
-      const parsed = parseJsonObject(rawOutput);
-      return { model, parsed };
-    } catch (err) {
-      if (err?.status === 401 || err?.status === 403) throw err;
-      if (err?.name === "TimeoutError" || err?.name === "AbortError" || err?.name === "TypeError") {
-        lastError = new Error(`模型 ${model} 連線逾時或失敗`);
-        continue;
-      }
-      lastError = err;
     }
   }
 
-  if (attempts > 0 && rateLimitedCount === attempts) {
+  if (triedModels > 0 && rateLimitedModels === triedModels) {
     const err = new Error("免費 AI 辨識額度暫時已滿，請稍候再試");
     err.status = 429;
+    err.attempts = attemptsLog;
     throw err;
   }
-  throw lastError || new Error("目前無可用的 Gemini 辨識模型");
+  const finalErr = lastError || new Error("目前無可用的 Gemini 辨識模型");
+  finalErr.attempts = attemptsLog;
+  throw finalErr;
 }
 
 export default async function handler(req, res) {
@@ -418,10 +514,14 @@ export default async function handler(req, res) {
     });
   } catch (err) {
     const status = err?.status === 429 ? 429 : 502;
-    return sendJson(status, {
+    const payload = {
       ok: false,
       error: String(err?.message || "AI 辨識服務暫時無法使用"),
       elapsedMs: Date.now() - t0,
-    });
+    };
+    if (Array.isArray(err?.attempts) && err.attempts.length > 0) {
+      payload.attempts = err.attempts;
+    }
+    return sendJson(status, payload);
   }
 }
