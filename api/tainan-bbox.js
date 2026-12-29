@@ -24,6 +24,18 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function friendlyUpstreamError(err) {
+  const msg = String(err?.message || "");
+  if (err?.name === "TimeoutError" || err?.name === "AbortError" || /timeout|aborted/i.test(msg)) {
+    return "臺南地政圖台連線逾時（目前可能正在維護中），單筆查詢將自動備援改用全臺地籍。";
+  }
+  if (err?.name === "TypeError" || /fetch failed|ECONNREFUSED|ENOTFOUND|ECONNRESET|ETIMEDOUT|socket/i.test(msg)) {
+    return "臺南地政圖台暫時無法連線（目前可能正在維護中）。";
+  }
+  if (/[\u4e00-\u9fff]/.test(msg)) return msg;
+  return "臺南地政圖台暫時無法回應，請稍後再試。";
+}
+
 function getBboxCacheKey(xmin, ymin, xmax, ymax) {
   return [xmin, ymin, xmax, ymax].map((n) => n.toFixed(4)).join(",");
 }
@@ -372,7 +384,7 @@ export default async function handler(req, res) {
       lastErr = {
         stage: err?.stage || stage,
         upstreamStatus: err?.upstreamStatus || 0,
-        error: String(err?.message || "連線逾時或失敗"),
+        error: friendlyUpstreamError(err),
       };
       if (attempt < MAX_ATTEMPTS && (Date.now() - t0) <= 9000) {
         await sleep(250 * attempt);
