@@ -1,7 +1,7 @@
 {
   "source": "嘉義市開放資料 (Dataset 33305)",
-  "totalRows": 10994,
-  "converted": 10994,
+  "totalRows": 11007,
+  "converted": 11007,
   "bounds": [
     [
       23.437818,
@@ -15,12 +15,12 @@
   "areas": [
     {
       "name": "東區",
-      "count": 6091
+      "count": 6099
     },
     {
       "name": "西區",
-      "count": 4903
+      "count": 4908
     }
   ],
-  "pointsHash": "嘉義市_10994"
+  "pointsHash": "嘉義市_11007"
 }

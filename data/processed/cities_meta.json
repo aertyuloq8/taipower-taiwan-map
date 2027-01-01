@@ -1,7 +1,7 @@
 [
   {
     "city": "臺北市",
-    "count": 28734,
+    "count": 28708,
     "file": "processed/cities/臺北市.json",
     "bounds": [
       [
@@ -16,7 +16,7 @@
   },
   {
     "city": "新北市",
-    "count": 166359,
+    "count": 165773,
     "file": "processed/cities/新北市.json",
     "bounds": [
       [
@@ -31,12 +31,12 @@
   },
   {
     "city": "桃園市",
-    "count": 187421,
+    "count": 187391,
     "file": "processed/cities/桃園市.json",
     "bounds": [
       [
         24.6294504,
-        120.9873493
+        120.9873233
       ],
       [
         25.1189476,
@@ -46,7 +46,7 @@
   },
   {
     "city": "臺中市",
-    "count": 242452,
+    "count": 242562,
     "file": "processed/cities/臺中市.json",
     "bounds": [
       [
@@ -61,7 +61,7 @@
   },
   {
     "city": "臺南市",
-    "count": 341054,
+    "count": 341306,
     "file": "processed/cities/臺南市.json",
     "bounds": [
       [
@@ -76,7 +76,7 @@
   },
   {
     "city": "高雄市",
-    "count": 244106,
+    "count": 244225,
     "file": "processed/cities/高雄市.json",
     "bounds": [
       [
@@ -106,7 +106,7 @@
   },
   {
     "city": "新竹市",
-    "count": 20583,
+    "count": 20592,
     "file": "processed/cities/新竹市.json",
     "bounds": [
       [
@@ -121,7 +121,7 @@
   },
   {
     "city": "新竹縣",
-    "count": 115764,
+    "count": 115804,
     "file": "processed/cities/新竹縣.json",
     "bounds": [
       [
@@ -136,7 +136,7 @@
   },
   {
     "city": "苗栗縣",
-    "count": 150155,
+    "count": 151115,
     "file": "processed/cities/苗栗縣.json",
     "bounds": [
       [
@@ -151,7 +151,7 @@
   },
   {
     "city": "彰化縣",
-    "count": 251989,
+    "count": 252318,
     "file": "processed/cities/彰化縣.json",
     "bounds": [
       [
@@ -166,7 +166,7 @@
   },
   {
     "city": "南投縣",
-    "count": 190446,
+    "count": 190489,
     "file": "processed/cities/南投縣.json",
     "bounds": [
       [
@@ -181,7 +181,7 @@
   },
   {
     "city": "雲林縣",
-    "count": 249586,
+    "count": 249727,
     "file": "processed/cities/雲林縣.json",
     "bounds": [
       [
@@ -196,7 +196,7 @@
   },
   {
     "city": "嘉義市",
-    "count": 10994,
+    "count": 11007,
     "file": "processed/cities/嘉義市.json",
     "bounds": [
       [
@@ -211,7 +211,7 @@
   },
   {
     "city": "嘉義縣",
-    "count": 208738,
+    "count": 208882,
     "file": "processed/cities/嘉義縣.json",
     "bounds": [
       [
@@ -226,7 +226,7 @@
   },
   {
     "city": "屏東縣",
-    "count": 229008,
+    "count": 229176,
     "file": "processed/cities/屏東縣.json",
     "bounds": [
       [
@@ -241,11 +241,11 @@
   },
   {
     "city": "宜蘭縣",
-    "count": 81095,
+    "count": 81115,
     "file": "processed/cities/宜蘭縣.json",
     "bounds": [
       [
-        24.3229012,
+        24.3228484,
         121.3522205
       ],
       [
@@ -256,7 +256,7 @@
   },
   {
     "city": "花蓮縣",
-    "count": 118178,
+    "count": 118431,
     "file": "processed/cities/花蓮縣.json",
     "bounds": [
       [
@@ -271,7 +271,7 @@
   },
   {
     "city": "臺東縣",
-    "count": 85815,
+    "count": 85883,
     "file": "processed/cities/臺東縣.json",
     "bounds": [
       [
@@ -286,7 +286,7 @@
   },
   {
     "city": "澎湖縣",
-    "count": 9761,
+    "count": 9754,
     "file": "processed/cities/澎湖縣.json",
     "bounds": [
       [
@@ -301,7 +301,7 @@
   },
   {
     "city": "金門縣",
-    "count": 17434,
+    "count": 17326,
     "file": "processed/cities/金門縣.json",
     "bounds": [
       [
@@ -316,7 +316,7 @@
   },
   {
     "city": "連江縣",
-    "count": 1056,
+    "count": 1061,
     "file": "processed/cities/連江縣.json",
     "bounds": [
       [
