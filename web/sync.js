@@ -372,6 +372,10 @@
   }
 
   function closeOtherFloatingPanels() {
+    if (typeof window.__closeAllPanelsExcept === "function") {
+      window.__closeAllPanelsExcept("sync");
+      return;
+    }
     try { window.__closeAddressPanel && window.__closeAddressPanel(); } catch (e) {}
     try { window.__closeCadastrePanel && window.__closeCadastrePanel(); } catch (e) {}
     const layerToggle = document.getElementById("layerMenuToggle");
@@ -388,9 +392,13 @@
   document.addEventListener("v2-layer-open", () => closePanel());
 
   async function openPanel() {
+    const evt = new CustomEvent("v2-sync-open", { cancelable: true });
+    if (!document.dispatchEvent(evt)) return;
     closeOtherFloatingPanels();
     panel.classList.add("is-open");
     panel.setAttribute("aria-hidden", "false");
+    toggleBtn?.classList.add("is-active");
+    toggleBtn?.setAttribute("aria-expanded", "true");
     active = true;
     initMaxMb();
     refreshSnapshotUi();
@@ -398,10 +406,12 @@
   }
 
   function closePanel() {
-    if (!active) return;
-    active = false;
     panel.classList.remove("is-open");
     panel.setAttribute("aria-hidden", "true");
+    toggleBtn?.classList.remove("is-active");
+    toggleBtn?.setAttribute("aria-expanded", "false");
+    if (!active) return;
+    active = false;
     destroyPeers();
     destroyQr();
     codeEl.textContent = "--------";

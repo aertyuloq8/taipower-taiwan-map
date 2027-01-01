@@ -4,7 +4,7 @@
   border: 1px solid var(--line);
   border-radius: 12px;
   box-shadow: var(--shadow);
-  display: none;
+  display: flex;
   flex-direction: column;
   left: calc(10px + env(safe-area-inset-left, 0px));
   max-height: calc(100vh - 80px);
@@ -14,9 +14,21 @@
   top: calc(60px + env(safe-area-inset-top, 0px));
   width: min(420px, calc(100vw - 20px));
   z-index: calc(var(--control-z) + 20);
+  visibility: hidden;
+  opacity: 0;
+  pointer-events: none;
+  transform: translateY(-6px);
+  transition: opacity 0.15s ease, transform 0.15s ease, visibility 0s linear 0.15s;
 }
 
-.v2-cadastre-panel.is-open { display: flex; }
+.v2-cadastre-panel.is-open,
+.v2-address-panel.is-open {
+  visibility: visible;
+  opacity: 1;
+  pointer-events: auto;
+  transform: translateY(0);
+  transition: opacity 0.15s ease, transform 0.15s ease, visibility 0s linear 0s;
+}
 .v2-cadastre-inner {
   display: flex;
   flex-direction: column;
@@ -36,13 +48,16 @@
 }
 .v2-tab-btn {
   flex: 1;
+  min-width: 0;
   background: transparent;
   border: 1px solid transparent;
   border-radius: 6px;
   color: var(--muted);
-  font-size: 13px;
+  font-size: 12px;
   font-weight: 800;
   min-height: 32px;
+  padding: 4px 4px;
+  white-space: nowrap;
   cursor: pointer;
 }
 .v2-tab-btn.is-active {
@@ -142,10 +157,12 @@
 .v2-bookmark-item {
   transition: transform 0.12s ease, box-shadow 0.12s ease, border-color 0.12s ease;
 }
-.v2-bookmark-item:hover {
-  transform: translateY(-1px);
-  box-shadow: 0 4px 12px rgba(15,23,42,0.08);
-  border-color: #94a3b8;
+@media (hover: hover) and (pointer: fine) {
+  .v2-bookmark-item:hover {
+    transform: translateY(-1px);
+    box-shadow: 0 4px 12px rgba(15,23,42,0.08);
+    border-color: #94a3b8;
+  }
 }
 .v2-bookmark-item:active {
   transform: translateY(0);
@@ -163,10 +180,12 @@
 .address-bookmark-icon div {
   transition: transform 0.12s ease, box-shadow 0.12s ease;
 }
-.address-marker-icon:hover div,
-.address-bookmark-icon:hover div {
-  transform: scale(1.15);
-  box-shadow: 0 2px 6px rgba(0,0,0,0.4) !important;
+@media (hover: hover) and (pointer: fine) {
+  .address-marker-icon:hover div,
+  .address-bookmark-icon:hover div {
+    transform: scale(1.15);
+    box-shadow: 0 2px 6px rgba(0,0,0,0.4) !important;
+  }
 }
 .v2-bookmark-item-head {
   display: flex;
@@ -219,9 +238,11 @@
 .v2-bookmark-item-actions button {
   transition: filter 0.15s ease, transform 0.1s ease;
 }
-.v2-bookmark-item-actions button:hover {
-  filter: brightness(0.96);
-  transform: translateY(-1px);
+@media (hover: hover) and (pointer: fine) {
+  .v2-bookmark-item-actions button:hover {
+    filter: brightness(0.96);
+    transform: translateY(-1px);
+  }
 }
 .v2-bookmark-item-actions button:active {
   transform: translateY(0);
@@ -232,11 +253,13 @@
 [data-address-retain] {
   transition: filter 0.15s ease, transform 0.1s ease;
 }
-[data-cadastre-retain]:hover,
-[data-cadastre-retain-popup]:hover,
-[data-address-retain]:hover {
-  filter: brightness(0.96);
-  transform: translateY(-1px);
+@media (hover: hover) and (pointer: fine) {
+  [data-cadastre-retain]:hover,
+  [data-cadastre-retain-popup]:hover,
+  [data-address-retain]:hover {
+    filter: brightness(0.96);
+    transform: translateY(-1px);
+  }
 }
 .v2-cadastre-head {
   align-items: center;
@@ -262,6 +285,77 @@
   line-height: 1;
   min-height: unset;
   padding: 4px 8px;
+}
+.v2-cadastre-source-switch {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+  background: #f1f5f9;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 4px;
+}
+.v2-cadastre-source-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 1px;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  color: #475569;
+  cursor: pointer;
+  min-height: 40px;
+  padding: 5px 6px;
+  transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease;
+}
+.v2-cadastre-source-btn.is-active {
+  background: #fff;
+  border-color: #99f6e4;
+  color: #0f766e;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.08);
+}
+.v2-cadastre-source-main {
+  font-size: 12px;
+  font-weight: 800;
+  line-height: 1.25;
+  white-space: nowrap;
+}
+.v2-cadastre-source-sub {
+  font-size: 10px;
+  font-weight: 600;
+  color: #64748b;
+  line-height: 1.2;
+  white-space: nowrap;
+}
+.v2-cadastre-source-btn.is-active .v2-cadastre-source-sub {
+  color: #0d9488;
+}
+.v2-cadastre-fixed-value[hidden],
+.v2-cadastre-field select[hidden],
+.v2-cadastre-fallback-wrap[hidden] {
+  display: none !important;
+}
+.v2-cadastre-fallback-wrap {
+  display: flex;
+  margin-top: -2px;
+}
+.v2-cadastre-fallback-btn {
+  width: 100%;
+  min-height: 36px;
+  padding: 6px 10px;
+  border-radius: 7px;
+  border: 1px solid #0d9488;
+  background: #f0fdfa;
+  color: #0f766e;
+  font-size: 12px;
+  font-weight: 800;
+  cursor: pointer;
+  transition: background-color 0.15s ease, transform 0.1s ease;
+}
+.v2-cadastre-fallback-btn:active {
+  transform: scale(0.99);
 }
 .v2-cadastre-description {
   background: #f0f9ff;
@@ -353,11 +447,17 @@
   padding: 5px 8px;
   text-align: left;
 }
-.v2-cadastre-match:hover,
 .v2-cadastre-match:focus-visible {
   background: #ecfeff;
   border-color: #22d3ee;
   outline: none;
+}
+@media (hover: hover) and (pointer: fine) {
+  .v2-cadastre-match:hover {
+    background: #ecfeff;
+    border-color: #22d3ee;
+    outline: none;
+  }
 }
 .v2-cadastre-match.is-selected {
   background: #ccfbf1;
@@ -408,12 +508,16 @@
   min-height: 40px;
   padding: 0 12px;
 }
-.v2-cadastre-action:hover { background: var(--accent-dark); }
+@media (hover: hover) and (pointer: fine) {
+  .v2-cadastre-action:hover { background: var(--accent-dark); }
+}
 .v2-cadastre-action.is-secondary {
   background: #fff;
   color: var(--accent-dark);
 }
-.v2-cadastre-action.is-secondary:hover { background: #eef8f9; }
+@media (hover: hover) and (pointer: fine) {
+  .v2-cadastre-action.is-secondary:hover { background: #eef8f9; }
+}
 .v2-cadastre-result {
   background: #f0fdfa;
   border: 1px solid #99f6e4;
@@ -473,7 +577,10 @@
   color: #334155;
   font-size: 12px;
   line-height: 1.5;
-  min-width: 250px;
+  min-width: 150px;
+}
+.v2-cadastre-popup.is-tabbed {
+  min-width: 255px;
   max-width: 320px;
 }
 .v2-cadastre-popup-tabs {
@@ -494,22 +601,31 @@
   font-weight: 800;
   color: #64748b;
   cursor: pointer;
-  transition: all 0.15s ease;
+  transition: background-color 0.15s ease, color 0.15s ease;
   white-space: nowrap;
 }
-.v2-cadastre-popup-tab-btn:hover {
-  color: #0f766e;
-}
 .v2-cadastre-popup-tab-btn.is-active {
-  background: #ffffff;
+  background: #fff;
   color: #0f766e;
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
 }
 .v2-cadastre-popup-tab-pane {
   min-width: 0;
 }
+@media (hover: hover) and (pointer: fine) {
+  .v2-cadastre-source-btn:not(.is-active):hover {
+    background: rgba(255, 255, 255, 0.65);
+    color: #0f766e;
+  }
+  .v2-cadastre-fallback-btn:hover {
+    background: #ccfbf1;
+  }
+  .v2-cadastre-popup-tab-btn:hover {
+    color: #0f766e;
+  }
+}
 .v2-cadastre-popup strong {
-  color: #0f766e;
+  color: #92400e;
   font-size: 13px;
 }
 .v2-cadastre-popup-evolution {
@@ -544,7 +660,6 @@
 }
 
 /* ============ 門牌地址查詢面板（address-search-v2.js） ============ */
-.v2-address-panel.is-open { display: flex; }
 .v2-address-inner {
   display: flex;
   flex-direction: column;
@@ -634,10 +749,15 @@
   text-align: left;
   width: 100%;
 }
-.v2-address-item:hover,
 .v2-address-item:focus-visible {
   border-color: var(--accent);
   background: #f0fdfa;
+}
+@media (hover: hover) and (pointer: fine) {
+  .v2-address-item:hover {
+    border-color: var(--accent);
+    background: #f0fdfa;
+  }
 }
 .v2-address-item-name { overflow-wrap: anywhere; }
 .v2-address-item-meta {
@@ -665,25 +785,64 @@
 @media (max-width: 768px) {
   .v2-cadastre-panel,
   .v2-address-panel {
-    max-height: calc(100dvh - 74px);
-    top: calc(64px + env(safe-area-inset-top, 0px));
+    border-left: 0;
+    border-right: 0;
+    border-bottom: 0;
+    border-radius: 18px 18px 0 0;
+    top: auto;
+    bottom: 0;
+    left: 0;
+    right: 0;
+    width: 100vw;
+    max-width: none;
+    height: calc(100dvh - 64px - env(safe-area-inset-top, 0px));
+    max-height: calc(100dvh - 64px - env(safe-area-inset-top, 0px));
+    box-shadow: 0 -14px 36px rgba(22, 36, 52, 0.22);
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+    z-index: calc(var(--control-z) + 40);
+    transform: translateY(100%);
+    opacity: 1;
+    visibility: hidden;
+    pointer-events: none;
+    transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1), visibility 0s linear 0.22s;
+  }
+  .v2-cadastre-panel.is-open,
+  .v2-address-panel.is-open {
+    transform: translateY(0);
+    opacity: 1;
+    visibility: visible;
+    pointer-events: auto;
+    transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1), visibility 0s linear 0s;
   }
 }
 
 @media (max-height: 520px) and (orientation: landscape) {
-  .v2-cadastre-panel {
-    bottom: calc(10px + env(safe-area-inset-bottom, 0px));
-    left: auto;
-    max-height: none;
-    right: calc(10px + env(safe-area-inset-right, 0px));
-    top: calc(62px + env(safe-area-inset-top, 0px));
-  }
+  .v2-cadastre-panel,
   .v2-address-panel {
+    border: 1px solid var(--line);
+    border-radius: 12px;
     bottom: calc(10px + env(safe-area-inset-bottom, 0px));
+    height: auto;
     left: auto;
     max-height: none;
+    padding-bottom: 0;
     right: calc(10px + env(safe-area-inset-right, 0px));
     top: calc(62px + env(safe-area-inset-top, 0px));
+    width: min(420px, calc(100vw - 20px));
+    box-shadow: var(--shadow);
+    transform: translateY(-6px);
+    opacity: 0;
+    visibility: hidden;
+    pointer-events: none;
+    transition: opacity 0.15s ease, transform 0.15s ease, visibility 0s linear 0.15s;
+  }
+  .v2-cadastre-panel.is-open,
+  .v2-address-panel.is-open {
+    transform: translateY(0);
+    opacity: 1;
+    visibility: visible;
+    pointer-events: auto;
+    transition: opacity 0.15s ease, transform 0.15s ease, visibility 0s linear 0s;
   }
 }
 
@@ -820,7 +979,9 @@
   min-height: 30px;
   padding: 0 10px;
 }
-.v2-sync-mini-btn:hover { background: #e2e8f0; }
+@media (hover: hover) and (pointer: fine) {
+  .v2-sync-mini-btn:hover { background: #e2e8f0; }
+}
 .v2-sync-join {
   border-top: 1px solid var(--line);
   display: grid;
@@ -943,5 +1104,467 @@
     max-height: none;
     right: calc(10px + env(safe-area-inset-right, 0px));
     top: calc(62px + env(safe-area-inset-top, 0px));
+  }
+}
+
+.v2-cadastre-loading-toast {
+  position: fixed;
+  bottom: calc(80px + env(safe-area-inset-bottom, 0px));
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 99999;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: calc(100vw - 24px);
+  padding: 9px 14px;
+  border-radius: 999px;
+  background: rgba(15, 118, 110, 0.96);
+  color: #fff;
+  font-size: 13px;
+  font-weight: 700;
+  line-height: 1.3;
+  box-shadow: 0 8px 24px rgba(15, 23, 42, 0.28);
+  pointer-events: auto;
+}
+.v2-cadastre-spinner {
+  width: 14px;
+  height: 14px;
+  border: 2px solid rgba(255, 255, 255, 0.35);
+  border-top-color: #fff;
+  border-radius: 50%;
+  flex: 0 0 auto;
+  animation: v2CadastreSpin 0.8s linear infinite;
+}
+@keyframes v2CadastreSpin {
+  to { transform: rotate(360deg); }
+}
+.v2-cadastre-loading-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+.v2-cadastre-loading-elapsed {
+  font-variant-numeric: tabular-nums;
+  opacity: 0.9;
+  font-size: 12px;
+  flex: 0 0 auto;
+}
+.v2-cadastre-loading-cancel {
+  background: rgba(255, 255, 255, 0.18);
+  border: 1px solid rgba(255, 255, 255, 0.35);
+  border-radius: 999px;
+  color: #fff;
+  cursor: pointer;
+  font-size: 11px;
+  font-weight: 800;
+  line-height: 1;
+  min-height: 24px;
+  padding: 3px 8px;
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+@media (hover: hover) and (pointer: fine) {
+  .v2-cadastre-loading-cancel:hover {
+    background: rgba(255, 255, 255, 0.3);
+  }
+}
+
+/* 方案 A：區域整片載入（臺南限定） */
+.v2-cadastre-bbox-bar {
+  background: #fdf4ff;
+  border: 1px solid #f0abfc;
+  border-radius: 9px;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.v2-cadastre-bbox-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+.v2-cadastre-bbox-title {
+  color: #86198f;
+  font-size: 12px;
+  font-weight: 800;
+  line-height: 1.3;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.v2-cadastre-bbox-badge {
+  background: #a21caf;
+  color: #fff;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 800;
+  line-height: 1;
+  padding: 3px 8px;
+  white-space: nowrap;
+  flex: 0 0 auto;
+}
+.v2-cadastre-bbox-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.v2-cadastre-bbox-btn {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 36px;
+  padding: 6px 10px;
+  border: 1px solid #c026d3;
+  border-radius: 7px;
+  background: #a21caf;
+  color: #fff;
+  font-size: 12.5px;
+  font-weight: 800;
+  line-height: 1.2;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  transition: background-color 0.15s ease, transform 0.1s ease, filter 0.15s ease;
+}
+.v2-cadastre-bbox-btn:disabled {
+  opacity: 0.65;
+  cursor: wait;
+}
+.v2-cadastre-bbox-btn.is-clear {
+  flex: 0 0 auto;
+  background: #fff;
+  color: #86198f;
+  border-color: #d946ef;
+  padding: 6px 10px;
+}
+.v2-cadastre-bbox-actions.is-batch-row {
+  display: flex;
+  gap: 6px;
+}
+.v2-cadastre-bbox-actions.is-batch-row[hidden] {
+  display: none !important;
+}
+.v2-cadastre-bbox-btn.is-save-all {
+  flex: 1 1 54%;
+  background: #fffbeb;
+  color: #b45309;
+  border-color: #f59e0b;
+}
+.v2-cadastre-bbox-btn.is-multi {
+  flex: 1 1 46%;
+  background: #ecfdf5;
+  color: #047857;
+  border-color: #10b981;
+}
+.v2-cadastre-bbox-btn.is-multi.is-active {
+  background: #059669;
+  color: #fff;
+  border-color: #047857;
+}
+.v2-cadastre-multi-bar {
+  position: fixed;
+  bottom: 18px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 1050;
+  background: rgba(255, 255, 255, 0.97);
+  border: 1.5px solid #10b981;
+  border-radius: 12px;
+  box-shadow: 0 8px 24px rgba(15, 23, 42, 0.18);
+  padding: 8px 12px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  max-width: calc(100vw - 140px);
+  backdrop-filter: blur(6px);
+}
+.v2-cadastre-multi-bar[hidden] {
+  display: none !important;
+}
+.v2-cadastre-multi-info {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: #065f46;
+  white-space: nowrap;
+}
+.v2-cadastre-multi-info strong {
+  color: #047857;
+  font-size: 13.5px;
+  font-weight: 900;
+}
+.v2-cadastre-multi-sub {
+  color: #64748b;
+  font-size: 11px;
+  font-weight: 600;
+}
+.v2-cadastre-multi-btns {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.v2-cadastre-multi-btn {
+  min-height: 34px;
+  padding: 5px 10px;
+  border: 1px solid #cbd5e1;
+  border-radius: 8px;
+  background: #fff;
+  color: #334155;
+  font-size: 12px;
+  font-weight: 800;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.v2-cadastre-multi-btn.is-primary {
+  background: #059669;
+  color: #fff;
+  border-color: #047857;
+}
+.v2-cadastre-multi-btn.is-exit {
+  background: #fef2f2;
+  color: #b91c1c;
+  border-color: #fca5a5;
+}
+.v2-cadastre-multi-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+@media (max-width: 768px) {
+  .v2-cadastre-multi-bar {
+    left: 10px;
+    right: 64px;
+    bottom: 14px;
+    transform: none;
+    max-width: none;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 6px;
+    padding: 8px 10px;
+  }
+  .v2-cadastre-multi-btns {
+    display: flex;
+    gap: 5px;
+  }
+  .v2-cadastre-multi-btn.is-primary {
+    flex: 1 1 auto;
+  }
+  .v2-cadastre-multi-btn {
+    padding: 5px 8px;
+  }
+}
+@media (max-width: 420px) {
+  .v2-cadastre-multi-sub {
+    display: none;
+  }
+}
+@media (hover: hover) and (pointer: fine) {
+  .v2-cadastre-bbox-btn:not(:disabled):hover {
+    filter: brightness(1.06);
+    transform: translateY(-1px);
+  }
+}
+.v2-cadastre-bbox-btn:not(:disabled):active {
+  transform: translateY(0);
+  filter: brightness(0.95);
+}
+.v2-cadastre-bbox-hint {
+  margin: 0;
+  color: #701a75;
+  font-size: 11px;
+  line-height: 1.4;
+}
+.v2-cadastre-area-label-icon {
+  background: transparent !important;
+  border: 0 !important;
+  pointer-events: none !important;
+}
+.v2-cadastre-area-label {
+  display: inline-block;
+  transform: translate(-50%, -50%);
+  color: #c026d3;
+  font-size: 10px;
+  font-weight: 800;
+  line-height: 1;
+  white-space: nowrap;
+  pointer-events: none;
+  text-shadow:
+    -1px -1px 0 rgba(255, 255, 255, 0.96),
+    1px -1px 0 rgba(255, 255, 255, 0.96),
+    -1px 1px 0 rgba(255, 255, 255, 0.96),
+    1px 1px 0 rgba(255, 255, 255, 0.96),
+    0 0 3px rgba(255, 255, 255, 0.98);
+}
+
+/* 方案 B：圖片 AI 辨識地號 + 批次查詢收藏 */
+.v2-cadastre-batch-pane {
+  gap: 10px;
+}
+.v2-cadastre-ocr-box {
+  background: #f0fdfa;
+  border: 1px dashed #5eead4;
+  border-radius: 9px;
+  padding: 9px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.v2-cadastre-ocr-actions {
+  display: flex;
+  gap: 6px;
+}
+.v2-cadastre-ocr-btn {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 36px;
+  padding: 6px 8px;
+  border: 1px solid #0f766e;
+  border-radius: 7px;
+  background: #0f766e;
+  color: #fff;
+  font-size: 12px;
+  font-weight: 800;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.v2-cadastre-ocr-btn.is-secondary {
+  flex: 0 0 auto;
+  background: #fff;
+  color: #0f766e;
+}
+.v2-cadastre-ocr-btn:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+.v2-cadastre-ocr-hint {
+  margin: 0;
+  color: #115e59;
+  font-size: 11px;
+  line-height: 1.4;
+}
+.v2-cadastre-ocr-preview {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding-top: 4px;
+  border-top: 1px solid #ccfbf1;
+}
+.v2-cadastre-ocr-preview img {
+  width: 64px;
+  height: 64px;
+  object-fit: cover;
+  border-radius: 6px;
+  border: 1px solid #99f6e4;
+  flex: 0 0 auto;
+  background: #fff;
+}
+.v2-cadastre-ocr-status {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: #0f766e;
+  word-break: break-word;
+}
+.v2-cadastre-ocr-status.is-error {
+  color: #b91c1c;
+}
+.v2-cadastre-batch-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.v2-cadastre-batch-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+.v2-cadastre-batch-label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.v2-cadastre-batch-label-row > label {
+  display: inline-block;
+  margin: 0;
+  white-space: nowrap;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.v2-cadastre-batch-label-row > label code {
+  display: inline;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-weight: 800;
+  color: #0f766e;
+}
+.v2-cadastre-batch-label-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 0 auto;
+}
+.v2-cadastre-mini-btn {
+  border: 1px solid #cbd5e1;
+  background: #fff;
+  color: #334155;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 700;
+  min-height: 24px;
+  padding: 2px 6px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.v2-cadastre-mini-btn.is-danger {
+  border-color: #fca5a5;
+  background: #fef2f2;
+  color: #b91c1c;
+}
+.v2-cadastre-batch-textarea {
+  width: 100%;
+  min-height: 74px;
+  resize: vertical;
+  box-sizing: border-box;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  padding: 7px 9px;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: #0f172a;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+.v2-cadastre-batch-summary {
+  background: #f8fafc;
+  border: 1px solid #cbd5e1;
+  border-radius: 8px;
+  padding: 8px 10px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: #1e293b;
+  word-break: break-word;
+}
+.v2-cadastre-batch-summary.is-warn {
+  background: #fffbeb;
+  border-color: #fcd34d;
+  color: #92400e;
+}
+.v2-cadastre-action[hidden],
+.v2-cadastre-bbox-btn[hidden],
+.v2-cadastre-bbox-badge[hidden],
+.v2-cadastre-ocr-preview[hidden],
+.v2-cadastre-batch-summary[hidden] {
+  display: none !important;
+}
+
+/* 📷 識圖功能僅開放電腦版，手機版（直向／橫向）隱藏 */
+@media (max-width: 768px), (max-height: 520px) and (orientation: landscape) {
+  .v2-tab-btn[data-panel="cadastre"][data-tab="batch"],
+  .v2-tab-pane[data-panel="cadastre"][data-pane="batch"] {
+    display: none !important;
   }
 }

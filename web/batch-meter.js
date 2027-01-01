@@ -805,7 +805,34 @@
       return { count, bytes };
     },
 
-    // 依 UID 前綴刪除專屬照片（供分享模式清除／作廢時徹底銷毀）
+    // 依 UID 前綴計算專屬照片張數（僅讀索引 count，不載入 Blob）
+    async countPhotosByPrefix(prefix) {
+      const pfx = String(prefix || "");
+      if (!pfx) return 0;
+      const db = await getDb();
+      return new Promise((resolve, reject) => {
+        const tx = db.transaction(STORE_NAME, "readonly");
+        const store = tx.objectStore(STORE_NAME);
+        if (store.indexNames.contains("uid") && typeof IDBKeyRange !== "undefined") {
+          const range = IDBKeyRange.bound(pfx, pfx + "\uffff");
+          const req = store.index("uid").count(range);
+          req.onsuccess = () => resolve(Number(req.result) || 0);
+          req.onerror = () => reject(req.error);
+        } else {
+          let count = 0;
+          const req = store.openCursor();
+          req.onsuccess = (e) => {
+            const cursor = e.target.result;
+            if (!cursor) { resolve(count); return; }
+            if (resolveBatchPhotoUid(cursor.value).startsWith(pfx)) count++;
+            cursor.continue();
+          };
+          req.onerror = () => reject(req.error);
+        }
+      });
+    },
+
+    // 依 UID 前綴刪除專屬照片（使用索引鍵游標刪除，不讀 Blob 避免手機記憶體爆量殘留）
     async deletePhotosByPrefix(prefix) {
       const pfx = String(prefix || "");
       if (!pfx) return 0;
@@ -813,20 +840,34 @@
       return new Promise((resolve, reject) => {
         const tx = db.transaction(STORE_NAME, "readwrite");
         const store = tx.objectStore(STORE_NAME);
-        const req = store.getAll();
         let deleted = 0;
-        req.onsuccess = () => {
-          const rows = req.result || [];
-          rows.forEach((row) => {
-            const rUid = resolveBatchPhotoUid(row);
-            if (rUid.startsWith(pfx) && row && row.id) {
-              store.delete(row.id);
+        if (store.indexNames.contains("uid") && typeof IDBKeyRange !== "undefined") {
+          const range = IDBKeyRange.bound(pfx, pfx + "\uffff");
+          const req = store.index("uid").openKeyCursor(range);
+          req.onsuccess = (e) => {
+            const cursor = e.target.result;
+            if (!cursor) return;
+            store.delete(cursor.primaryKey);
+            deleted++;
+            cursor.continue();
+          };
+          req.onerror = () => reject(req.error);
+        } else {
+          const req = store.openCursor();
+          req.onsuccess = (e) => {
+            const cursor = e.target.result;
+            if (!cursor) return;
+            if (resolveBatchPhotoUid(cursor.value).startsWith(pfx)) {
+              cursor.delete();
               deleted++;
             }
-          });
-        };
+            cursor.continue();
+          };
+          req.onerror = () => reject(req.error);
+        }
         tx.oncomplete = () => resolve(deleted);
-        tx.onerror = () => reject(tx.error);
+        tx.onerror = () => reject(tx.error || new Error("IndexedDB 刪除交易失敗"));
+        tx.onabort = () => reject(tx.error || new Error("IndexedDB 刪除交易遭中止"));
       });
     },
 
@@ -960,10 +1001,11 @@
     });
   }
 
-  // 判定是否為「地號」（例如：永就段911號、新化段太子廟小段2334號、唪口段1532號）
+  // 判定是否為「地號」或無門牌林班地（例如：永就段911號、新化段太子廟小段2334號、中山路歸仁北段1426之96號、玉井事業區第106林班）
   function isLandParcelAddress(addr) {
     if (!addr) return false;
     const s = String(addr).normalize("NFKC").trim();
+    if (/(?:林班|事業區)/.test(s)) return true;
     // 含有「段」、「小段」或「地號」，且「沒有」路、街、大道
     if (/(?:段|小段|地號)/.test(s)) {
       if (!/(?:路|街|大道)/.test(s)) return true;
@@ -972,8 +1014,67 @@
     if (!/(?:路|街|巷|弄|大道)/.test(s) && /(?:段|小段)/.test(s)) {
       return true;
     }
+    // 混合路名＋非數字段名（僅檢查「號」之前，避免誤傷「號一樓左半段」「號前半段」等附記）
+    const beforeNo = s.includes("號") ? s.slice(0, s.indexOf("號")) : s;
+    if (/[^一二三四五六七八九十\d第]段(?![路街巷弄])/.test(beforeNo)) {
+      return true;
+    }
     return false;
   }
+
+  // 解析地號地址之縣市／行政區／地段／地號，供 Popup 與卡片「🗺️ 查地號」按鈕按需連動地籍圖查詢
+  function parseLandParcelInfo(addr) {
+    if (!addr || !isLandParcelAddress(addr)) return null;
+    const clean = cleanAddrStr(addr);
+    if (!clean || /(?:林班|事業區)/.test(clean)) return null;
+
+    let s = clean
+      .replace(/^\d{3,6}(?=[\u4e00-\u9fff])/, "")
+      .replace(/[（(][^()（）]*[)）]/g, "")
+      .replace(/\s+/g, "");
+
+    const { county, district } = extractCountyDistrict(s);
+    const cityName = (county || "台南市").replace(/^台/, "臺");
+    const townName = district || "";
+
+    if (county && s.startsWith(county)) s = s.slice(county.length);
+    if (townName && s.startsWith(townName)) s = s.slice(townName.length);
+    // 僅在「里」後方不緊接「段」時才移除里名，避免誤截「佳里段」
+    s = s.replace(/^[\u4e00-\u9fff]{1,4}?里(?:\d+鄰)?(?!段)/, "");
+
+    const m = s.match(/([\u4e00-\u9fff]{1,10}?段(?:[\u4e00-\u9fff一二三四五六七八九十]{1,10}?小段)?)(?:地號)?(\d{1,4})(?:[-之](\d{1,4}))?(?:地?號)?/);
+    if (!m) return null;
+
+    let sectionName = m[1];
+    const rm = sectionName.match(/(?:路|街|大道)(.+)$/);
+    if (rm) sectionName = rm[1];
+
+    const p1Num = Number.parseInt(m[2], 10);
+    if (!Number.isFinite(p1Num) || p1Num <= 0) return null;
+    const p2Num = m[3] ? Number.parseInt(m[3], 10) : 0;
+    const parcelNo = (Number.isFinite(p2Num) && p2Num > 0) ? `${p1Num}-${p2Num}` : String(p1Num);
+
+    return { cityName, townName, sectionName, parcelNo };
+  }
+
+  window.__lookupBatchCadastre = function (uid) {
+    const r = state.records.find(x => x.uid === uid);
+    if (!r) return;
+    const info = parseLandParcelInfo(r.addr);
+    if (!info) {
+      showToast("此地址無法解析地段與地號", "error");
+      return;
+    }
+    if (typeof window.__v2CadastreLookup !== "function") {
+      showToast("地籍查詢模組尚未就緒，請稍後再試", "error");
+      return;
+    }
+    if (typeof window.__closeFloatingPanels === "function") {
+      window.__closeFloatingPanels();
+    }
+    getMap()?.closePopup();
+    window.__v2CadastreLookup(info);
+  };
 
   // 電子門牌經緯度查詢（支援 Adapter 與 GAS JSONP 雙通道，含冷啟動保護與自動重試）
   function gasJsonpDoorplateSingle(addr, timeoutMs = 12000) {
@@ -999,33 +1100,418 @@
     });
   }
 
-  async function gasJsonpDoorplate(addr) {
-    let data = await gasJsonpDoorplateSingle(addr, 12000);
-    if (data && (data.ok || Array.isArray(data.results)) && Array.isArray(data.results) && data.results.length > 0) {
-      return data;
+  // 批次門牌查詢能力偵測（null=未測、true=支援、false=舊版GAS自動降級）
+  let gasBatchApiSupported = null;
+
+  function buildDoorplateBatchChunks(entries, maxItems = 12, maxUrlLen = 1900) {
+    const gasBase = String(window.CADASTRE_GAS_URL || "").trim();
+    const baseLen = gasBase.length + 90; // 預留 action、words= 與 callback 參數長度
+    const chunks = [];
+    let current = [];
+    let currentEncodedLen = 0;
+
+    for (const entry of entries) {
+      const safeWord = String(entry.queryAddr || "").replace(/\|/g, "");
+      if (!safeWord) continue;
+      const encLen = encodeURIComponent(safeWord).length + 3; // +3 預留 %7C 分隔符
+      if (
+        current.length > 0 &&
+        (current.length >= maxItems || (baseLen + currentEncodedLen + encLen) > maxUrlLen)
+      ) {
+        chunks.push(current);
+        current = [];
+        currentEncodedLen = 0;
+      }
+      current.push({ cacheKey: entry.cacheKey, queryAddr: safeWord });
+      currentEncodedLen += encLen;
     }
-    // 實證發現：國土測繪伺服器在節點抖動時，偶爾會隨機回傳 results: [] (count: 0)
-    // 必須退避 800ms 進行第 1 次自動重試，避開節點抖動
-    await new Promise(r => setTimeout(r, 800));
-    data = await gasJsonpDoorplateSingle(addr, 10000);
-    if (data && (data.ok || Array.isArray(data.results)) && Array.isArray(data.results) && data.results.length > 0) {
-      return data;
-    }
-    // 若依然無結果，且包含「台」或「臺」，交換異體字進行第 2 次容錯重試（NLSC 內部索引存在台臺差異）
-    if (addr.includes("台") || addr.includes("臺")) {
-      const altAddr = addr.includes("台") ? addr.replace(/台/g, "臺") : addr.replace(/臺/g, "台");
-      await new Promise(r => setTimeout(r, 500));
-      const altData = await gasJsonpDoorplateSingle(altAddr, 8000);
-      if (altData && (altData.ok || Array.isArray(altData.results)) && Array.isArray(altData.results) && altData.results.length > 0) {
-        return altData;
+    if (current.length > 0) chunks.push(current);
+    return chunks;
+  }
+
+  function gasJsonpDoorplateBatch(words, timeoutMs = 25000) {
+    return new Promise((resolve) => {
+      const gasBase = String(window.CADASTRE_GAS_URL || "").trim();
+      if (!gasBase || !Array.isArray(words) || words.length === 0) {
+        return resolve({ status: "error" });
+      }
+      const cb = `__bm_gasb_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      const script = document.createElement("script");
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve({ status: "error" });
+      }, timeoutMs);
+      const cleanup = () => {
+        try { delete window[cb]; } catch (e) {}
+        if (script.parentNode) script.remove();
+        clearTimeout(timer);
+      };
+      window[cb] = (data) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        if (data && data.ok === true && data.items && typeof data.items === "object") {
+          gasBatchApiSupported = true;
+          return resolve({
+            status: "ok",
+            items: data.items,
+            cacheHits: Number(data.cacheHits) || 0
+          });
+        }
+        if (data && data.ok === false && /只支援|INVALID_ACTION/i.test(String(data.error || ""))) {
+          gasBatchApiSupported = false;
+          return resolve({ status: "unsupported" });
+        }
+        resolve({ status: "error" });
+      };
+      script.onerror = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve({ status: "error" });
+      };
+      const usp = new URLSearchParams({ action: "addrGeoBatch", words: words.join("|"), callback: cb });
+      script.src = gasBase + "?" + usp.toString();
+      document.head.appendChild(script);
+    });
+  }
+
+  function hasNonEmptyDoorplateResults(data) {
+    return Boolean(data && (data.ok || Array.isArray(data.results)) && Array.isArray(data.results) && data.results.length > 0);
+  }
+
+  function isValidDoorplateResponse(data) {
+    return Boolean(data && (data.ok || Array.isArray(data.results)));
+  }
+
+  function gasJsonpDoorplateAutoComplete(word, timeoutMs = 8000) {
+    return new Promise((resolve) => {
+      const gasBase = String(window.CADASTRE_GAS_URL || "").trim();
+      if (!gasBase || !word) return resolve([]);
+      const cb = `__bm_gasa_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      const script = document.createElement("script");
+      const timer = setTimeout(() => { cleanup(); resolve([]); }, timeoutMs);
+      const cleanup = () => {
+        try { delete window[cb]; } catch (e) {}
+        if (script.parentNode) script.remove();
+        clearTimeout(timer);
+      };
+      window[cb] = (data) => {
+        cleanup();
+        if (data && data.ok !== false && Array.isArray(data.results)) {
+          resolve(data.results.map(String).filter(Boolean));
+        } else {
+          resolve([]);
+        }
+      };
+      script.onerror = () => { cleanup(); resolve([]); };
+      const usp = new URLSearchParams({ action: "addr", word, callback: cb });
+      script.src = gasBase + "?" + usp.toString();
+      document.head.appendChild(script);
+    });
+  }
+
+  function buildAutoCompleteQueries(queryAddr) {
+    const out = [];
+    const push = (w) => {
+      const s = String(w || "").trim();
+      if (s && !out.includes(s)) out.push(s);
+    };
+    const { county, district } = extractCountyDistrict(queryAddr);
+    const village = extractVillage(queryAddr);
+    const street = extractStreetOrVillage(queryAddr);
+    const lane = extractLane(queryAddr);
+    const alley = extractAlley(queryAddr);
+    const num = extractDoorplateNumber(queryAddr);
+    const hasRoad = /(?:路|街|大道)/.test(street);
+
+    if (!hasRoad && (village || street) && num) {
+      const hamlet = street || village.replace(/里$/, "");
+      const base = (county || "台南市") + district + hamlet;
+      if (num.sub) {
+        push(`${base}${num.parent}之${num.sub}`);
+        push(`${base}${num.parent}號之${num.sub}`);
+      } else {
+        push(`${base}${num.parent}號`);
+      }
+    } else if (hasRoad) {
+      const acPrefix = county ? "" : "台南市";
+      if (alley) {
+        const idx = queryAddr.indexOf("弄");
+        if (idx !== -1) push(acPrefix + queryAddr.slice(0, idx + 1));
+      } else if (lane) {
+        const idx = queryAddr.indexOf("巷");
+        if (idx !== -1) push(acPrefix + queryAddr.slice(0, idx + 1));
+      } else if (num && num.sub) {
+        push(acPrefix + queryAddr.replace(/(\d+)-(\d+)號$/, "$1號之$2"));
+      } else {
+        push(acPrefix + queryAddr);
       }
     }
-    return data;
+    return out.slice(0, 2);
+  }
+
+  function pickBestAutoCompleteCandidate(queryAddr, acList) {
+    if (!Array.isArray(acList) || acList.length === 0) return "";
+    const pseudoItems = acList
+      .map(addr => String(addr || "").trim())
+      .filter(Boolean)
+      .map(address => ({ address, x: 120.3, y: 23.0 }));
+    const matched = findBestDoorplateMatch(queryAddr, pseudoItems, null);
+    return matched ? matched.address : "";
+  }
+
+  async function gasJsonpDoorplate(queryAddr, rawAddr = "") {
+    const isExactHit = (d) =>
+      hasNonEmptyDoorplateResults(d) && hasExactFullDoorplateMatch(queryAddr, d.results);
+    const isParentHit = (d) =>
+      hasNonEmptyDoorplateResults(d) && hasVerifiedDoorplateMatch(queryAddr, d.results);
+
+    const variants = [];
+    const pushVariant = (w) => {
+      const s = String(w || "").trim();
+      if (s && !variants.includes(s)) variants.push(s);
+    };
+
+    // 第 1 順位：乾淨無郵遞區號標準主門牌（台南市...）
+    pushVariant(queryAddr);
+    // 第 2 順位：台 ↔ 臺 異體字交換（可繞開 NLSC 異體字索引差異，例如「台」僅回 154號之3、「臺」回完整含正門牌 154號）
+    if (queryAddr.includes("台")) {
+      pushVariant(queryAddr.replace(/台/g, "臺"));
+    } else if (queryAddr.includes("臺")) {
+      pushVariant(queryAddr.replace(/臺/g, "台"));
+    }
+    // 第 3 順位：優先確保 3 碼郵遞區號變體一定進入前 3 次嘗試（無縣市者優先補「台南市」）
+    const { county } = extractCountyDistrict(queryAddr);
+    const zipVariant = buildZipDoorplateQuery(queryAddr);
+    if (!county) {
+      pushVariant("台南市" + queryAddr);
+    }
+    if (zipVariant) pushVariant(zipVariant);
+    // 後備順位（若前 3 順位不足時補入）
+    const cleanRaw = rawAddr ? cleanAddrStr(rawAddr) : "";
+    if (cleanRaw && cleanRaw.includes("號")) pushVariant(cleanRaw);
+    if (queryAddr.includes("號")) pushVariant(queryAddr + "1樓");
+
+    const tries = variants.slice(0, 3);
+    const timeouts = [12000, 10000, 8000];
+    const delays = [0, 800, 500];
+    let lastData = null;
+    let bestParentResults = [];
+
+    for (let i = 0; i < tries.length; i++) {
+      if (delays[i] > 0) await new Promise(r => setTimeout(r, delays[i]));
+      const d = await gasJsonpDoorplateSingle(tries[i], timeouts[i]);
+      if (isExactHit(d)) {
+        return { data: d, hadTransportError: false };
+      }
+      if (isParentHit(d)) {
+        bestParentResults = mergeDoorplateResults(bestParentResults, trimDoorplateResults(d.results));
+      }
+      if (d) lastData = d;
+    }
+
+    // 第 2 階段救援：前 3 次 QuerySearch 皆未達「完整門牌完全相符」時，以國土測繪 AutoComplete（action=addr）
+    // 反查官方正式索引門牌字串，再回查 QuerySearch（並自動嘗試去「鄰」字串以繞開 NLSC 鄰別偏差）
+    const acQueries = buildAutoCompleteQueries(queryAddr);
+    for (let i = 0; i < acQueries.length; i++) {
+      if (i > 0) await new Promise(r => setTimeout(r, 200));
+      const acList = await gasJsonpDoorplateAutoComplete(acQueries[i], 8000);
+      const officialAddr = pickBestAutoCompleteCandidate(queryAddr, acList);
+      if (officialAddr) {
+        const d1 = await gasJsonpDoorplateSingle(officialAddr, 10000);
+        if (isExactHit(d1)) {
+          return { data: d1, hadTransportError: false };
+        }
+        if (isParentHit(d1)) {
+          bestParentResults = mergeDoorplateResults(bestParentResults, trimDoorplateResults(d1.results));
+        }
+        if (d1) lastData = d1;
+        if (/[０-９\d]+鄰/.test(officialAddr)) {
+          const noLin = officialAddr.replace(/[０-９\d]+鄰/g, "");
+          const d2 = await gasJsonpDoorplateSingle(noLin, 10000);
+          if (isExactHit(d2)) {
+            return { data: d2, hadTransportError: false };
+          }
+          if (isParentHit(d2)) {
+            bestParentResults = mergeDoorplateResults(bestParentResults, trimDoorplateResults(d2.results));
+          }
+          if (d2) lastData = d2;
+        }
+        break;
+      }
+    }
+
+    // 若國土測繪確實無正門牌、僅存在同母號子門牌，保留合併後之子門牌候選（交由上層 300m 檢核）
+    if (bestParentResults.length > 0) {
+      return { data: { ok: true, results: bestParentResults }, hadTransportError: false };
+    }
+    return { data: lastData, hadTransportError: !isValidDoorplateResponse(lastData) };
   }
 
   // 建立門牌與桿號查詢快取，避免重複地址反覆呼叫網路
   const doorplateCache = new Map();
+  const doorplateInFlight = new Map();
   const poleSearchCache = new Map();
+
+  function trimDoorplateResults(results) {
+    if (!Array.isArray(results)) return [];
+    const out = [];
+    for (let i = 0; i < results.length && out.length < 25; i++) {
+      const it = results[i];
+      const x = it && it.x !== null && it.x !== "" ? Number(it.x) : NaN;
+      const y = it && it.y !== null && it.y !== "" ? Number(it.y) : NaN;
+      if (Number.isFinite(x) && Number.isFinite(y)) {
+        out.push({ x, y, address: String((it && it.address) || "") });
+      }
+    }
+    return out;
+  }
+
+  // 持久層門牌快取（v4 獨立 IndexedDB：禁止僅命中子門牌即提早快取／結束，必須先嘗試「臺」與 AutoComplete；自動刪除舊版 v1/v2/v3）
+  const DoorplateGeoCache = (() => {
+    const DB_NAME = "taipower_doorplate_cache_v4";
+    const DB_VERSION = 1;
+    const STORE = "doorplates";
+    const TTL_MS = 90 * 24 * 60 * 60 * 1000;
+    const MAX_ENTRIES = 20000;
+    let dbPromise = null;
+
+    try {
+      if (typeof indexedDB !== "undefined" && indexedDB && typeof indexedDB.deleteDatabase === "function") {
+        indexedDB.deleteDatabase("taipower_doorplate_cache_v1");
+        indexedDB.deleteDatabase("taipower_doorplate_cache_v2");
+        indexedDB.deleteDatabase("taipower_doorplate_cache_v3");
+      }
+    } catch {}
+
+    function open() {
+      if (dbPromise) return dbPromise;
+      dbPromise = new Promise((resolve) => {
+        try {
+          if (typeof indexedDB === "undefined" || !indexedDB) return resolve(null);
+          const req = indexedDB.open(DB_NAME, DB_VERSION);
+          req.onupgradeneeded = () => {
+            const db = req.result;
+            if (!db.objectStoreNames.contains(STORE)) {
+              const store = db.createObjectStore(STORE, { keyPath: "key" });
+              store.createIndex("updatedAt", "updatedAt", { unique: false });
+            }
+          };
+          req.onsuccess = () => resolve(req.result);
+          req.onerror = () => resolve(null);
+          req.onblocked = () => resolve(null);
+        } catch {
+          resolve(null);
+        }
+      });
+      return dbPromise;
+    }
+
+    async function get(key) {
+      if (!key) return null;
+      const db = await open();
+      if (!db) return null;
+      return new Promise((resolve) => {
+        try {
+          const tx = db.transaction(STORE, "readonly");
+          const req = tx.objectStore(STORE).get(key);
+          req.onsuccess = () => {
+            const rec = req.result;
+            if (!rec || !Array.isArray(rec.results) || rec.results.length === 0) return resolve(null);
+            if (!Number.isFinite(rec.updatedAt) || (Date.now() - rec.updatedAt) >= TTL_MS) return resolve(null);
+            const trimmed = trimDoorplateResults(rec.results);
+            resolve(trimmed.length > 0 ? trimmed : null);
+          };
+          req.onerror = () => resolve(null);
+        } catch {
+          resolve(null);
+        }
+      });
+    }
+
+    async function set(key, results) {
+      if (!key) return false;
+      const trimmed = trimDoorplateResults(results);
+      if (trimmed.length === 0) return false;
+      const db = await open();
+      if (!db) return false;
+      return new Promise((resolve) => {
+        try {
+          const tx = db.transaction(STORE, "readwrite");
+          tx.objectStore(STORE).put({ key, results: trimmed, updatedAt: Date.now() });
+          tx.oncomplete = () => resolve(true);
+          tx.onerror = () => resolve(false);
+          tx.onabort = () => resolve(false);
+        } catch {
+          resolve(false);
+        }
+      });
+    }
+
+    async function count() {
+      const db = await open();
+      if (!db) return 0;
+      return new Promise((resolve) => {
+        try {
+          const tx = db.transaction(STORE, "readonly");
+          const req = tx.objectStore(STORE).count();
+          req.onsuccess = () => resolve(Number(req.result) || 0);
+          req.onerror = () => resolve(0);
+        } catch {
+          resolve(0);
+        }
+      });
+    }
+
+    async function clear() {
+      const db = await open();
+      if (!db) return false;
+      return new Promise((resolve) => {
+        try {
+          const tx = db.transaction(STORE, "readwrite");
+          tx.objectStore(STORE).clear();
+          tx.oncomplete = () => resolve(true);
+          tx.onerror = () => resolve(false);
+        } catch {
+          resolve(false);
+        }
+      });
+    }
+
+    async function pruneIfNeeded() {
+      const db = await open();
+      if (!db) return 0;
+      const total = await count();
+      const excess = total - MAX_ENTRIES;
+      if (excess <= 0) return 0;
+      return new Promise((resolve) => {
+        try {
+          let deleted = 0;
+          const tx = db.transaction(STORE, "readwrite");
+          const idx = tx.objectStore(STORE).index("updatedAt");
+          const req = idx.openCursor();
+          req.onsuccess = () => {
+            const cursor = req.result;
+            if (cursor && deleted < excess) {
+              cursor.delete();
+              deleted++;
+              cursor.continue();
+            }
+          };
+          tx.oncomplete = () => resolve(deleted);
+          tx.onerror = () => resolve(deleted);
+        } catch {
+          resolve(0);
+        }
+      });
+    }
+
+    return { open, get, set, count, clear, pruneIfNeeded };
+  })();
 
   const digitToChinese = {
     "1": "一", "2": "二", "3": "三", "4": "四", "5": "五",
@@ -1044,12 +1530,45 @@
     [/^新北(?!市)/g, "新北市"]
   ];
 
+  const chineseDigitMap = { "零": 0, "〇": 0, "一": 1, "二": 2, "兩": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9 };
+  function chineseNumToArabic(cn) {
+    const s = String(cn || "");
+    if (!s) return s;
+    const idx = s.indexOf("十");
+    if (idx !== -1) {
+      const tens = idx === 0 ? 1 : (chineseDigitMap[s[0]] || 0);
+      const ones = idx === s.length - 1 ? 0 : (chineseDigitMap[s[s.length - 1]] || 0);
+      const val = tens * 10 + ones;
+      return val > 0 ? String(val) : s;
+    }
+    if (s.length === 1 && s in chineseDigitMap) return String(chineseDigitMap[s]);
+    return s;
+  }
+
   function cleanAddrStr(s) {
     let str = String(s || "").normalize("NFKC")
+      .replace(/\uf310/g, "廍")
+      .replace(/\uf461|𦰡/g, "那")
+      .replace(/\uf46d/g, "刣")
+      .replace(/[–—−]/g, "-")
       .replace(/[台臺]/g, "台")
       .replace(/[腳脚]/g, "腳")
       .replace(/[峰峯]/g, "峰")
-      .replace(/[庄莊]/g, "庄")
+      .replace(/[庄庒莊]/g, "庄")
+      .replace(/[藔寮]/g, "寮")
+      .replace(/[袓祖]/g, "祖")
+      .replace(/[裏裡]/g, "裡")
+      .replace(/[墻牆]/g, "牆")
+      .replace(/[内內]/g, "內")
+      .replace(/[邨村]/g, "村")
+      .replace(/[塩鹽]/g, "鹽")
+      .replace(/[効效]/g, "效")
+      .replace(/[鷄雞]/g, "雞")
+      .replace(/[宝寶]/g, "寶")
+      .replace(/[双雙]/g, "雙")
+      .replace(/[万萬]/g, "萬")
+      .replace(/[丰豐]/g, "豐")
+      .replace(/口碑/g, "口埤")
       .replace(/[館舘]/g, "館")
       .replace(/[廓廍]/g, "廍")
       .replace(/[溝沟]/g, "溝")
@@ -1061,16 +1580,98 @@
       str = str.replace(re, rep);
     }
 
+    // 修正倒裝區名＋縣市（例如「新化區台南市山腳里…」→「台南市新化區山腳里…」）
+    str = str.replace(/^([\u4e00-\u9fff]{1,3}區)(台南市)/, "$2$1");
+    // 修正重複「台南」（例如「台南市台南安定區…」→「台南市安定區…」、「台南市永康區台南中正路…」→「台南市永康區中正路…」）
+    str = str.replace(/^台南市台南(?=[\u4e00-\u9fff]{1,3}區)/, "台南市");
+    str = str.replace(/^(台南市[\u4e00-\u9fff]{1,3}區)台南(?![市區])/, "$1");
+    // 修正台南市 2 字區名漏寫「區」（僅限緊接路／街／巷／弄／里／大道，不動「學甲寮段」「歸仁南段」「北安路」）
+    str = str.replace(
+      /^台南市(中西|安平|安南|永康|歸仁|新化|左鎮|玉井|楠西|南化|仁德|關廟|龍崎|官田|麻豆|佳里|西港|七股|將軍|學甲|北門|新營|後壁|白河|東山|六甲|下營|柳營|鹽水|善化|大內|山上|新市|安定)(?!區|寮段|段|南段|北段|東段|西段)(?=[\u4e00-\u9fff]+(?:路|街|巷|弄|里|大道))/,
+      "台南市$1區"
+    );
+
     // 支援「第1段 / 第一段」去除「第」字
     str = str.replace(/第([一二三四五六七八九十\d]+)段/g, "$1段");
     // 將阿拉伯數字段 (1段~10段) 自動轉換為國字段 (一段~十段)，100% 契合內政部國土測繪圖資
     str = str.replace(/([1-9]|10)段/g, (_, num) => `${digitToChinese[num]}段`);
+    // 將國字巷／弄（如「一弄」「二十一巷」）轉為阿拉伯數字（如「1弄」「21巷」），契合 NLSC 查詢與比對
+    str = str.replace(/([一二三四五六七八九十]+)(巷|弄)/g, (_, cn, unit) => `${chineseNumToArabic(cn)}${unit}`);
 
     return str;
   }
 
+  // 臺南市 37 區 3 碼郵遞區號對照表（供補查變體使用，繞開國土測繪偶發錯路索引與 GAS 舊快取）
+  const TAINAN_DISTRICT_ZIP = {
+    "中西區": "700", "東區": "701", "南區": "702", "北區": "704", "安平區": "708", "安南區": "709",
+    "永康區": "710", "歸仁區": "711", "新化區": "712", "左鎮區": "713", "玉井區": "714", "楠西區": "715",
+    "南化區": "716", "仁德區": "717", "關廟區": "718", "龍崎區": "719", "官田區": "720", "麻豆區": "721",
+    "佳里區": "722", "西港區": "723", "七股區": "724", "將軍區": "725", "學甲區": "726", "北門區": "727",
+    "新營區": "730", "後壁區": "731", "白河區": "732", "東山區": "733", "六甲區": "734", "下營區": "735",
+    "柳營區": "736", "鹽水區": "737", "善化區": "741", "大內區": "742", "山上區": "743", "新市區": "744",
+    "安定區": "745"
+  };
+
+  function normalizeDoorplateQueryKey(addr) {
+    let s = cleanAddrStr(addr);
+    if (!s) return "";
+    // 1. 去除開頭 3~6 碼郵遞區號（首輪統一以乾淨縣市區路號查詢；補查階段自動改送 3 碼郵遞區號變體）
+    s = s.replace(/^\d{3,6}(?=[\u4e00-\u9fff])/, "");
+    // 2. 合併門牌多號寫法（例如「213‧215號」→「213號」，不影響「-」「之」子門牌）
+    s = s.replace(/(\d+)[‧・、，,]\d+號/g, "$1號");
+    // 3. 含「號」標準門牌：保留到「號」及緊接其後的子門牌（如 47號之1 / 47-1號 / 47之1號），
+    //    排除樓層/室別/公用附記（如 60號一樓 / 60號3F / 60號B1 / 60號之12樓 / 60號公用）
+    const mNo = s.match(/^(.*?\d+(?:[-－之]\d+)?號)(?:([-－之]\d+)(?![\d樓層Ff室]))?/);
+    if (mNo) {
+      const base = mNo[1];
+      const subAfterNo = mNo[2] || "";
+      s = /\d+[-－之]\d+號$/.test(base) ? base : (base + subAfterNo);
+    } else {
+      s = s.replace(/(?:地下[一二三四五六七八九十\d]*[樓層]?|[Bb]\d+|[一二三四五六七八九十\d]+(?:[-－至到、][一二三四五六七八九十\d]+)?[樓層Ff]|頂樓|夾層|騎樓|公用|公設|電梯|梯間).*$/g, "");
+    }
+    return s.trim();
+  }
+
+  function buildZipDoorplateQuery(queryAddr) {
+    const bare = String(queryAddr || "").replace(/^\d{3,6}(?=[\u4e00-\u9fff])/, "").trim();
+    if (!bare) return "";
+    const { county, district } = extractCountyDistrict(bare);
+    if ((!county || county === "台南市") && district && TAINAN_DISTRICT_ZIP[district]) {
+      return TAINAN_DISTRICT_ZIP[district] + bare;
+    }
+    return "";
+  }
+
+  function toDoorplateCacheKey(queryAddr) {
+    let k = String(queryAddr || "");
+    k = k.replace(/^\d{3,6}(?=[\u4e00-\u9fff])/, "");
+    k = k.replace(/(\d+)號[-－之](\d+)$/, "$1-$2號");
+    k = k.replace(/(\d+)[-－之](\d+)號$/, "$1-$2號");
+    return k;
+  }
+
+  window.__BatchDoorplateCache = {
+    clear: () => DoorplateGeoCache.clear(),
+    clearMemory: () => { doorplateCache.clear(); doorplateInFlight.clear(); },
+    count: () => DoorplateGeoCache.count(),
+    resetBatchApiSupport: () => { gasBatchApiSupported = null; },
+    getBatchApiSupported: () => gasBatchApiSupported,
+    normalizeDoorplateQueryKey,
+    buildZipDoorplateQuery,
+    toDoorplateCacheKey,
+    cleanAddrStr,
+    extractCountyDistrict,
+    extractVillage,
+    extractStreetOrVillage,
+    isLandParcelAddress,
+    parseLandParcelInfo,
+    findBestDoorplateMatch,
+    hasVerifiedDoorplateMatch,
+    hasExactFullDoorplateMatch
+  };
+
   function extractCountyDistrict(addr) {
-    const norm = cleanAddrStr(addr);
+    const norm = cleanAddrStr(addr).replace(/^\d{3,6}(?=[\u4e00-\u9fff])/, "");
     let county = "";
     let district = "";
 
@@ -1078,19 +1679,37 @@
     if (cm) {
       county = cm[1];
       const rest = norm.slice(cm.index + cm[1].length);
-      const dm = rest.match(/^([^市縣]+?[區鄉鎮市])/);
-      if (dm) district = dm[1];
+      if (county.endsWith("市")) {
+        const dm = rest.match(/^([\u4e00-\u9fff]{1,3}?區)/);
+        if (dm) district = dm[1];
+      } else {
+        const dm = rest.match(/^([\u4e00-\u9fff]{1,3}?區)/) || rest.match(/^([\u4e00-\u9fff]{1,3}?[鄉鎮市])/);
+        if (dm) district = dm[1];
+      }
     } else {
-      const dm = norm.match(/^([^市縣]+?[區鄉鎮市])/);
+      const dm = norm.match(/^([\u4e00-\u9fff]{1,3}?區)/) || norm.match(/^([\u4e00-\u9fff]{1,3}?[鄉鎮市])/);
       if (dm) district = dm[1];
     }
     return { county, district };
   }
 
+  function stripCountyDistrict(normAddr) {
+    let s = String(normAddr || "").replace(/^\d{3,6}(?=[\u4e00-\u9fff])/, "");
+    const { county, district } = extractCountyDistrict(s);
+    if (county && s.startsWith(county)) s = s.slice(county.length);
+    if (district && s.startsWith(district)) s = s.slice(district.length);
+    return s;
+  }
+
+  function extractVillage(addr) {
+    const s = stripCountyDistrict(cleanAddrStr(addr));
+    const m = s.match(/^([\u4e00-\u9fff]{1,5}?里)(?:\d+鄰)?/);
+    return m ? m[1] : "";
+  }
+
   function extractStreetOrVillage(addr) {
-    let s = cleanAddrStr(addr);
-    s = s.replace(/^.*?[縣市]/, "").replace(/^.*?[區鄉鎮市]/, "");
-    s = s.replace(/^.*?里(?:\d+鄰)?/, "");
+    let s = stripCountyDistrict(cleanAddrStr(addr));
+    s = s.replace(/^[\u4e00-\u9fff]{1,5}?里(?:\d+鄰)?/, "");
     s = s.replace(/\d.*$/, "");
     return s;
   }
@@ -1144,9 +1763,8 @@
   }
 
   function canonicalStreetLaneNo(s) {
-    let str = cleanAddrStr(s);
-    str = str.replace(/^.*?[縣市]/, "").replace(/^.*?[區鄉鎮市]/, "");
-    str = str.replace(/^.*?里(?:\d+鄰)?/, "");
+    let str = stripCountyDistrict(cleanAddrStr(s));
+    str = str.replace(/^[\u4e00-\u9fff]{1,5}?里(?:\d+鄰)?/, "");
     str = str.replace(/(\d+)號[-－之](\d+)(?:號)?/g, "$1-$2號");
     str = str.replace(/(\d+)[-－之](\d+)號?/g, "$1-$2號");
     str = str.replace(/[號].*?(?:[一二三四五六七八九十\d]+(?:[-－至到、][一二三四五六七八九十\d]+)?(?:樓|層|[Ff])).*$/g, "號");
@@ -1170,6 +1788,7 @@
     const { county, district } = extractCountyDistrict(rawAddr);
     const targetCanonical = canonicalAddr(rawAddr);
     const targetStreetNo = canonicalStreetLaneNo(rawAddr);
+    const targetVillage = extractVillage(rawAddr);
     const targetStreet = extractStreetOrVillage(rawAddr);
     const targetSection = extractSection(rawAddr);
     const targetLane = extractLane(rawAddr);
@@ -1177,6 +1796,17 @@
     const targetNum = extractDoorplateNumber(rawAddr);
 
     if (!targetNum) return null;
+
+    // 無路名僅含「里」的鄉村門牌（例如「安定區港口里404-3號」「歸仁區看西里18號」）：
+    // 必須同里，且候選不可為路／街／大道門牌（避免誤配「看西里10鄰成功五街18號」；允許「港口里15鄰港口404號之3」）
+    function isVillageCompatible(itemAddr) {
+      if (targetStreet === "" && targetVillage) {
+        if (!itemAddr.includes(targetVillage)) return false;
+        const itemStreet = extractStreetOrVillage(itemAddr);
+        if (/(?:路|街|大道)/.test(itemStreet)) return false;
+      }
+      return true;
+    }
 
     // 嚴格巷弄與路段階層相容性檢查：
     // 1. 若原始地址沒寫「段」，候選門牌不可跨段；若有寫「段」，必須完全相同
@@ -1199,6 +1829,7 @@
       const itemAddr = cleanAddrStr(item.address);
       if (county && !itemAddr.includes(county)) continue;
       if (district && !itemAddr.includes(district)) continue;
+      if (!isVillageCompatible(itemAddr)) continue;
       if (!isLaneAlleySectionCompatible(itemAddr)) continue;
 
       if (canonicalAddr(item.address) === targetCanonical || canonicalStreetLaneNo(item.address) === targetStreetNo) {
@@ -1216,6 +1847,7 @@
       const itemAddr = cleanAddrStr(item.address);
       if (county && !itemAddr.includes(county)) continue;
       if (district && !itemAddr.includes(district)) continue;
+      if (!isVillageCompatible(itemAddr)) continue;
       if (targetStreet && !itemAddr.includes(targetStreet)) continue;
       if (!isLaneAlleySectionCompatible(itemAddr)) continue;
 
@@ -1234,6 +1866,7 @@
       const itemAddr = cleanAddrStr(item.address);
       if (county && !itemAddr.includes(county)) continue;
       if (district && !itemAddr.includes(district)) continue;
+      if (!isVillageCompatible(itemAddr)) continue;
       if (targetStreet && !itemAddr.includes(targetStreet)) continue;
       if (!isLaneAlleySectionCompatible(itemAddr)) continue;
 
@@ -1250,34 +1883,231 @@
     return null;
   }
 
-  async function geocodeDoorplate(addr, expectedPt) {
-    const cleanAddr = cleanAddrStr(addr);
-    if (!cleanAddr) return null;
+  // 寫入快取前必須先確認回傳候選中確實有路名與門牌相符項目（絕不把錯路垃圾結果寫入快取）
+  function hasVerifiedDoorplateMatch(queryAddr, results) {
+    if (!Array.isArray(results) || results.length === 0) return false;
+    return Boolean(findBestDoorplateMatch(queryAddr, results, null));
+  }
 
-    if (doorplateCache.has(cleanAddr)) {
-      const cached = doorplateCache.get(cleanAddr);
-      if (cached && expectedPt && getDistanceKm(cached.lat, cached.lng, expectedPt.lat, expectedPt.lng) > 0.3) {
-        return null;
+  // 檢查候選中是否已包含「完整門牌號碼完全相符」之項目（區分「精確地址偏離>300m」與「僅命中遙遠子門牌如 57號之10」）
+  function hasExactFullDoorplateMatch(queryAddr, results) {
+    if (!Array.isArray(results) || results.length === 0) return false;
+    const { county, district } = extractCountyDistrict(queryAddr);
+    const targetCanonical = canonicalAddr(queryAddr);
+    const targetStreetNo = canonicalStreetLaneNo(queryAddr);
+    const targetVillage = extractVillage(queryAddr);
+    const targetStreet = extractStreetOrVillage(queryAddr);
+    const targetSection = extractSection(queryAddr);
+    const targetLane = extractLane(queryAddr);
+    const targetAlley = extractAlley(queryAddr);
+    const targetNum = extractDoorplateNumber(queryAddr);
+    if (!targetNum) return false;
+
+    for (const item of results) {
+      if (!Number.isFinite(item.x) || !Number.isFinite(item.y)) continue;
+      const itemAddr = cleanAddrStr(item.address);
+      if (county && !itemAddr.includes(county)) continue;
+      if (district && !itemAddr.includes(district)) continue;
+      if (targetStreet === "" && targetVillage) {
+        if (!itemAddr.includes(targetVillage)) continue;
+        if (/(?:路|街|大道)/.test(extractStreetOrVillage(itemAddr))) continue;
       }
-      return cached;
-    }
+      if (targetSection && extractSection(itemAddr) !== targetSection) continue;
+      const itemLane = extractLane(itemAddr);
+      if ((targetLane === "" && itemLane !== "") || (targetLane !== "" && itemLane !== targetLane)) continue;
+      const itemAlley = extractAlley(itemAddr);
+      if ((targetAlley === "" && itemAlley !== "") || (targetAlley !== "" && itemAlley !== targetAlley)) continue;
 
-    // 優先管道：GAS JSONP 經由代理向內政部國土測繪圖資查詢（無 CORS 限制）
-    try {
-      const data = await gasJsonpDoorplate(cleanAddr);
-      if (data && (data.ok || Array.isArray(data.results)) && Array.isArray(data.results) && data.results.length > 0) {
-        const item = findBestDoorplateMatch(cleanAddr, data.results, expectedPt);
-        if (item && Number.isFinite(item.x) && Number.isFinite(item.y)) {
-          const res = { lat: item.y, lng: item.x, fullAddr: item.address || cleanAddr };
-          doorplateCache.set(cleanAddr, res);
-          return res;
+      if (canonicalAddr(item.address) === targetCanonical || canonicalStreetLaneNo(item.address) === targetStreetNo) {
+        return true;
+      }
+      if (targetStreet && !itemAddr.includes(targetStreet)) continue;
+      const itemNum = extractDoorplateNumber(item.address);
+      if (itemNum && itemNum.full === targetNum.full) return true;
+    }
+    return false;
+  }
+
+  function mergeDoorplateResults(baseList, extraList) {
+    const out = [];
+    const seen = new Set();
+    for (const list of [baseList, extraList]) {
+      if (!Array.isArray(list)) continue;
+      for (const it of list) {
+        if (!it || !Number.isFinite(it.x) || !Number.isFinite(it.y)) continue;
+        const sig = `${it.address}|${it.x}|${it.y}`;
+        if (seen.has(sig)) continue;
+        seen.add(sig);
+        out.push(it);
+      }
+    }
+    return out.slice(0, 25);
+  }
+
+  // 當僅命中遙遠子門牌（>300m）時，透過 AutoComplete 檢查最多 3 個候選門牌以救回 300m 內之正確住戶／鄰近子門牌
+  async function rescueDoorplateByAutoComplete(queryAddr, expectedPt) {
+    const acQueries = buildAutoCompleteQueries(queryAddr);
+    const candidates = [];
+    const seenCand = new Set();
+    for (let i = 0; i < acQueries.length && candidates.length < 3; i++) {
+      if (i > 0) await new Promise(r => setTimeout(r, 180));
+      const acList = await gasJsonpDoorplateAutoComplete(acQueries[i], 8000);
+      for (const rawCand of acList) {
+        const addr = String(rawCand || "").trim();
+        if (!addr || seenCand.has(addr)) continue;
+        const hit = findBestDoorplateMatch(queryAddr, [{ address: addr, x: 120.3, y: 23.0 }], null);
+        if (hit) {
+          seenCand.add(addr);
+          candidates.push(addr);
+          if (candidates.length >= 3) break;
         }
       }
-    } catch (e) {
-      console.warn("門牌查詢失敗：", e.message);
     }
-    // 嚴防負向快取：連線逾時或暫時性異常時絕不寫入 null，僅保留有效結果於快取中
-    return null;
+
+    let collected = [];
+    for (let i = 0; i < candidates.length; i++) {
+      if (i > 0) await new Promise(r => setTimeout(r, 180));
+      const candAddr = candidates[i];
+      const tries = [candAddr];
+      if (/[０-９\d]+鄰/.test(candAddr)) {
+        tries.push(candAddr.replace(/[０-９\d]+鄰/g, ""));
+      }
+      for (const word of tries) {
+        const d = await gasJsonpDoorplateSingle(word, 10000);
+        if (hasNonEmptyDoorplateResults(d)) {
+          const trimmed = trimDoorplateResults(d.results);
+          collected = mergeDoorplateResults(collected, trimmed);
+          if (findBestDoorplateMatch(queryAddr, collected, expectedPt)) {
+            return collected;
+          }
+        }
+        await new Promise(r => setTimeout(r, 120));
+      }
+    }
+    return collected;
+  }
+
+  async function geocodeDoorplateWithMeta(addr, expectedPt, opts = {}) {
+    const queryAddr = normalizeDoorplateQueryKey(addr);
+    if (!queryAddr) {
+      return { geo: null, fromNetwork: false, fromCache: false, hadTransportError: false };
+    }
+    const cacheKey = toDoorplateCacheKey(queryAddr);
+    const runMissSet = opts && opts.runMissSet ? opts.runMissSet : null;
+    const runRescueTriedSet = opts && opts.runRescueTriedSet ? opts.runRescueTriedSet : null;
+
+    const tryRescueIfParentMismatch = async (cachedResults) => {
+      if (!expectedPt || hasExactFullDoorplateMatch(queryAddr, cachedResults)) return null;
+      if (runRescueTriedSet && runRescueTriedSet.has(cacheKey)) return null;
+      if (runRescueTriedSet) runRescueTriedSet.add(cacheKey);
+      if (opts && typeof opts.beforeNetwork === "function") {
+        await opts.beforeNetwork();
+      }
+      const rescued = await rescueDoorplateByAutoComplete(queryAddr, expectedPt);
+      if (rescued.length > 0 && hasVerifiedDoorplateMatch(queryAddr, rescued)) {
+        const merged = mergeDoorplateResults(cachedResults, rescued);
+        doorplateCache.set(cacheKey, merged);
+        DoorplateGeoCache.set(cacheKey, merged);
+        return findBestDoorplateMatch(queryAddr, merged, expectedPt);
+      }
+      return null;
+    };
+
+    // 1. 記憶體快取命中（仍完整執行 300m 電桿距離檢核；若僅命中遙遠子門牌則啟動 AutoComplete 救援）
+    if (doorplateCache.has(cacheKey)) {
+      const cachedResults = doorplateCache.get(cacheKey);
+      let item = findBestDoorplateMatch(queryAddr, cachedResults, expectedPt);
+      let rescuedNet = false;
+      if (!item && expectedPt && !hasExactFullDoorplateMatch(queryAddr, cachedResults)) {
+        item = await tryRescueIfParentMismatch(cachedResults);
+        rescuedNet = true;
+      }
+      return {
+        geo: item ? { lat: item.y, lng: item.x, fullAddr: item.address || queryAddr } : null,
+        fromNetwork: rescuedNet,
+        fromCache: !rescuedNet,
+        hadTransportError: false
+      };
+    }
+
+    // 2. 本次批次內已確認查無（絕不寫入持久快取，下次執行仍會重新查詢）
+    if (runMissSet && runMissSet.has(cacheKey)) {
+      return { geo: null, fromNetwork: false, fromCache: true, hadTransportError: false };
+    }
+
+    // 3. IndexedDB 持久快取命中
+    const idbResults = await DoorplateGeoCache.get(cacheKey);
+    if (Array.isArray(idbResults) && idbResults.length > 0) {
+      doorplateCache.set(cacheKey, idbResults);
+      let item = findBestDoorplateMatch(queryAddr, idbResults, expectedPt);
+      let rescuedNet = false;
+      if (!item && expectedPt && !hasExactFullDoorplateMatch(queryAddr, idbResults)) {
+        item = await tryRescueIfParentMismatch(idbResults);
+        rescuedNet = true;
+      }
+      return {
+        geo: item ? { lat: item.y, lng: item.x, fullAddr: item.address || queryAddr } : null,
+        fromNetwork: rescuedNet,
+        fromCache: !rescuedNet,
+        hadTransportError: false
+      };
+    }
+
+    // 4. 進行中請求合併（同棟多戶/多樓層併發時共用單一網路請求）
+    if (doorplateInFlight.has(cacheKey)) {
+      const shared = await doorplateInFlight.get(cacheKey);
+      const item = findBestDoorplateMatch(queryAddr, shared.results, expectedPt);
+      return {
+        geo: item ? { lat: item.y, lng: item.x, fullAddr: item.address || queryAddr } : null,
+        fromNetwork: false,
+        fromCache: true,
+        hadTransportError: shared.hadTransportError
+      };
+    }
+
+    // 5. 優先管道：GAS JSONP 經由代理向內政部國土測繪圖資查詢（無 CORS 限制）
+    const reqPromise = (async () => {
+      try {
+        if (opts && typeof opts.beforeNetwork === "function") {
+          await opts.beforeNetwork();
+        }
+        const { data, hadTransportError } = await gasJsonpDoorplate(queryAddr, addr);
+        const trimmed = (data && (data.ok || Array.isArray(data.results)))
+          ? trimDoorplateResults(data.results)
+          : [];
+        if (trimmed.length > 0 && hasVerifiedDoorplateMatch(queryAddr, trimmed)) {
+          doorplateCache.set(cacheKey, trimmed);
+          DoorplateGeoCache.set(cacheKey, trimmed);
+        } else if (!hadTransportError && runMissSet) {
+          // 僅於「確定回應無符合門牌」時加入本輪 miss 集合；絕不寫入持久快取
+          runMissSet.add(cacheKey);
+        }
+        return { results: trimmed, hadTransportError };
+      } catch (e) {
+        console.warn("門牌查詢失敗：", e.message);
+        return { results: [], hadTransportError: true };
+      } finally {
+        doorplateInFlight.delete(cacheKey);
+      }
+    })();
+    doorplateInFlight.set(cacheKey, reqPromise);
+
+    const live = await reqPromise;
+    let item = findBestDoorplateMatch(queryAddr, live.results, expectedPt);
+    if (!item && expectedPt && live.results.length > 0 && !hasExactFullDoorplateMatch(queryAddr, live.results)) {
+      item = await tryRescueIfParentMismatch(live.results);
+    }
+    return {
+      geo: item ? { lat: item.y, lng: item.x, fullAddr: item.address || queryAddr } : null,
+      fromNetwork: true,
+      fromCache: false,
+      hadTransportError: live.hadTransportError
+    };
+  }
+
+  async function geocodeDoorplate(addr, expectedPt) {
+    const res = await geocodeDoorplateWithMeta(addr, expectedPt);
+    return res.geo;
   }
 
   // 自動解析 Excel 複製出來的文字 (TSV/CSV/Tab 分隔)
@@ -1418,6 +2248,8 @@
           seqNo: seq,
           uid: "bm_" + Date.now() + "_" + Math.random().toString(36).slice(2, 8) + "_" + seq,
           inspected: false,
+          notFound: false,
+          notFoundNote: "",
           custNo,
           addr,
           pole,
@@ -1460,15 +2292,36 @@
     } catch {}
     return window.innerWidth <= 768 ? "compact" : "full";
   }
+  const BATCH_LIST_PAGE_SIZE = 80;
+  let _batchListFilteredItems = [];
+  let _batchListRenderedCount = 0;
+  let _batchListObserver = null;
+  let _batchPhotosByUidCache = new Map();
+  const _expandedBatchCardUids = new Set();
+
+  const BATCH_LABEL_MODES = ["auto", "pins", "hidden"];
+  const BATCH_LABEL_MODE_KEY = "tp_batch_label_mode_v1";
+  function readSavedBatchLabelMode() {
+    try {
+      const v = localStorage.getItem(BATCH_LABEL_MODE_KEY);
+      return BATCH_LABEL_MODES.includes(v) ? v : "auto";
+    } catch (e) {
+      return "auto";
+    }
+  }
+  const _initialBatchLabelMode = readSavedBatchLabelMode();
   const state = {
     records: [],
     layerGroup: null,
     isProcessing: false,
-    showLabels: true,       // 是否顯示批次地址標籤與定位標記
+    labelMode: _initialBatchLabelMode, // 批次標籤模式: "auto"(自動) | "pins"(只圖標) | "hidden"(全隱藏)
+    showLabels: _initialBatchLabelMode !== "hidden", // 是否顯示批次定位標記（全隱藏模式為 false）
     bgLabelsHidden: true,   // 是否已隱藏底圖設備標籤
     activeFilters: {},      // 當前多條件篩選狀態: { [colKey]: Set([selectedValues]) }
+    filterDisplayMode: "hide", // 篩選地圖顯示模式: "hide"(只看符合) | "highlight"(高亮顯示全部)
     hideInspected: true,    // 是否隱藏已跑/已巡檢點位 (符合現場巡檢跑過隱藏之直覺體驗)
-    photoStatusFilter: "all", // 拍照狀態快速篩選: "all" | "no_photo" | "has_photo" | "today_photo"
+    patrolStatusFilter: "all", // 巡檢進度篩選: "all" | "pending" | "done" (可與 photoStatusFilter 疊加，支援「已跑＋未拍」)
+    photoStatusFilter: "all", // 拍照狀態快速篩選: "all" | "no_photo" | "has_photo" | "today_photo" | "not_found"
     quickSearchQuery: "",   // 批次清單單行快速搜尋關鍵字（支援免 "-" 搜電號）
     orphanPhotoCount: 0,    // 殘留幽靈個人相片數（不屬於當前清單且非 share_）
     orphanPhotoBytes: 0,    // 殘留幽靈個人相片總容量
@@ -1489,6 +2342,9 @@
   const SHARE_REGISTRY_LS_KEY = "tp_share_registry_v1";
   function getShareInspectedKey(shareHash) {
     return "tp_share_inspected_" + String(shareHash || "");
+  }
+  function getShareNotFoundKey(shareHash) {
+    return "tp_share_not_found_" + String(shareHash || "");
   }
   function getShareUidPrefix(shareHash) {
     return "share_" + String(shareHash || "") + "_";
@@ -1516,6 +2372,7 @@
   async function purgeShareLocalData(shareHash) {
     if (!shareHash) return 0;
     try { localStorage.removeItem(getShareInspectedKey(shareHash)); } catch {}
+    try { localStorage.removeItem(getShareNotFoundKey(shareHash)); } catch {}
     try { sessionStorage.removeItem("tp_guest_inspected_" + shareHash); } catch {}
     const reg = readShareRegistry();
     if (reg[shareHash]) {
@@ -1525,7 +2382,10 @@
     if (window.BatchPhotoDB && typeof window.BatchPhotoDB.deletePhotosByPrefix === "function") {
       try {
         return await window.BatchPhotoDB.deletePhotosByPrefix(getShareUidPrefix(shareHash));
-      } catch {}
+      } catch (err) {
+        console.error("清除派工暫存相片失敗：", err);
+        throw err;
+      }
     }
     return 0;
   }
@@ -1624,6 +2484,7 @@
     filterVisibleCount: null,
     filterTotalCount: null,
     filterResetQuickBtn: null,
+    filterModeQuickBtn: null,
     filterDrawer: null,
     filterBackdrop: null,
     filterCloseBtn: null,
@@ -1684,6 +2545,7 @@
     controls.filterVisibleCount = document.getElementById("batchFilterVisibleCount");
     controls.filterTotalCount = document.getElementById("batchFilterTotalCount");
     controls.filterResetQuickBtn = document.getElementById("batchFilterResetQuickBtn");
+    controls.filterModeQuickBtn = document.getElementById("batchFilterModeQuickBtn");
 
     controls.filterDrawer = document.getElementById("batchFilterDrawer");
     controls.filterBackdrop = document.getElementById("batchFilterBackdrop");
@@ -1727,6 +2589,7 @@
     controls.downloadJsonBtn = document.getElementById("batchDownloadJsonBtn");
     controls.restoreJsonBtn = document.getElementById("batchRestoreJsonBtn");
     controls.jsonFileInput = document.getElementById("batchJsonFileInput");
+    controls.patrolFilterGroup = document.getElementById("batchPatrolFilterGroup");
     controls.photoFilterRow = document.getElementById("batchPhotoFilterRow");
     controls.photoStorageStat = document.getElementById("batchPhotoStorageStat");
     controls.quickSearchInput = document.getElementById("batchQuickSearchInput");
@@ -1751,6 +2614,9 @@
       controls.viewModeBtn.title = isCompact
         ? "目前為精簡列表（一頁顯示多戶，點擊 ▾ 可展開單戶）；點擊切回完整大卡片"
         : "目前為完整大卡片；點擊切換精簡列表";
+    }
+    if (!isCompact) {
+      hydrateAllMountedBatchCards();
     }
   }
 
@@ -1785,6 +2651,8 @@
     if (open) {
       closeOtherPanels();
       syncBgLabelsBtnWithMap();
+    } else {
+      closeFilterDrawer();
     }
   }
 
@@ -1914,7 +2782,7 @@
     }
     const custFormatted = formatCustNo(r.custNo || "");
     const extraVals = r.extra && typeof r.extra === "object" ? Object.values(r.extra) : [];
-    const fields = [r.custNo, custFormatted, r.addr, r.code, r.pole, ...extraVals];
+    const fields = [r.custNo, custFormatted, r.addr, r.code, r.pole, r.notFoundNote, ...extraVals];
     for (let i = 0; i < fields.length; i++) {
       const val = fields[i];
       if (val == null || val === "") continue;
@@ -1957,16 +2825,41 @@
     if (rerender) applyBatchCardVisibility();
   }
 
+  function matchesPatrolStatusFilter(r) {
+    const pf = state.patrolStatusFilter || "all";
+    if (pf === "pending") return !r.inspected;
+    if (pf === "done") return Boolean(r.inspected);
+    return true;
+  }
+
+  function updatePatrolFilterUI() {
+    const active = state.patrolStatusFilter || "all";
+    const pendingBtn = document.getElementById("batchPatrolPendingBtn");
+    const doneBtn = document.getElementById("batchPatrolDoneBtn");
+    if (pendingBtn) {
+      const isAct = active === "pending";
+      pendingBtn.classList.toggle("is-active", isAct);
+      pendingBtn.setAttribute("aria-pressed", String(isAct));
+    }
+    if (doneBtn) {
+      const isAct = active === "done";
+      doneBtn.classList.toggle("is-active", isAct);
+      doneBtn.setAttribute("aria-pressed", String(isAct));
+    }
+  }
+
   function shouldHideRecordCard(r) {
     if (!r) return true;
-    if (r.filteredOut) return true;
+    const keepAllInHighlight = state.filterDisplayMode === "highlight" && hasActiveConditionFilter();
+    if (r.filteredOut && !keepAllInHighlight) return true;
     const hasQuickSearch = Boolean(String(state.quickSearchQuery || "").trim());
     if (hasQuickSearch && !recordMatchesQuickSearch(r, state.quickSearchQuery)) return true;
+    if (!matchesPatrolStatusFilter(r)) return true;
     const pf = state.photoStatusFilter || "all";
     const cnt = r._photoCount || 0;
     if (pf === "no_photo") {
       if (cnt > 0) return true;
-      if (!hasQuickSearch && state.hideInspected !== false && r.inspected && !r._keepVisibleWhileEditing) return true;
+      if (!hasQuickSearch && state.patrolStatusFilter === "all" && state.hideInspected !== false && r.inspected && !r._keepVisibleWhileEditing) return true;
       return false;
     }
     if (pf === "has_photo") {
@@ -1975,30 +2868,26 @@
     if (pf === "today_photo") {
       return !r._hasTodayPhoto;
     }
-    if (!hasQuickSearch && state.hideInspected !== false && r.inspected && !r._keepVisibleWhileEditing) return true;
+    if (pf === "not_found") {
+      return !r.notFound;
+    }
+    if (!hasQuickSearch && state.patrolStatusFilter === "all" && state.hideInspected !== false && r.inspected && !r._keepVisibleWhileEditing) return true;
     return false;
   }
 
   function applyBatchCardVisibility() {
-    if (!controls.list) return;
-    let visibleCount = 0;
-    (state.records || []).forEach((r, idx) => {
-      const hide = shouldHideRecordCard(r);
-      if (!hide) visibleCount++;
-      const card = controls.list.querySelector(`.v2-batch-item[data-meter-uid="${r.uid}"]`)
-        || controls.list.querySelector(`.v2-batch-item[data-meter-idx="${idx}"]`);
-      if (card) {
-        card.style.display = hide ? "none" : "";
-      }
-    });
-    syncQuickSearchFeedback(visibleCount);
+    renderVisibleBatchListChunks();
   }
 
   function updatePhotoFilterUI() {
     const row = controls.photoFilterRow || document.getElementById("batchPhotoFilterRow");
     if (!row) return;
     const active = state.photoStatusFilter || "all";
-    const base = (state.records || []).filter(r => !r.filteredOut);
+    const keepAllInHighlight = state.filterDisplayMode === "highlight" && hasActiveConditionFilter();
+    const allUnfiltered = keepAllInHighlight
+      ? (state.records || [])
+      : (state.records || []).filter(r => !r.filteredOut);
+    const base = allUnfiltered.filter(r => matchesPatrolStatusFilter(r));
     let noCount = 0, hasCount = 0, todayCount = 0;
     base.forEach(r => {
       const cnt = r._photoCount || 0;
@@ -2009,14 +2898,17 @@
         noCount++;
       }
     });
+    const nfCount = allUnfiltered.filter(r => r.notFound).length;
     const elAll = document.getElementById("batchPfAll");
     const elNo = document.getElementById("batchPfNo");
     const elHas = document.getElementById("batchPfHas");
     const elToday = document.getElementById("batchPfToday");
+    const elNf = document.getElementById("batchPfNotFound");
     if (elAll) elAll.textContent = String(base.length);
     if (elNo) elNo.textContent = String(noCount);
     if (elHas) elHas.textContent = String(hasCount);
     if (elToday) elToday.textContent = String(todayCount);
+    if (elNf) elNf.textContent = String(nfCount);
     row.querySelectorAll(".batch-photo-filter-pill").forEach(btn => {
       btn.classList.toggle("is-active", btn.dataset.photoFilter === active);
     });
@@ -2095,27 +2987,37 @@
 
   let _pendingFlyPopupSeq = 0;
 
+  function hasActiveConditionFilter() {
+    return Boolean(state.records && state.records.some(r => r.filteredOut));
+  }
+
   function shouldHideMarkerGroup(marker) {
     const group = marker?._batchClusterGroup;
     if (!group || !group.length) return false;
-    const activeGroup = group.filter(item => !item.r.filteredOut);
+    const keepAllOnMap = state.filterDisplayMode === "highlight" && hasActiveConditionFilter();
+    const activeGroup = keepAllOnMap ? group : group.filter(item => !item.r.filteredOut);
     if (!activeGroup.length) return true;
     const hasOpenPopup = Boolean(marker.isPopupOpen && marker.isPopupOpen());
     const hasEditingHold = activeGroup.some(item => item.r._keepVisibleWhileEditing);
     const hasTempPeek = activeGroup.some(item => item.r._tempInspectPeek);
     if (hasOpenPopup || hasEditingHold || hasTempPeek) return false;
+    const patrolGroup = activeGroup.filter(item => matchesPatrolStatusFilter(item.r));
+    if (!patrolGroup.length) return true;
     const pf = state.photoStatusFilter || "all";
     if (pf === "has_photo") {
-      return !activeGroup.some(item => (item.r._photoCount || 0) > 0);
+      return !patrolGroup.some(item => (item.r._photoCount || 0) > 0);
     }
     if (pf === "today_photo") {
-      return !activeGroup.some(item => Boolean(item.r._hasTodayPhoto));
+      return !patrolGroup.some(item => Boolean(item.r._hasTodayPhoto));
+    }
+    if (pf === "not_found") {
+      return !patrolGroup.some(item => Boolean(item.r.notFound));
     }
     if (pf === "no_photo") {
-      return !activeGroup.some(item => (item.r._photoCount || 0) === 0 && !(state.hideInspected !== false && item.r.inspected));
+      return !patrolGroup.some(item => (item.r._photoCount || 0) === 0 && !(state.patrolStatusFilter === "all" && state.hideInspected !== false && item.r.inspected));
     }
-    if (state.hideInspected === false) return false;
-    return activeGroup.every(item => item.r.inspected);
+    if (state.patrolStatusFilter !== "all" || state.hideInspected === false) return false;
+    return patrolGroup.every(item => item.r.inspected);
   }
 
   function clearTempInspectPeeks(exceptUid = null) {
@@ -2162,7 +3064,377 @@
   // 視窗外的數百上千個節點自動脫離 DOM，大幅消除縮放拖曳卡頓並維持 60 FPS
   // ============================================================
   let _lastCullingStats = "";
+
+  // 密集點位自動隱藏地址標籤：視窗內超過門檻且尚未放大到街道等級時，只保留數字圖標
+  // （小批次維持原本常駐標籤；放大到 BATCH_LABEL_ALWAYS_ZOOM 以上一律顯示）
+  const BATCH_LABEL_DENSE_LIMIT = 150;
+  const BATCH_LABEL_ALWAYS_ZOOM = 17;
+  let _batchDenseLabelsHidden = false;
+  let _batchDenseHintShown = false;
+
+  function batchLabelsAllowedNow() {
+    return state.showLabels !== false && state.labelMode !== "pins" && !_batchDenseLabelsHidden;
+  }
+
+  // 依目前密度狀態同步單一 Marker 的地址標籤開關（僅在真正需要顯示時才動態綁定 Tooltip）
+  function syncBatchMarkerTooltip(marker) {
+    if (!marker) return;
+    const shouldShow = batchLabelsAllowedNow() || (marker.isPopupOpen && marker.isPopupOpen());
+    let tooltip = marker.getTooltip && marker.getTooltip();
+    if (shouldShow) {
+      if (!tooltip && marker._batchLabelHtml) {
+        marker.bindTooltip(marker._batchLabelHtml, {
+          permanent: true, // 常駐標籤；實際於需要時才延遲綁定以降低千點掛載成本
+          direction: "top",
+          offset: [0, -14],
+          className: "batch-meter-map-tooltip"
+        });
+        tooltip = marker.getTooltip();
+      }
+      if (tooltip && !marker.isTooltipOpen()) {
+        marker.openTooltip();
+      }
+    } else if (tooltip && marker.isTooltipOpen()) {
+      marker.closeTooltip();
+    }
+  }
+
+  // 只在已跑或找不到狀態真的改變時才寫入 DOM class，避免每次裁切都觸發大量樣式重算
+  function applyBatchMarkerDoneClass(marker, isAllDone, force = false, hasNotFound = null) {
+    const group = marker?._batchClusterGroup;
+    const nf = hasNotFound === null ? Boolean(group && group.some(item => item.r.notFound)) : Boolean(hasNotFound);
+    const pin = (force || marker._batchDoneApplied !== isAllDone || marker._batchNotFoundApplied !== nf)
+      ? marker.getElement()?.querySelector(".batch-marker-pin")
+      : null;
+    if (pin) {
+      pin.classList.toggle("is-all-done", isAllDone);
+      pin.classList.toggle("is-not-found", nf);
+      marker._batchDoneApplied = isAllDone;
+      marker._batchNotFoundApplied = nf;
+    }
+    const tooltipEl = marker.getTooltip?.()?.getElement?.();
+    if (tooltipEl && (force || marker._batchTooltipDoneApplied !== isAllDone || marker._batchTooltipNotFoundApplied !== nf)) {
+      tooltipEl.classList.toggle("is-all-done", isAllDone);
+      tooltipEl.classList.toggle("is-not-found", nf);
+      marker._batchTooltipDoneApplied = isAllDone;
+      marker._batchTooltipNotFoundApplied = nf;
+    }
+  }
+
+  // 篩選「✨ 高亮顯示全部」視覺分層：符合條件放大發光置頂，不符合條件半透明淡化置底
+  function applyBatchMarkerFilterVisual(marker, filterVisual, force = false) {
+    if (!marker) return;
+    const isHl = filterVisual === "highlight";
+    const isDim = filterVisual === "dim";
+    if (force || marker._batchFilterVisual !== filterVisual) {
+      const pin = marker.getElement()?.querySelector(".batch-marker-pin");
+      if (pin) {
+        pin.classList.toggle("is-filter-highlight", isHl);
+        pin.classList.toggle("is-filter-dim", isDim);
+        marker._batchFilterVisual = filterVisual;
+      }
+      const nextZ = isHl ? 1000 : (isDim ? -200 : 0);
+      if (marker._batchFilterZOffset !== nextZ && typeof marker.setZIndexOffset === "function") {
+        marker.setZIndexOffset(nextZ);
+        marker._batchFilterZOffset = nextZ;
+      }
+    }
+    const tooltipEl = marker.getTooltip?.()?.getElement?.();
+    if (tooltipEl && (force || marker._batchTooltipFilterVisual !== filterVisual)) {
+      tooltipEl.classList.toggle("is-filter-highlight", isHl);
+      tooltipEl.classList.toggle("is-filter-dim", isDim);
+      marker._batchTooltipFilterVisual = filterVisual;
+    }
+  }
+
+  // --- 分批派工：地圖拉框／連點選取模式 (方案 B，保留原始序號) ---
+  let _dispatchSelectActive = false;
+  const _dispatchSelectedUids = new Set();
+  let _dispatchDrawMode = "box"; // "box" | "pan"
+  let _dispatchBoxRectLayer = null;
+  let _dispatchDragOrigin = null;
+  let _dispatchBarEl = null;
+  let _dispatchListenersBound = false;
+  let _suppressNextMarkerClickUntil = 0;
+
+  function isRecordSelectableOnMap(r) {
+    if (!r || !Number.isFinite(r.lat) || !Number.isFinite(r.lng)) return false;
+    if (state.filterDisplayMode !== "highlight" && r.filteredOut) return false;
+    if (!matchesPatrolStatusFilter(r)) return false;
+    const pf = state.photoStatusFilter || "all";
+    if (pf === "has_photo" && (r._photoCount || 0) === 0) return false;
+    if (pf === "today_photo" && !r._hasTodayPhoto) return false;
+    if (pf === "not_found" && !r.notFound) return false;
+    if (pf === "no_photo" && ((r._photoCount || 0) > 0 || (state.patrolStatusFilter === "all" && state.hideInspected !== false && r.inspected))) return false;
+    if (state.patrolStatusFilter === "all" && state.hideInspected !== false && r.inspected && !r._keepVisibleWhileEditing && !r._tempInspectPeek) return false;
+    return true;
+  }
+
+  function applyBatchMarkerDispatchVisual(marker, isSelected, force = false) {
+    if (!marker) return;
+    if (force || marker._batchDispatchSelected !== isSelected) {
+      const pin = marker.getElement()?.querySelector(".batch-marker-pin");
+      if (pin) {
+        pin.classList.toggle("is-dispatch-selected", isSelected);
+        marker._batchDispatchSelected = isSelected;
+      }
+      if (typeof marker.setZIndexOffset === "function") {
+        const baseZ = Number(marker._batchFilterZOffset) || 0;
+        const targetZ = isSelected ? 1200 : baseZ;
+        if (marker._batchEffectiveZOffset !== targetZ) {
+          marker.setZIndexOffset(targetZ);
+          marker._batchEffectiveZOffset = targetZ;
+        }
+      }
+    }
+    const tooltipEl = marker.getTooltip?.()?.getElement?.();
+    if (tooltipEl && (force || marker._batchTooltipDispatchSelected !== isSelected)) {
+      tooltipEl.classList.toggle("is-dispatch-selected", isSelected);
+      marker._batchTooltipDispatchSelected = isSelected;
+    }
+  }
+
+  function toggleDispatchMarkerGroup(marker) {
+    if (!_dispatchSelectActive || !marker) return;
+    const group = marker._batchClusterGroup || [];
+    const selectable = group.map(item => item.r).filter(isRecordSelectableOnMap);
+    if (!selectable.length) return;
+    const allSelected = selectable.every(r => _dispatchSelectedUids.has(r.uid));
+    if (allSelected) {
+      selectable.forEach(r => _dispatchSelectedUids.delete(r.uid));
+    } else {
+      selectable.forEach(r => _dispatchSelectedUids.add(r.uid));
+    }
+    syncDispatchBarUI();
+    updateBatchViewportCulling();
+  }
+
+  function ensureDispatchBarEl() {
+    if (_dispatchBarEl && document.body.contains(_dispatchBarEl)) return _dispatchBarEl;
+    const el = document.createElement("div");
+    el.id = "v2BatchDispatchBar";
+    el.className = "v2-batch-dispatch-bar";
+    el.hidden = true;
+    el.innerHTML = `
+      <div class="v2-batch-dispatch-info">
+        🟩 框選派工｜已選 <strong id="bmDispatchCount">0</strong> 只
+        <span class="v2-batch-dispatch-sub" id="bmDispatchHint">拖曳拉框累加，點圖標微調</span>
+      </div>
+      <div class="v2-batch-dispatch-btns">
+        <button type="button" class="v2-batch-dispatch-btn is-mode-active" id="bmDispatchBoxBtn" title="拖曳繪製矩形累加選取">▭ 拉框</button>
+        <button type="button" class="v2-batch-dispatch-btn" id="bmDispatchPanBtn" title="自由拖曳移動地圖">✋ 移動</button>
+        <button type="button" class="v2-batch-dispatch-btn" id="bmDispatchClearBtn" disabled title="清空目前已選取的電表">🧹 清選</button>
+        <button type="button" class="v2-batch-dispatch-btn is-primary" id="bmDispatchShareBtn" disabled title="以目前選取的電表開啟分享視窗">🔗 分享已選 (0)</button>
+        <button type="button" class="v2-batch-dispatch-btn" id="bmDispatchExitBtn" title="結束框選派工模式">✕ 結束</button>
+      </div>
+    `;
+    document.body.appendChild(el);
+
+    el.querySelector("#bmDispatchBoxBtn")?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      setDispatchDrawMode("box");
+    });
+    el.querySelector("#bmDispatchPanBtn")?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      setDispatchDrawMode("pan");
+    });
+    el.querySelector("#bmDispatchClearBtn")?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      _dispatchSelectedUids.clear();
+      syncDispatchBarUI();
+      updateBatchViewportCulling();
+      showToast("已清空框選電表");
+    });
+    el.querySelector("#bmDispatchShareBtn")?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      if (_dispatchSelectedUids.size === 0) return;
+      const picked = new Set(_dispatchSelectedUids);
+      exitBatchDispatchSelectMode({ clearSelection: true });
+      handleShareLinkClick({ preselectedUids: picked });
+    });
+    el.querySelector("#bmDispatchExitBtn")?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      exitBatchDispatchSelectMode({ clearSelection: true });
+    });
+
+    _dispatchBarEl = el;
+    return el;
+  }
+
+  function syncDispatchBarUI() {
+    const bar = ensureDispatchBarEl();
+    bar.hidden = !_dispatchSelectActive;
+    const count = _dispatchSelectedUids.size;
+    const countEl = bar.querySelector("#bmDispatchCount");
+    const clearBtn = bar.querySelector("#bmDispatchClearBtn");
+    const shareBtn = bar.querySelector("#bmDispatchShareBtn");
+    const boxBtn = bar.querySelector("#bmDispatchBoxBtn");
+    const panBtn = bar.querySelector("#bmDispatchPanBtn");
+    const hintEl = bar.querySelector("#bmDispatchHint");
+    if (countEl) countEl.textContent = String(count);
+    if (clearBtn) clearBtn.disabled = count === 0;
+    if (shareBtn) {
+      shareBtn.disabled = count === 0;
+      shareBtn.textContent = `🔗 分享已選 (${count})`;
+    }
+    if (boxBtn) boxBtn.classList.toggle("is-mode-active", _dispatchDrawMode === "box");
+    if (panBtn) panBtn.classList.toggle("is-mode-active", _dispatchDrawMode === "pan");
+    if (hintEl) {
+      hintEl.textContent = _dispatchDrawMode === "box"
+        ? "拖曳拉框累加，點圖標微調"
+        : "拖曳移動地圖，點圖標仍可加減";
+    }
+  }
+
+  function removeDispatchBoxRect() {
+    if (_dispatchBoxRectLayer) {
+      try {
+        const map = getMap();
+        if (map && map.hasLayer(_dispatchBoxRectLayer)) map.removeLayer(_dispatchBoxRectLayer);
+      } catch {}
+      _dispatchBoxRectLayer = null;
+    }
+    _dispatchDragOrigin = null;
+  }
+
+  function setDispatchDrawMode(mode) {
+    _dispatchDrawMode = mode === "pan" ? "pan" : "box";
+    removeDispatchBoxRect();
+    const map = getMap();
+    const container = map?.getContainer?.();
+    if (_dispatchSelectActive && _dispatchDrawMode === "box") {
+      try { map?.dragging?.disable?.(); } catch {}
+      container?.classList.add("is-batch-dispatch-box");
+    } else {
+      try { map?.dragging?.enable?.(); } catch {}
+      container?.classList.remove("is-batch-dispatch-box");
+    }
+    syncDispatchBarUI();
+  }
+
+  function bindDispatchMapListeners() {
+    if (_dispatchListenersBound) return;
+    const map = getMap();
+    const container = map?.getContainer?.();
+    if (!map || !container) return;
+    _dispatchListenersBound = true;
+
+    container.addEventListener("pointerdown", (e) => {
+      if (!_dispatchSelectActive || _dispatchDrawMode !== "box") return;
+      if (e.button !== 0 && e.pointerType === "mouse") return;
+      if (e.target.closest("#v2BatchDispatchBar, .leaflet-control, .map-locate-button, .marker-overlay-popover, .top-toolbar, .v2-cadastre-panel, .v2-batch-panel")) return;
+      const rect = container.getBoundingClientRect();
+      const x = e.clientX - rect.left;
+      const y = e.clientY - rect.top;
+      const latLng = map.containerPointToLatLng([x, y]);
+      _dispatchDragOrigin = { x, y, latLng, moved: false, pointerId: e.pointerId };
+    });
+
+    window.addEventListener("pointermove", (e) => {
+      if (!_dispatchSelectActive || _dispatchDrawMode !== "box" || !_dispatchDragOrigin) return;
+      if (e.pointerId !== _dispatchDragOrigin.pointerId) return;
+      const m = getMap();
+      const c = m?.getContainer?.();
+      if (!m || !c || !window.L) return;
+      const rect = c.getBoundingClientRect();
+      const x = e.clientX - rect.left;
+      const y = e.clientY - rect.top;
+      const dist = Math.hypot(x - _dispatchDragOrigin.x, y - _dispatchDragOrigin.y);
+      if (!_dispatchDragOrigin.moved && dist < 6) return;
+      _dispatchDragOrigin.moved = true;
+      const curLatLng = m.containerPointToLatLng([x, y]);
+      const bounds = L.latLngBounds(_dispatchDragOrigin.latLng, curLatLng);
+      if (!_dispatchBoxRectLayer) {
+        _dispatchBoxRectLayer = L.rectangle(bounds, {
+          color: "#059669",
+          weight: 2,
+          dashArray: "6,4",
+          fillColor: "#10b981",
+          fillOpacity: 0.16,
+          interactive: false
+        }).addTo(m);
+      } else {
+        _dispatchBoxRectLayer.setBounds(bounds);
+      }
+      e.preventDefault();
+    }, { passive: false });
+
+    const finishDrag = (e) => {
+      if (!_dispatchDragOrigin) return;
+      if (e.pointerId !== undefined && e.pointerId !== _dispatchDragOrigin.pointerId) return;
+      const origin = _dispatchDragOrigin;
+      const rectLayer = _dispatchBoxRectLayer;
+      _dispatchDragOrigin = null;
+      _dispatchBoxRectLayer = null;
+      if (!origin.moved || !rectLayer) return;
+
+      _suppressNextMarkerClickUntil = Date.now() + 140;
+      const bounds = rectLayer.getBounds();
+      try { getMap()?.removeLayer(rectLayer); } catch {}
+      let added = 0;
+      (state.records || []).forEach(r => {
+        if (!isRecordSelectableOnMap(r)) return;
+        if (bounds.contains([r.lat, r.lng]) && !_dispatchSelectedUids.has(r.uid)) {
+          _dispatchSelectedUids.add(r.uid);
+          added++;
+        }
+      });
+      syncDispatchBarUI();
+      updateBatchViewportCulling();
+      if (added > 0) {
+        showToast(`✅ 已框入 ${added} 只（累計已選 ${_dispatchSelectedUids.size} 只）`);
+      } else {
+        showToast("此範圍內沒有新增的可選電表", "dup");
+      }
+    };
+
+    window.addEventListener("pointerup", finishDrag);
+    window.addEventListener("pointercancel", () => removeDispatchBoxRect());
+
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && _dispatchSelectActive) {
+        exitBatchDispatchSelectMode({ clearSelection: true });
+      }
+    });
+  }
+
+  function enterBatchDispatchSelectMode(seedUids = null) {
+    if (state.isReadOnlyShare || !state.records || !state.records.length) return;
+    bindDispatchMapListeners();
+    _dispatchSelectActive = true;
+    _dispatchSelectedUids.clear();
+    if (seedUids instanceof Set) {
+      const validUids = new Set(state.records.filter(isRecordSelectableOnMap).map(r => r.uid));
+      seedUids.forEach(uid => { if (validUids.has(uid)) _dispatchSelectedUids.add(uid); });
+    }
+    getMap()?.closePopup?.();
+    if (typeof window.__closeAllPanelsExcept === "function") {
+      window.__closeAllPanelsExcept(null);
+    } else {
+      setPanelOpen(false);
+    }
+    setDispatchDrawMode("box");
+    updateBatchViewportCulling();
+    showToast("🟩 已進入框選派工：拖曳拉框累加電表，或點圖標加減微調");
+  }
+
+  function exitBatchDispatchSelectMode({ clearSelection = true } = {}) {
+    if (!_dispatchSelectActive && !_dispatchBoxRectLayer && (!_dispatchBarEl || _dispatchBarEl.hidden)) {
+      if (clearSelection) _dispatchSelectedUids.clear();
+      return;
+    }
+    _dispatchSelectActive = false;
+    removeDispatchBoxRect();
+    const map = getMap();
+    try { map?.dragging?.enable?.(); } catch {}
+    map?.getContainer?.()?.classList.remove("is-batch-dispatch-box");
+    if (clearSelection) _dispatchSelectedUids.clear();
+    if (_dispatchBarEl) _dispatchBarEl.hidden = true;
+    updateBatchViewportCulling();
+  }
+
   function updateBatchViewportCulling() {
+    updateBatchLabelFabVisibility();
     const map = getMap();
     if (!map || !state.layerGroup) return;
 
@@ -2184,7 +3456,8 @@
     }
 
     // 視野邊界加 25% 緩衝區（平移拖曳時邊緣無感加載，不產生突然跳出的突兀感）
-    const bounds = map.getBounds().pad(0.25);
+    const viewBounds = map.getBounds();
+    const bounds = viewBounds.pad(0.25);
 
     // 收集所有唯一 Marker
     const uniqueMarkers = new Set();
@@ -2192,56 +3465,70 @@
       if (r.marker) uniqueMarkers.add(r.marker);
     });
 
-    let inViewCount = 0;
-    let culledCount = 0;
-
+    // 第 1 輪：純計算（不碰 DOM）— 判定哪些點位應顯示，並統計實際視窗內密度
+    const showList = [];
+    const hideList = [];
+    let strictInViewCount = 0;
     uniqueMarkers.forEach(marker => {
-      const group = marker._batchClusterGroup;
-      const isClusterAllDone = group ? group.every(item => item.r.inspected) : false;
-
       // 1 & 2. 條件篩選與已跑隱藏檢查（正在開啟彈窗或編輯續拍時暫不移除）
       if (shouldHideMarkerGroup(marker)) {
-        if (state.layerGroup.hasLayer(marker)) {
-          state.layerGroup.removeLayer(marker);
-        }
+        hideList.push(marker);
         return;
       }
-
       // 3. 視野裁切判定 (Viewport Culling)
       const latLng = marker.getLatLng();
-      const inView = bounds.contains(latLng);
-
-      if (inView) {
-        inViewCount++;
-        if (!state.layerGroup.hasLayer(marker)) {
-          state.layerGroup.addLayer(marker);
-          if (state.showLabels && marker.getTooltip()) {
-            marker.openTooltip();
-          }
-        } else {
-          if (state.showLabels && marker.getTooltip() && !marker.isTooltipOpen()) {
-            marker.openTooltip();
-          }
-        }
-        // 更新巡檢已跑外觀樣式 (Pin 與 Tooltip 同步呈現半透明已跑樣式)
-        const pin = marker.getElement()?.querySelector(".batch-marker-pin");
-        if (pin) pin.classList.toggle("is-all-done", isClusterAllDone);
-        const tooltipEl = marker.getTooltip()?.getElement();
-        if (tooltipEl) tooltipEl.classList.toggle("is-all-done", isClusterAllDone);
+      if (bounds.contains(latLng)) {
+        showList.push(marker);
+        if (viewBounds.contains(latLng)) strictInViewCount++;
       } else {
-        culledCount++;
-        if (state.layerGroup.hasLayer(marker)) {
-          state.layerGroup.removeLayer(marker);
-        }
+        hideList.push(marker);
       }
     });
 
+    // 密集判定：視窗內超過門檻且未放大到街道等級 → 只留數字圖標，暫時收起地址標籤
+    const wasDenseHidden = _batchDenseLabelsHidden;
+    _batchDenseLabelsHidden = strictInViewCount > BATCH_LABEL_DENSE_LIMIT && map.getZoom() < BATCH_LABEL_ALWAYS_ZOOM;
+    if (_batchDenseLabelsHidden && !wasDenseHidden && !_batchDenseHintShown && state.labelMode === "auto") {
+      _batchDenseHintShown = true;
+      showToast(`視窗內點位較密集（${strictInViewCount} 點），已暫時收起地址標籤以保持流暢；放大後會自動顯示`);
+    }
+
+    // 第 2 輪：集中寫入 DOM
+    const highlightModeOn = state.filterDisplayMode === "highlight" && hasActiveConditionFilter();
+    hideList.forEach(marker => {
+      if (state.layerGroup.hasLayer(marker)) {
+        state.layerGroup.removeLayer(marker);
+      }
+    });
+    showList.forEach(marker => {
+      const group = marker._batchClusterGroup;
+      const isClusterAllDone = group ? group.every(item => item.r.inspected) : false;
+      let justAdded = false;
+      if (!state.layerGroup.hasLayer(marker)) {
+        state.layerGroup.addLayer(marker);
+        justAdded = true;
+      }
+      syncBatchMarkerTooltip(marker);
+      // 更新巡檢已跑外觀樣式 (Pin 與 Tooltip 同步呈現半透明已跑樣式；僅狀態變化或新掛載時寫入)
+      applyBatchMarkerDoneClass(marker, isClusterAllDone, justAdded);
+      const filterVisual = !highlightModeOn
+        ? "none"
+        : ((group && group.some(item => !item.r.filteredOut)) ? "highlight" : "dim");
+      applyBatchMarkerFilterVisual(marker, filterVisual, justAdded);
+      const isDispatchSel = _dispatchSelectActive && Boolean(group && group.some(item => _dispatchSelectedUids.has(item.r.uid)));
+      applyBatchMarkerDispatchVisual(marker, isDispatchSel, justAdded);
+    });
+
+    const inViewCount = showList.length;
+    const culledCount = hideList.length;
+
     // 提示與統計 (可於 Console 與按鈕 Hover Title 即時查看效果)
-    const statsKey = `${inViewCount}_${culledCount}`;
+    const statsKey = `${inViewCount}_${culledCount}_${_batchDenseLabelsHidden ? 1 : 0}`;
     if (statsKey !== _lastCullingStats) {
       _lastCullingStats = statsKey;
       if (controls.toggleLabelsBtn) {
-        controls.toggleLabelsBtn.title = `批次地址標籤：視野裁切運作中（視窗內 ${inViewCount} 點 / 視窗外裁切 ${culledCount} 點）`;
+        controls.toggleLabelsBtn.title = `${getBatchLabelModeTitle()}｜視窗內 ${inViewCount} 點 / 視窗外裁切 ${culledCount} 點`
+          + (_batchDenseLabelsHidden && state.labelMode === "auto" ? `；點位密集，地址標籤暫時收起（放大後自動顯示）` : "");
       }
     }
   }
@@ -2251,27 +3538,26 @@
     if (!map || map._batchViewportCullingAttached) return;
     map._batchViewportCullingAttached = true;
 
-    let throttleTimer = null;
-    const onMoveThrottled = () => {
-      if (throttleTimer) return;
-      throttleTimer = setTimeout(() => {
-        throttleTimer = null;
-        updateBatchViewportCulling();
-      }, 120);
-    };
-
+    // 拖曳過程中不重算（避免上千點反覆排版造成卡頓），僅在停下時以 rAF 合併為一次計算
+    // （25% 平移緩衝區仍確保拖曳時邊緣點位已預先掛載）
+    let cullingRaf = 0;
     const onMoveEnd = () => {
-      if (throttleTimer) {
-        clearTimeout(throttleTimer);
-        throttleTimer = null;
-      }
-      updateBatchViewportCulling();
+      if (cullingRaf) return;
+      cullingRaf = requestAnimationFrame(() => {
+        cullingRaf = 0;
+        updateBatchViewportCulling();
+      });
     };
 
-    map.on("move", onMoveThrottled);
     map.on("moveend", onMoveEnd);
     map.on("zoomend", onMoveEnd);
     map.on("popupopen", (e) => {
+      const marker = e.popup?._source;
+      if (marker?._batchClusterGroup) {
+        syncBatchMarkerTooltip(marker);
+        const isClusterAllDone = marker._batchClusterGroup.every(item => item.r.inspected);
+        applyBatchMarkerDoneClass(marker, isClusterAllDone, false);
+      }
       const popupNode = e.popup?.getElement?.();
       if (!popupNode) return;
       const photoSlots = popupNode.querySelectorAll(".batch-card-photo-actions");
@@ -2290,14 +3576,23 @@
       if (!group || !group.length) return;
       // 待 Leaflet 完成 popup 關閉狀態更新後，再自動收合已完成拍照或暫時檢視的點位與卡片
       setTimeout(() => {
-        group.forEach(item => {
+        // 僅處理仍存在於 state.records 中的有效項目，嚴防已移除電表的圖標復活
+        const liveGroup = (marker._batchClusterGroup || []).filter(item => state.records.includes(item.r));
+        if (!liveGroup.length) {
+          if (state.layerGroup?.hasLayer(marker)) {
+            state.layerGroup.removeLayer(marker);
+          }
+          return;
+        }
+        liveGroup.forEach(item => {
           item.r._tempInspectPeek = false;
           if (item.r._keepVisibleWhileEditing) {
             item.r._keepVisibleWhileEditing = false;
             updateCardInspectedUI(item.r);
           }
         });
-        updateMarkerInspectedUI(group[0].r);
+        syncBatchMarkerTooltip(marker);
+        updateMarkerInspectedUI(liveGroup[0].r);
       }, 0);
     });
   }
@@ -2312,18 +3607,67 @@
     return L.latLngBounds(validCoords);
   }
 
-  // --- 批次地址標籤與數字標記切換（連動隱藏/顯示）---
-  function toggleBatchLabels(force) {
-    state.showLabels = typeof force === "boolean" ? force : !state.showLabels;
-    if (controls.toggleLabelsBtn) {
-      controls.toggleLabelsBtn.textContent = state.showLabels ? "🏷️ 地址標籤" : "🙈 地址標籤";
-      controls.toggleLabelsBtn.title = state.showLabels ? "批次地址標籤與標記：顯示中（點擊隱藏）" : "批次地址標籤與標記：已隱藏（點擊顯示）";
-      controls.toggleLabelsBtn.classList.toggle("is-active", state.showLabels);
-      controls.toggleLabelsBtn.classList.toggle("is-hidden-state", !state.showLabels);
+  // --- 批次標籤三段模式：🏷️ 自動 → 🔢 只圖標 → 🙈 全隱藏（記住使用者選擇）---
+  const BATCH_LABEL_MODE_META = {
+    auto:   { icon: "🏷️", short: "自動",   btn: "🏷️ 標籤自動", title: "標籤：自動（點位少時顯示地址，密集時自動收起）", toast: "🏷️ 標籤：自動（點位密集時自動收起地址，放大後顯示）" },
+    pins:   { icon: "🔢", short: "只圖標", btn: "🔢 只圖標",   title: "標籤：只顯示序號圖標（地址標籤一律隱藏）",   toast: "🔢 只顯示序號圖標（地址標籤已隱藏）" },
+    hidden: { icon: "🙈", short: "全隱藏", btn: "🙈 全隱藏",   title: "標籤：批次圖標與地址標籤全部隱藏",           toast: "🙈 已隱藏批次圖標與地址標籤" }
+  };
+  let _lastVisibleBatchLabelMode = _initialBatchLabelMode === "hidden" ? "auto" : _initialBatchLabelMode;
+
+  function getBatchLabelModeTitle() {
+    const meta = BATCH_LABEL_MODE_META[state.labelMode] || BATCH_LABEL_MODE_META.auto;
+    return `${meta.title}（點擊切換）`;
+  }
+
+  function updateBatchLabelFabVisibility() {
+    if (window.__mapMarkersHub?.syncUi) {
+      window.__mapMarkersHub.syncUi();
+      return;
     }
+    const shouldShow = Boolean(state.records && state.records.length);
+    [document.getElementById("batchLabelModeFab"), controls.fitBoundsBtn || document.getElementById("batchFitBoundsBtn")].forEach(fab => {
+      if (fab && fab.hidden === shouldShow) fab.hidden = !shouldShow;
+    });
+  }
+
+  function updateBatchLabelModeUI() {
+    const mode = state.labelMode;
+    const meta = BATCH_LABEL_MODE_META[mode] || BATCH_LABEL_MODE_META.auto;
+    if (controls.toggleLabelsBtn) {
+      controls.toggleLabelsBtn.textContent = meta.btn;
+      controls.toggleLabelsBtn.title = getBatchLabelModeTitle();
+      controls.toggleLabelsBtn.dataset.labelMode = mode;
+      controls.toggleLabelsBtn.classList.toggle("is-active", mode !== "hidden");
+      controls.toggleLabelsBtn.classList.toggle("is-hidden-state", mode === "hidden");
+    }
+    if (!window.__mapMarkersHub?.syncUi) {
+      const fab = document.getElementById("batchLabelModeFab");
+      if (fab) {
+        const iconEl = fab.querySelector(".batch-label-mode-fab-icon");
+        const textEl = fab.querySelector(".batch-label-mode-fab-text");
+        if (iconEl) iconEl.textContent = meta.icon;
+        if (textEl) textEl.textContent = meta.short;
+        fab.title = getBatchLabelModeTitle();
+        fab.dataset.labelMode = mode;
+        BATCH_LABEL_MODES.forEach(m => fab.classList.toggle(`is-mode-${m}`, m === mode));
+      }
+    }
+    updateBatchLabelFabVisibility();
+  }
+
+  function setBatchLabelMode(mode, { silent = false } = {}) {
+    if (!BATCH_LABEL_MODES.includes(mode)) mode = "auto";
+    state.labelMode = mode;
+    state.showLabels = mode !== "hidden";
+    if (mode !== "hidden") _lastVisibleBatchLabelMode = mode;
+    try { localStorage.setItem(BATCH_LABEL_MODE_KEY, mode); } catch (e) {}
+    _lastCullingStats = "";
+    updateBatchLabelModeUI();
+    if (!silent) showToast(BATCH_LABEL_MODE_META[mode].toast);
+
     const map = getMap();
     if (!map || !state.layerGroup) return;
-
     if (!state.showLabels) {
       if (map.hasLayer(state.layerGroup)) {
         map.removeLayer(state.layerGroup);
@@ -2331,6 +3675,92 @@
     } else {
       updateBatchViewportCulling();
     }
+  }
+
+  function cycleBatchLabelMode() {
+    const idx = BATCH_LABEL_MODES.indexOf(state.labelMode);
+    setBatchLabelMode(BATCH_LABEL_MODES[(idx + 1) % BATCH_LABEL_MODES.length]);
+  }
+
+  // --- 相容轉發：toggleBatchLabels(true) 還原為上次可見模式、(false) 全隱藏、無參數則循環切換 ---
+  function toggleBatchLabels(force) {
+    if (typeof force === "boolean") {
+      setBatchLabelMode(force ? _lastVisibleBatchLabelMode : "hidden", { silent: true });
+    } else {
+      cycleBatchLabelMode();
+    }
+  }
+
+  // --- 地圖標籤地址精簡：省略半/全形郵遞區號與「台南/臺南(市/縣)」，本批共同行政區一併省略（彈窗與清單仍顯示完整地址）---
+  const BATCH_ADDR_PREFIX_RE = /^\s*(?:[\d０-９]{3,6}\s*)?(?:台南|臺南)[市縣]?\s*([^\s\d０-９市縣區鄉鎮]{1,3}[區鄉鎮])?\s*/;
+
+  function getBatchDominantDistrict(records) {
+    const counts = new Map();
+    let total = 0;
+    (records || []).forEach(r => {
+      const m = String(r?.addr || "").match(BATCH_ADDR_PREFIX_RE);
+      if (!m) return;
+      total++;
+      if (m[1]) counts.set(m[1], (counts.get(m[1]) || 0) + 1);
+    });
+    let best = "";
+    let bestCount = 0;
+    counts.forEach((c, d) => { if (c > bestCount) { best = d; bestCount = c; } });
+    return total && bestCount / total >= 0.5 ? best : "";
+  }
+
+  function shortenBatchLabelAddr(addr, dominantDistrict) {
+    const raw = String(addr || "").trim();
+    if (!raw) return "";
+    const m = raw.match(BATCH_ADDR_PREFIX_RE);
+    if (!m) return raw;
+    const rest = raw.slice(m[0].length).trim();
+    if (!rest) return raw;
+    const district = m[1] || "";
+    return district && district !== dominantDistrict ? `${district}${rest}` : rest;
+  }
+
+  function buildBatchMarkerLabelHtml(group, dominantDistrict) {
+    if (!group || !group.length) return "";
+    const isCluster = group.length > 1;
+    const primaryRec = group[0].r;
+    const hasDoorplate = group.some(item => item.r.locType === "doorplate");
+    const hasNotFound = group.some(item => item.r.notFound);
+    const nfClass = hasNotFound ? " is-not-found" : "";
+    const nfFirstNote = (group.find(item => item.r.notFound && item.r.notFoundNote)?.r.notFoundNote || "").trim();
+    const nfShort = nfFirstNote ? (nfFirstNote.length > 10 ? nfFirstNote.slice(0, 10) + "…" : nfFirstNote) : "找不到";
+    const nfBadgeHtml = hasNotFound ? `<span class="batch-label-not-found-badge" title="${escapeHtml(nfFirstNote || "找不到")}">❓ ${escapeHtml(nfShort)}</span>` : "";
+    const badgeClass = hasDoorplate ? "is-doorplate" : (primaryRec.locType === "fallback" ? "is-fallback" : "is-grid");
+    if (!isCluster) {
+      const hasPhotoBadge = Boolean(primaryRec._photoCount && primaryRec._photoCount > 0);
+      const photoBadgeHtml = hasPhotoBadge ? `<span class="batch-label-photo-badge" title="已拍攝 ${primaryRec._photoCount} 張相片">📷${primaryRec._photoCount > 1 ? primaryRec._photoCount : ""}</span>` : "";
+      const formattedCustNo = formatCustNo(primaryRec.custNo);
+      return `
+        <div class="batch-map-label ${badgeClass}${nfClass}">
+          <span class="batch-label-index">#${primaryRec.seqNo}</span>${photoBadgeHtml}${nfBadgeHtml}
+          <span class="batch-label-text">${escapeHtml(shortenBatchLabelAddr(primaryRec.addr, dominantDistrict) || primaryRec.code || formattedCustNo)}</span>
+          ${primaryRec.pole ? `<span class="batch-label-pole">(${escapeHtml(primaryRec.pole)})</span>` : ""}
+        </div>
+      `;
+    }
+    const indicesStr = group.map(g => `#${g.r.seqNo}`).join(",");
+    const firstAddr = group[0].r.addr || group[0].r.code;
+    const allSameAddr = group.every(g => (g.r.addr || g.r.code) === firstAddr);
+    const firstAddrShort = group[0].r.addr ? shortenBatchLabelAddr(group[0].r.addr, dominantDistrict) : firstAddr;
+    const displayAddrText = allSameAddr ? `${firstAddrShort}` : `${firstAddrShort} 等 ${group.length} 戶`;
+    const poleName = group.find(g => g.r.pole)?.r.pole || primaryRec.code || "";
+    const tagText = hasDoorplate ? `🏠 同門牌 (${group.length}表)` : `⚡ 共用變壓器 (${group.length}表)`;
+    return `
+      <div class="batch-map-label ${badgeClass} is-cluster-label${nfClass}">
+        <div class="batch-map-label-header">
+          <span class="batch-label-index">${indicesStr}</span>
+          ${group.some(g => g.r._photoCount > 0) ? '<span class="batch-label-photo-badge" title="群組內已有現場相片">📷</span>' : ''}${nfBadgeHtml}
+          <span class="batch-label-multi-badge">${tagText}</span>
+        </div>
+        <div class="batch-label-text">${escapeHtml(displayAddrText)}</div>
+        ${poleName ? `<span class="batch-label-pole">(${escapeHtml(poleName)})</span>` : ""}
+      </div>
+    `;
   }
 
   // ============================================================
@@ -2429,16 +3859,10 @@
   function applyFilters() {
     let filterMatchesCount = 0;
 
-    state.records.forEach((r, idx) => {
+    state.records.forEach((r) => {
       const matches = isRecordVisible(r);
       r.filteredOut = !matches;
       if (matches) filterMatchesCount++;
-
-      // 1. 清單卡片聯動 (正交判定：條件篩選排除 OR 巡檢已跑隱藏)
-      const card = controls.list?.querySelector(`.v2-batch-item[data-meter-idx="${idx}"]`);
-      if (card) {
-        card.style.display = shouldHideRecordCard(r) ? "none" : "";
-      }
     });
 
     // 2. 地圖 Marker 視野聯動
@@ -2491,6 +3915,11 @@
     if (controls.filterActiveBar) {
       controls.filterActiveBar.style.display = isFiltering ? "flex" : "none";
     }
+    if (controls.filterModeQuickBtn) {
+      const isHl = state.filterDisplayMode === "highlight";
+      controls.filterModeQuickBtn.textContent = isHl ? "✨ 高亮全部" : "🙈 只看符合";
+      controls.filterModeQuickBtn.classList.toggle("is-highlight", isHl);
+    }
     if (controls.filterVisibleCount) controls.filterVisibleCount.textContent = visibleCount;
     if (controls.filterTotalCount) controls.filterTotalCount.textContent = total;
 
@@ -2502,6 +3931,37 @@
 
   // 開啟手機抽屜式多條件篩選器
   let drawerFilters = {};
+  let drawerFilterMode = "hide";
+
+  // 智慧偵測 YYYY/MM 或 YYY/MM 類欄位（如「檢定期限」）並彙整年度快選；沒有則回傳 []（零副作用）
+  function extractYearGroups(dim) {
+    if (!dim || !Array.isArray(dim.values)) return [];
+    const byYear = new Map();
+    let matchedCount = 0;
+    dim.values.forEach(v => {
+      const m = String(v.val || "").trim().match(/^(\d{2,3})[\/\-](\d{1,2})$/);
+      if (!m) return;
+      matchedCount += 1;
+      const year = m[1];
+      if (!byYear.has(year)) byYear.set(year, { year, vals: [], count: 0 });
+      const g = byYear.get(year);
+      g.vals.push(v.val);
+      g.count += Number(v.count || 0);
+    });
+    if (matchedCount < 3 || byYear.size < 2) return [];
+    return Array.from(byYear.values()).sort((a, b) => Number(a.year) - Number(b.year));
+  }
+
+  function syncYearPillsInGroup(groupEl, yearGroups, selectedSet) {
+    if (!groupEl || !yearGroups.length) return;
+    yearGroups.forEach(g => {
+      const pill = groupEl.querySelector(`.v2-filter-year-pill[data-year="${g.year}"]`);
+      if (!pill) return;
+      const hit = g.vals.filter(val => selectedSet.has(val)).length;
+      pill.classList.toggle("is-active", hit === g.vals.length && hit > 0);
+      pill.classList.toggle("is-partial", hit > 0 && hit < g.vals.length);
+    });
+  }
 
   function openFilterDrawer() {
     if (!controls.filterDrawer || !controls.filterBody) return;
@@ -2514,6 +3974,7 @@
 
     // 複製或初始化篩選暫存
     drawerFilters = {};
+    drawerFilterMode = state.filterDisplayMode || "hide";
     dims.forEach(dim => {
       if (state.activeFilters[dim.key] && state.activeFilters[dim.key] instanceof Set) {
         drawerFilters[dim.key] = new Set(state.activeFilters[dim.key]);
@@ -2541,6 +4002,21 @@
   function renderFilterDrawerBody(dims, singletons = []) {
     if (!controls.filterBody) return;
 
+    const modeHint = drawerFilterMode === "highlight"
+      ? "地圖保留全部圖標（符合條件放大發光置頂，鄰近點半透明淡化仍可點擊）；左側清單只顯示符合項目。"
+      : "地圖與清單皆只顯示符合條件的項目，隱藏不符合點位。";
+
+    const modeHtml = dims.length > 0 ? `
+      <div class="v2-filter-mode-box">
+        <div class="v2-filter-mode-title">🎯 地圖顯示方式</div>
+        <div class="v2-filter-mode-tabs">
+          <button type="button" class="v2-filter-mode-btn ${drawerFilterMode === "hide" ? "is-active" : ""}" data-filter-mode="hide">🙈 只看符合</button>
+          <button type="button" class="v2-filter-mode-btn ${drawerFilterMode === "highlight" ? "is-active" : ""}" data-filter-mode="highlight">✨ 高亮顯示全部</button>
+        </div>
+        <p class="v2-filter-mode-hint" id="batchFilterModeHint">${escapeHtml(modeHint)}</p>
+      </div>
+    ` : "";
+
     const commonHtml = singletons.length > 0 ? `
       <div class="v2-filter-common-box">
         <div class="v2-filter-common-title">📌 本批共通欄位（全部一致，無需篩選）</div>
@@ -2550,8 +4026,22 @@
       </div>
     ` : "";
 
+    const yearGroupsByKey = new Map();
     const dimsHtml = dims.map(dim => {
       const selectedSet = drawerFilters[dim.key] || new Set();
+      const yearGroups = extractYearGroups(dim);
+      if (yearGroups.length >= 2) yearGroupsByKey.set(dim.key, yearGroups);
+
+      const yearBarHtml = yearGroups.length >= 2 ? `
+        <div class="v2-filter-year-bar">
+          <span class="v2-filter-year-label">📅 年度快選：</span>
+          ${yearGroups.map(g => {
+            const hit = g.vals.filter(val => selectedSet.has(val)).length;
+            const cls = hit === g.vals.length && hit > 0 ? "is-active" : (hit > 0 ? "is-partial" : "");
+            return `<button type="button" class="v2-filter-year-pill ${cls}" data-dim-key="${escapeHtml(dim.key)}" data-year="${escapeHtml(g.year)}">${escapeHtml(g.year)}年 (${g.count})</button>`;
+          }).join("")}
+        </div>
+      ` : "";
 
       const chipsHtml = dim.values.map(v => {
         const isChecked = selectedSet.has(v.val);
@@ -2574,6 +4064,7 @@
               <button type="button" class="v2-filter-action-link" data-dim-action="none" data-dim-key="${escapeHtml(dim.key)}">全消</button>
             </div>
           </div>
+          ${yearBarHtml}
           <div class="v2-filter-chips">
             ${chipsHtml}
           </div>
@@ -2585,7 +4076,46 @@
       ? `<div class="v2-filter-common-empty">目前各欄位均為單一共通值；若清單包含 2 種以上不同值（例如多個日序或抄表員）即會自動顯示於此處供勾選篩選。</div>`
       : "";
 
-    controls.filterBody.innerHTML = commonHtml + dimsHtml + emptyDimsHint;
+    controls.filterBody.innerHTML = modeHtml + commonHtml + dimsHtml + emptyDimsHint;
+
+    // 綁定顯示模式切換
+    controls.filterBody.querySelectorAll(".v2-filter-mode-btn").forEach(btn => {
+      btn.addEventListener("click", () => {
+        drawerFilterMode = btn.dataset.filterMode === "highlight" ? "highlight" : "hide";
+        controls.filterBody.querySelectorAll(".v2-filter-mode-btn").forEach(b => {
+          b.classList.toggle("is-active", b.dataset.filterMode === drawerFilterMode);
+        });
+        const hintEl = controls.filterBody.querySelector("#batchFilterModeHint");
+        if (hintEl) {
+          hintEl.textContent = drawerFilterMode === "highlight"
+            ? "地圖保留全部圖標（符合條件放大發光置頂，鄰近點半透明淡化仍可點擊）；左側清單只顯示符合項目。"
+            : "地圖與清單皆只顯示符合條件的項目，隱藏不符合點位。";
+        }
+      });
+    });
+
+    // 綁定年度快選切換
+    controls.filterBody.querySelectorAll(".v2-filter-year-pill").forEach(pill => {
+      pill.addEventListener("click", () => {
+        const key = pill.dataset.dimKey;
+        const year = pill.dataset.year;
+        const yearGroups = yearGroupsByKey.get(key) || [];
+        const group = yearGroups.find(g => g.year === year);
+        const set = drawerFilters[key];
+        if (!group || !set) return;
+        const allSelected = group.vals.every(val => set.has(val));
+        group.vals.forEach(val => {
+          if (allSelected) set.delete(val);
+          else set.add(val);
+        });
+        const groupEl = controls.filterBody.querySelector(`.v2-filter-group[data-dim-group="${key}"]`);
+        groupEl?.querySelectorAll(".v2-filter-chip").forEach(chip => {
+          chip.classList.toggle("is-active", set.has(chip.dataset.val));
+        });
+        syncYearPillsInGroup(groupEl, yearGroups, set);
+        updateDrawerMatchCount();
+      });
+    });
 
     // 綁定 Chip 點擊切換
     controls.filterBody.querySelectorAll(".v2-filter-chip").forEach(chip => {
@@ -2602,6 +4132,8 @@
           set.add(val);
           chip.classList.add("is-active");
         }
+        const groupEl = controls.filterBody.querySelector(`.v2-filter-group[data-dim-group="${key}"]`);
+        syncYearPillsInGroup(groupEl, yearGroupsByKey.get(key) || [], set);
         updateDrawerMatchCount();
       });
     });
@@ -2624,6 +4156,7 @@
           set.clear();
           groupEl?.querySelectorAll(".v2-filter-chip").forEach(c => c.classList.remove("is-active"));
         }
+        syncYearPillsInGroup(groupEl, yearGroupsByKey.get(key) || [], set);
         updateDrawerMatchCount();
       });
     });
@@ -2638,6 +4171,7 @@
 
   function applyDrawerFilters() {
     state.activeFilters = {};
+    state.filterDisplayMode = drawerFilterMode === "highlight" ? "highlight" : "hide";
     const dims = getFilterableDimensions();
 
     dims.forEach(dim => {
@@ -2649,11 +4183,18 @@
 
     closeFilterDrawer();
     applyFilters();
-    showToast(`🌪️ 已套用條件篩選！符合 ${state.records.filter(r => !r.filteredOut).length} 筆`);
+    const matchedCount = state.records.filter(r => !r.filteredOut).length;
+    if (state.filterDisplayMode === "highlight" && matchedCount < state.records.length) {
+      showToast(`✨ 已套用高亮篩選！符合 ${matchedCount} 筆標金高亮，其餘鄰近點保留顯示`);
+    } else {
+      showToast(`🌪️ 已套用條件篩選！符合 ${matchedCount} 筆`);
+    }
   }
 
   function resetAllFilters() {
     state.activeFilters = {};
+    state.filterDisplayMode = "hide";
+    drawerFilterMode = "hide";
     if (controls.filterDrawer && !controls.filterDrawer.classList.contains("is-hidden")) {
       const dims = getFilterableDimensions();
       dims.forEach(dim => {
@@ -2748,10 +4289,227 @@
     const tpcFunc = window.tpcCodeToLatLng;
     const strategy = document.querySelector('input[name="batchLocStrategy"]:checked')?.value || "smart";
 
-    // 多線程並行隊列（兼顧速度與官方防爬蟲限制，提速 3~4 倍）
-    const CONCURRENCY = 3;
+    // 高精度穩打批次預熱 + 階段 C 保守雙線程三試驗證（以最高準確率優先，避免觸發國土測繪併發串台與限流）
+    const CONCURRENCY = 2;
     let nextIndex = 0;
     let poleApiUnavailable = false;
+    const runMissSet = new Set();
+    const runRescueTriedSet = new Set();
+    const prewarmedNetworkKeys = new Set();
+    const idbWritePromises = [];
+    let localCacheHits = 0;
+    let batchServerCacheHits = 0;
+    let batchNetworkChunks = 0;
+    let ranBatchPrefetch = false;
+    let consecutiveNetErrors = 0;
+    let backoffUntil = 0;
+
+    // 階段 B：溫和單線程動態切批預熱（每次 8 筆，偵測高空率自動降為 5 筆並冷卻 2.5s）
+    // 嚴禁在批次階段將空結果寫入 runMissSet；統一交給階段 B2 補查與階段 C 單筆三試確認
+    if (gasBatchApiSupported !== false && String(window.CADASTRE_GAS_URL || "").trim()) {
+      const uniqueDoorplates = new Map();
+      let doorplateRecordCount = 0;
+      for (const r of records) {
+        const needsDoorplate = (strategy === "pole")
+          ? (!r.code && Boolean(r.addr))
+          : (!isLandParcelAddress(r.addr) && Boolean(r.addr));
+        if (!needsDoorplate) continue;
+        doorplateRecordCount++;
+        const queryAddr = normalizeDoorplateQueryKey(r.addr);
+        if (!queryAddr) continue;
+        const cacheKey = toDoorplateCacheKey(queryAddr);
+        if (!uniqueDoorplates.has(cacheKey)) {
+          uniqueDoorplates.set(cacheKey, queryAddr);
+        }
+      }
+
+      const candidateEntries = Array.from(uniqueDoorplates.entries()).map(([cacheKey, queryAddr]) => ({ cacheKey, queryAddr }));
+      const uncachedEntries = [];
+      for (let idx = 0; idx < candidateEntries.length; idx += 20) {
+        const slice = candidateEntries.slice(idx, idx + 20);
+        const idbSlice = await Promise.all(slice.map(async (entry) => {
+          if (doorplateCache.has(entry.cacheKey)) return { entry, hit: true };
+          const idbRes = await DoorplateGeoCache.get(entry.cacheKey);
+          if (Array.isArray(idbRes) && idbRes.length > 0) {
+            doorplateCache.set(entry.cacheKey, idbRes);
+            return { entry, hit: true };
+          }
+          return { entry, hit: false };
+        }));
+        for (const item of idbSlice) {
+          if (!item.hit) uncachedEntries.push(item.entry);
+        }
+      }
+
+      const takeNextBatchChunk = (list, startIdx, maxItems, maxUrlLen) => {
+        if (startIdx >= list.length) return [];
+        const chunks = buildDoorplateBatchChunks(list.slice(startIdx, startIdx + maxItems), maxItems, maxUrlLen);
+        return chunks.length > 0 ? chunks[0] : [];
+      };
+
+      const batchEmptyRetryEntries = [];
+      const batchEmptyRetryKeys = new Set();
+      const enqueueRetry = (entry) => {
+        if (!batchEmptyRetryKeys.has(entry.cacheKey)) {
+          batchEmptyRetryKeys.add(entry.cacheKey);
+          batchEmptyRetryEntries.push(entry);
+        }
+      };
+
+      if (uncachedEntries.length >= 2 || (uncachedEntries.length === 1 && doorplateRecordCount >= 2)) {
+        let cursor = 0;
+        let batchDone = 0;
+        let batchAbort = false;
+        let batchConsecutiveErrors = 0;
+        let currentBatchSize = 5;
+        let currentPaceMs = 550;
+        let cleanChunksStreak = 0;
+
+        while (!batchAbort && cursor < uncachedEntries.length) {
+          const chunk = takeNextBatchChunk(uncachedEntries, cursor, currentBatchSize, 1900);
+          if (!chunk.length) break;
+          cursor += chunk.length;
+          const words = chunk.map(e => e.queryAddr);
+          controls.progressText.textContent = `正在批次查詢門牌 (${batchDone}/${uncachedEntries.length} 處獨立門牌)...`;
+          const resp = await gasJsonpDoorplateBatch(words, 25000);
+          if (resp.status === "unsupported") {
+            batchAbort = true;
+            break;
+          }
+          if (resp.status === "ok") {
+            ranBatchPrefetch = true;
+            batchNetworkChunks++;
+            batchServerCacheHits += resp.cacheHits;
+            batchConsecutiveErrors = 0;
+            let emptyInChunk = 0;
+            for (const entry of chunk) {
+              const item = resp.items[entry.queryAddr];
+              const trimmed = (item && Array.isArray(item.results)) ? trimDoorplateResults(item.results) : [];
+              if (trimmed.length > 0 && hasExactFullDoorplateMatch(entry.queryAddr, trimmed)) {
+                doorplateCache.set(entry.cacheKey, trimmed);
+                idbWritePromises.push(DoorplateGeoCache.set(entry.cacheKey, trimmed));
+                prewarmedNetworkKeys.add(entry.cacheKey);
+              } else if (trimmed.length > 0 && hasVerifiedDoorplateMatch(entry.queryAddr, trimmed)) {
+                // 僅命中同母號子門牌（如 154號只回 154號之3）：交由 B2/C 續查「臺」與 AutoComplete 找正門牌，不誤計入限流空率
+                enqueueRetry(entry);
+              } else {
+                // 絕不於批次階段將空結果或錯路結果記入快取／runMissSet
+                emptyInChunk++;
+                enqueueRetry(entry);
+              }
+            }
+            batchDone += chunk.length;
+            const pct = Math.min(60, Math.round((batchDone / uncachedEntries.length) * 60));
+            controls.progressFill.style.width = `${pct}%`;
+            controls.progressText.textContent = `正在批次查詢門牌 (${batchDone}/${uncachedEntries.length} 處獨立門牌)...`;
+
+            if (chunk.length >= 3 && emptyInChunk >= Math.ceil(chunk.length * 0.5)) {
+              // 偵測到高空率疑似觸發國土測繪限流：縮批降速並冷卻 2.5s
+              cleanChunksStreak = 0;
+              currentBatchSize = 3;
+              currentPaceMs = 900;
+              if (cursor < uncachedEntries.length) {
+                await new Promise(res => setTimeout(res, 2500));
+              }
+            } else {
+              if (emptyInChunk <= 1) {
+                cleanChunksStreak++;
+                if (cleanChunksStreak >= 3) {
+                  currentBatchSize = 5;
+                  currentPaceMs = 550;
+                }
+              }
+              if (cursor < uncachedEntries.length) {
+                await new Promise(res => setTimeout(res, currentPaceMs));
+              }
+            }
+          } else {
+            batchConsecutiveErrors++;
+            await new Promise(res => setTimeout(res, 1500));
+            if (batchConsecutiveErrors >= 2) {
+              batchAbort = true;
+              break;
+            }
+          }
+        }
+
+        // 階段 B2：冷卻 1.5s 後以溫和小批（4 筆 / 600ms 間隔）補查首輪空結果門牌
+        if (ranBatchPrefetch && gasBatchApiSupported !== false && batchEmptyRetryEntries.length >= 2) {
+          controls.progressText.textContent = `冷卻後準備補查 ${batchEmptyRetryEntries.length} 處未命中門牌...`;
+          await new Promise(res => setTimeout(res, 1500));
+          let retryCursor = 0;
+          let retryDone = 0;
+          let retryErrors = 0;
+          while (retryCursor < batchEmptyRetryEntries.length) {
+            const chunk = takeNextBatchChunk(batchEmptyRetryEntries, retryCursor, 4, 1850);
+            if (!chunk.length) break;
+            retryCursor += chunk.length;
+            const retryWordMap = chunk.map(e => ({
+              entry: e,
+              retryWord: buildZipDoorplateQuery(e.queryAddr) || (e.queryAddr.includes("台") ? e.queryAddr.replace(/台/g, "臺") : e.queryAddr)
+            }));
+            const words = retryWordMap.map(m => m.retryWord);
+            controls.progressText.textContent = `正在補查未命中門牌 (${retryDone}/${batchEmptyRetryEntries.length} 處)...`;
+            const resp = await gasJsonpDoorplateBatch(words, 25000);
+            if (resp.status === "unsupported") break;
+            if (resp.status === "ok") {
+              batchNetworkChunks++;
+              batchServerCacheHits += resp.cacheHits;
+              retryErrors = 0;
+              for (const { entry, retryWord } of retryWordMap) {
+                const item = resp.items[retryWord] || resp.items[entry.queryAddr];
+                const trimmed = (item && Array.isArray(item.results)) ? trimDoorplateResults(item.results) : [];
+                if (trimmed.length > 0 && hasExactFullDoorplateMatch(entry.queryAddr, trimmed)) {
+                  doorplateCache.set(entry.cacheKey, trimmed);
+                  idbWritePromises.push(DoorplateGeoCache.set(entry.cacheKey, trimmed));
+                  prewarmedNetworkKeys.add(entry.cacheKey);
+                }
+                // 補查仍僅子門牌、空值或錯路者交由階段 C 多變體（含「臺」與 AutoComplete）最終確認
+              }
+              retryDone += chunk.length;
+              const pct = 60 + Math.min(15, Math.round((retryDone / batchEmptyRetryEntries.length) * 15));
+              controls.progressFill.style.width = `${pct}%`;
+              controls.progressText.textContent = `正在補查未命中門牌 (${retryDone}/${batchEmptyRetryEntries.length} 處)...`;
+              if (retryCursor < batchEmptyRetryEntries.length) {
+                await new Promise(res => setTimeout(res, 750));
+              }
+            } else {
+              retryErrors++;
+              if (retryErrors >= 2) break;
+              await new Promise(res => setTimeout(res, 1200));
+            }
+          }
+        }
+      }
+    }
+
+    const beforeNetwork = async () => {
+      const waitMs = backoffUntil - Date.now();
+      if (waitMs > 0) await new Promise(res => setTimeout(res, waitMs));
+    };
+
+    const afterDoorplateCall = async (meta, cacheKey) => {
+      if (!meta) return;
+      if (meta.fromCache) {
+        if (!cacheKey || !prewarmedNetworkKeys.has(cacheKey)) {
+          localCacheHits++;
+        }
+        return; // 快取 / 合併請求 / 本輪已確認查無：零休眠
+      }
+      if (meta.fromNetwork) {
+        if (meta.hadTransportError) {
+          consecutiveNetErrors++;
+          if (consecutiveNetErrors >= 3) {
+            backoffUntil = Math.max(backoffUntil, Date.now() + 2500);
+            await new Promise(res => setTimeout(res, 500));
+            return;
+          }
+        } else {
+          consecutiveNetErrors = 0;
+        }
+        await new Promise(res => setTimeout(res, 300));
+      }
+    };
 
     async function processNextRecord(workerId) {
       if (workerId > 0) {
@@ -2798,7 +4556,9 @@
             }
           } else if (r.addr) {
             // 無圖號座標保底依門牌定位
-            const geo = await geocodeDoorplate(r.addr, null);
+            const dpKey = toDoorplateCacheKey(normalizeDoorplateQueryKey(r.addr));
+            const meta = await geocodeDoorplateWithMeta(r.addr, null, { runMissSet, runRescueTriedSet, beforeNetwork });
+            const geo = meta.geo;
             if (geo && Number.isFinite(geo.lat) && Number.isFinite(geo.lng)) {
               r.lat = geo.lat;
               r.lng = geo.lng;
@@ -2806,6 +4566,7 @@
               r.locLabel = "🏠 電子門牌精準定位（用戶住家）";
               doorplateSuccess++;
             }
+            await afterDoorplateCall(meta, dpKey);
           }
         } else {
           // 【策略 B：智慧雙軌（門牌精確才用，相距逾300m或地號自動轉電桿現場）】
@@ -2831,7 +4592,9 @@
               }
             }
 
-            const geo = await geocodeDoorplate(r.addr, expectedPt);
+            const dpKey = toDoorplateCacheKey(normalizeDoorplateQueryKey(r.addr));
+            const meta = await geocodeDoorplateWithMeta(r.addr, expectedPt, { runMissSet, runRescueTriedSet, beforeNetwork });
+            const geo = meta.geo;
             if (geo && Number.isFinite(geo.lat) && Number.isFinite(geo.lng)) {
               r.lat = geo.lat;
               r.lng = geo.lng;
@@ -2846,8 +4609,8 @@
               r.locLabel = "⚡ 門牌查無或偏離，轉用現場電桿圖號定位";
               fallbackCount++;
             }
-            // 平滑節流間隔：每筆門牌查詢後微休眠 200ms，徹底避開國土測繪防爬蟲限流
-            await new Promise(res => setTimeout(res, 200));
+            // 快取命中零休眠；僅實際網路查詢才平滑節流 200ms（異常連敗自動退避）
+            await afterDoorplateCall(meta, dpKey);
           } else if (r.code && typeof tpcFunc === "function") {
             const pt = resolvePoleCoord(r.code);
             if (pt && Number.isFinite(pt.lat) && Number.isFinite(pt.lng)) {
@@ -2883,7 +4646,9 @@
         }
 
         completed++;
-        const pct = Math.round((completed / total) * 100);
+        const pct = ranBatchPrefetch
+          ? 75 + Math.round((completed / total) * 25)
+          : Math.round((completed / total) * 100);
         controls.progressFill.style.width = `${pct}%`;
         controls.progressText.textContent = `正在定位 (${completed}/${total})：${r.addr || r.code || formatCustNo(r.custNo)}...`;
       }
@@ -2895,6 +4660,10 @@
       workers.push(processNextRecord(w));
     }
     await Promise.all(workers);
+    if (idbWritePromises.length > 0) {
+      await Promise.all(idbWritePromises);
+    }
+    DoorplateGeoCache.pruneIfNeeded();
 
     const geocodedRecords = records.filter(r => Number.isFinite(r.lat) && Number.isFinite(r.lng));
     geocodedRecords.forEach(r => {
@@ -2931,7 +4700,9 @@
         } catch {}
       }
       state.records = geocodedRecords;
+      state.patrolStatusFilter = "all";
       state.photoStatusFilter = "all";
+      updatePatrolFilterUI();
     }
 
     state.activeFilters = {};
@@ -2976,9 +4747,18 @@
       setPanelOpen(true);
     }
 
+    const noteParts = [];
+    if (prewarmedNetworkKeys.size > 0) {
+      const serverNote = batchServerCacheHits > 0 ? `，含雲端快取 ${batchServerCacheHits} 處` : "";
+      noteParts.push(`批次查詢 ${prewarmedNetworkKeys.size} 處門牌 / ${batchNetworkChunks} 請求${serverNote}`);
+    }
+    if (localCacheHits > 0) {
+      noteParts.push(`本機快取命中 ${localCacheHits} 筆`);
+    }
+    const cacheNote = noteParts.length > 0 ? `（${noteParts.join("；")}）` : "";
     showToast(pasteMode === "merge" && hadPrevRecords
-      ? `➕ 已合併追加 ${addedCount} 筆新電表（目前共 ${state.records.length} 筆，原照片已保留）`
-      : `🎉 批次標記完成！成功定位 ${state.records.length} / ${total} 筆地址（已自動隱藏底圖設備標籤）`);
+      ? `➕ 已合併追加 ${addedCount} 筆新電表（目前共 ${state.records.length} 筆，原照片已保留）${cacheNote}`
+      : `🎉 批次標記完成！成功定位 ${state.records.length} / ${total} 筆地址（已自動隱藏底圖設備標籤）${cacheNote}`);
   }
 
   function updatePatrolToggleUI() {
@@ -3019,8 +4799,8 @@
   function buildSingleMeterDetailHtml(r, idx) {
     const formattedCustNo = formatCustNo(r.custNo);
     const typeBadge = r.locType === "doorplate"
-      ? `<span style="background:#ecfdf5;color:#065f46;border:1px solid #a7f3d0;font-size:10px;padding:1px 5px;border-radius:4px;font-weight:700;">🏠 門牌</span>`
-      : `<span style="background:#eff6ff;color:#1e40af;border:1px solid #bfdbfe;font-size:10px;padding:1px 5px;border-radius:4px;font-weight:700;">⚡ 圖號</span>`;
+      ? `<span style="background:#ecfdf5;color:#065f46;border:1px solid #a7f3d0;font-size:10px;padding:1px 5px;border-radius:4px;font-weight:700;white-space:nowrap;flex-shrink:0;">🏠 門牌</span>`
+      : `<span style="background:#eff6ff;color:#1e40af;border:1px solid #bfdbfe;font-size:10px;padding:1px 5px;border-radius:4px;font-weight:700;white-space:nowrap;flex-shrink:0;">⚡ 圖號</span>`;
 
     const customFields = getAllCustomFields(r);
     const chips = [];
@@ -3052,33 +4832,98 @@
       </details>
     ` : "";
 
+    const parcelInfo = parseLandParcelInfo(r.addr);
+    const nfNoteHtml = (r.notFound && r.notFoundNote)
+      ? `<div class="v2-batch-not-found-note">❓ 找不到備註：${escapeHtml(r.notFoundNote)}</div>`
+      : "";
     return `
-      <div class="batch-popup-meter-item ${r.inspected ? 'is-inspected' : ''}" data-popup-meter-idx="${idx}" data-popup-meter-uid="${r.uid}">
+      <div class="batch-popup-meter-item ${r.inspected ? 'is-inspected' : ''} ${r.notFound ? 'is-not-found' : ''}" data-popup-meter-idx="${idx}" data-popup-meter-uid="${r.uid}">
         <div style="display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid #e2e8f0;padding-bottom:3px;margin-bottom:4px;">
-          <strong style="color:#0f766e;font-size:12px;display:flex;align-items:center;gap:4px;">
+          <strong style="color:#0f766e;font-size:12px;display:flex;align-items:center;gap:4px;flex-wrap:wrap;">
             #${r.seqNo} 電號 ${escapeHtml(formattedCustNo || "--")}
             ${r.inspected ? '<span class="v2-batch-badge-inspected">✓ 已跑</span>' : ''}
+            ${r.notFound ? '<span class="v2-batch-badge-not-found">❓ 找不到</span>' : ''}
           </strong>
           ${typeBadge}
         </div>
         <div style="color:#334155;font-size:11px;line-height:1.4;">📍 <strong>地址：</strong>${escapeHtml(r.addr || "--")}</div>
+        ${nfNoteHtml}
         ${chips.length > 0 ? `<div class="v2-batch-chips-row" style="margin-top:3px;">${chips.join("")}</div>` : ""}
         ${popupCollapseHtml}
         <!-- 多張現場拍照 -->
         ${buildBatchPhotoActionsHtml(r)}
-        <!-- 每戶卡片底部專屬操作：已跑隱藏、導航與移除按鈕 (手機排版適應) -->
-        <div class="batch-popup-item-actions">
-          <button type="button" class="batch-popup-act-btn is-inspect ${r.inspected ? 'is-done' : ''}" data-act-uid="${r.uid}" onclick="event.stopPropagation(); window.__toggleBatchInspected?.('${r.uid}');" title="${r.inspected ? '點擊取消已跑並恢復顯示' : '標記此點已巡檢並隱藏'}">
+        <!-- 每戶卡片底部專屬操作：已跑、找不到、導航、查地號與移除按鈕 (2×2 整齊排版) -->
+        <div class="batch-popup-item-actions${parcelInfo ? ' has-cadastre' : ''}">
+          <button type="button" class="batch-popup-act-btn is-inspect ${r.inspected ? 'is-done' : ''}" data-act-uid="${r.uid}" onclick="event.stopPropagation(); window.__toggleBatchInspected?.('${r.uid}', { confirm: true });" title="${r.inspected ? '點擊取消已跑並恢復顯示' : '標記此點已巡檢並隱藏'}">
             ${r.inspected ? '✓ 已跑(復原)' : '👁️ 標記已跑'}
+          </button>
+          <button type="button" class="batch-popup-act-btn is-not-found ${r.notFound ? 'is-active' : ''}" data-nf-uid="${escapeHtml(r.uid)}" onclick="event.stopPropagation(); window.__toggleBatchNotFound?.('${escapeHtml(r.uid)}');" title="${r.notFound ? '點擊編輯或取消找不到標記' : '標記此點找不到（可加備註）'}">
+            ${r.notFound ? '❓ 找不到(編輯)' : '❓ 找不到'}
           </button>
           <a class="batch-popup-act-btn is-nav popup-navigation-link" href="${googleNavUrl(r.lat, r.lng)}" target="_blank" rel="noopener" onclick="event.stopPropagation();" title="以 Google Maps 導航至此電表精確座標">
             🗺️ 導航
           </a>
+          ${parcelInfo ? `
+            <button type="button" class="batch-popup-act-btn is-cadastre" data-cadastre-uid="${escapeHtml(r.uid)}" onclick="event.stopPropagation(); window.__lookupBatchCadastre?.('${escapeHtml(r.uid)}');" title="以地籍圖套繪「${escapeHtml(parcelInfo.sectionName)} ${escapeHtml(parcelInfo.parcelNo)} 地號」">
+              🗺️ 查地號
+            </button>
+          ` : ''}
           ${!state.isReadOnlyShare ? `
-            <button type="button" class="batch-popup-act-btn is-del batch-remove-single-btn" data-remove-uid="${r.uid}" data-remove-idx="${idx}" onclick="event.stopPropagation(); window.__removeBatchMeter?.('${r.uid}');" title="從清單與地圖中移除此電表">
+            <button type="button" class="batch-popup-act-btn is-del batch-remove-single-btn" data-remove-uid="${r.uid}" data-remove-idx="${idx}" onclick="event.stopPropagation(); window.__removeBatchMeter?.('${r.uid}', { confirm: true });" title="從清單與地圖中移除此電表">
               🗑️ 移除
             </button>
           ` : ''}
+        </div>
+      </div>
+    `;
+  }
+
+  // 統一產生單戶或多戶共用點位的 Popup HTML（首次渲染與群組刪除後重建共用）
+  function buildBatchMarkerPopupHtml(group) {
+    if (!group || !group.length) return "";
+    const isCluster = group.length > 1;
+    const primaryRec = group[0].r;
+    const primaryIdx = group[0].idx;
+    const lat = primaryRec.lat;
+    const lng = primaryRec.lng;
+    const hasDoorplate = group.some(item => item.r.locType === "doorplate");
+
+    if (!isCluster) {
+      return `
+        <div class="batch-popup-card" style="min-width:240px;line-height:1.5;font-size:12px;">
+          <div style="color:#334155;margin-bottom:5px;font-size:11px;">
+            ⚡ <strong>設備：</strong>${escapeHtml(primaryRec.pole || "--")} · 🗺️ <strong>圖號：</strong><code style="font-family:monospace;font-weight:700;color:#0f766e;">${escapeHtml(primaryRec.code || "--")}</code>
+          </div>
+          ${buildSingleMeterDetailHtml(primaryRec, primaryIdx)}
+        </div>
+      `;
+    }
+
+    const headTitle = hasDoorplate ? "🏠 同門牌/住址點位" : "⚡ 變壓器/桿位共用點位";
+    const headCountBadge = hasDoorplate ? `共 ${group.length} 戶電表` : `共 ${group.length} 只電表`;
+    const headSubInfo = hasDoorplate
+      ? `📍 <strong>門牌：</strong>${escapeHtml(group[0].r.addr || "--")}${primaryRec.pole ? ` · ⚡ <strong>設備：</strong>${escapeHtml(primaryRec.pole)}` : ""}`
+      : `⚡ <strong>設備：</strong>${escapeHtml(primaryRec.pole || "--")} · 🗺️ <strong>圖號：</strong><code style="font-family:monospace;font-weight:700;color:#0f766e;">${escapeHtml(primaryRec.code || "--")}</code>`;
+    const globalNavUrl = googleNavUrl(lat, lng);
+
+    return `
+      <div class="batch-popup-card" style="min-width:260px;max-width:320px;line-height:1.5;font-size:12px;">
+        <div class="batch-popup-cluster-head">
+          <div style="display:flex;justify-content:space-between;align-items:center;">
+            <strong style="color:#0f766e;font-size:13px;">${headTitle}</strong>
+            <span class="batch-popup-cluster-count">${headCountBadge}</span>
+          </div>
+          <div style="color:#475569;font-size:11px;margin-top:3px;">
+            ${headSubInfo}
+          </div>
+        </div>
+        <div style="max-height:240px;overflow-y:auto;padding-right:2px;display:flex;flex-direction:column;gap:6px;">
+          ${group.map(item => buildSingleMeterDetailHtml(item.r, item.idx)).join("")}
+        </div>
+        <div class="v2-cadastre-popup-actions" style="margin-top:8px;display:flex;gap:6px;">
+          <a class="popup-navigation-link" href="${globalNavUrl}" target="_blank" rel="noopener" style="flex:1;text-align:center;justify-content:center;">
+            🗺️ 導航
+          </a>
         </div>
       </div>
     `;
@@ -3119,6 +4964,8 @@
     }
 
     // 依座標聚類分組（同變壓器/同掛表桿位判斷）
+    const dominantDistrict = getBatchDominantDistrict(state.records);
+    state._dominantDistrict = dominantDistrict;
     const coordMap = new Map();
     state.records.forEach((r, idx) => {
       if (!r.seqNo) r.seqNo = idx + 1;
@@ -3145,7 +4992,8 @@
       const badgeClass = hasDoorplate ? "is-doorplate" : (primaryRec.locType === "fallback" ? "is-fallback" : "is-grid");
 
       const isAllDone = group.every(item => item.r.inspected);
-      const doneClass = isAllDone ? "is-all-done" : "";
+      const hasNotFound = group.some(item => item.r.notFound);
+      const doneClass = [isAllDone ? "is-all-done" : "", hasNotFound ? "is-not-found" : ""].filter(Boolean).join(" ");
 
       // 1. Marker DivIcon 圖標 (永久固定原始序號)
       const pinMainText = `${primaryRec.seqNo}`;
@@ -3168,94 +5016,25 @@
 
       const marker = L.marker([lat, lng], { icon });
       marker._batchClusterGroup = group; // 保存群組引用
-
-      // 2. 地圖醒目標籤 Tooltip (同座標整合顯示，徹底避免疊在一起)
-      let labelHtml = "";
-      const hasPhotoBadge = Boolean(primaryRec._photoCount && primaryRec._photoCount > 0);
-      const photoBadgeHtml = hasPhotoBadge ? `<span class="batch-label-photo-badge" title="已拍攝 ${primaryRec._photoCount} 張相片">📷${primaryRec._photoCount > 1 ? primaryRec._photoCount : ""}</span>` : "";
-
-      if (!isCluster) {
-        const formattedCustNo = formatCustNo(primaryRec.custNo);
-        labelHtml = `
-          <div class="batch-map-label ${badgeClass}">
-            <span class="batch-label-index">#${primaryRec.seqNo}</span>${photoBadgeHtml}
-            <span class="batch-label-text">${escapeHtml(primaryRec.addr || primaryRec.code || formattedCustNo)}</span>
-            ${primaryRec.pole ? `<span class="batch-label-pole">(${escapeHtml(primaryRec.pole)})</span>` : ""}
-          </div>
-        `;
-      } else {
-        const indicesStr = group.map(g => `#${g.r.seqNo}`).join(",");
-        const firstAddr = group[0].r.addr || group[0].r.code;
-        const allSameAddr = group.every(g => (g.r.addr || g.r.code) === firstAddr);
-        const displayAddrText = allSameAddr ? `${firstAddr}` : `${firstAddr} 等 ${group.length} 戶`;
-        const poleName = group.find(g => g.r.pole)?.r.pole || primaryRec.code || "";
-        const tagText = hasDoorplate ? `🏠 同門牌 (${group.length}表)` : `⚡ 共用變壓器 (${group.length}表)`;
-
-        labelHtml = `
-          <div class="batch-map-label ${badgeClass} is-cluster-label">
-            <div class="batch-map-label-header">
-              <span class="batch-label-index">${indicesStr}</span>
-              ${group.some(g => g.r._photoCount > 0) ? '<span class="batch-label-photo-badge" title="群組內已有現場相片">📷</span>' : ''}
-              <span class="batch-label-multi-badge">${tagText}</span>
-            </div>
-            <div class="batch-label-text">${escapeHtml(displayAddrText)}</div>
-            ${poleName ? `<span class="batch-label-pole">(${escapeHtml(poleName)})</span>` : ""}
-          </div>
-        `;
-      }
-
-      marker.bindTooltip(labelHtml, {
-        permanent: state.showLabels !== false,
-        direction: "top",
-        offset: [0, -14],
-        className: "batch-meter-map-tooltip"
+      marker.on("click", (ev) => {
+        if (!_dispatchSelectActive) return;
+        if (Date.now() < _suppressNextMarkerClickUntil) {
+          marker.closePopup();
+          return;
+        }
+        if (window.L?.DomEvent) L.DomEvent.stopPropagation(ev);
+        marker.closePopup();
+        toggleDispatchMarkerGroup(marker);
+      });
+      marker.on("popupopen", () => {
+        if (_dispatchSelectActive) marker.closePopup();
       });
 
-      // 3. Popup 彈窗詳細卡片
-      let popupHtml = "";
+      // 2. 地圖醒目標籤 Tooltip (同座標整合顯示，延遲至實際需顯示時再綁定)
+      marker._batchLabelHtml = buildBatchMarkerLabelHtml(group, dominantDistrict);
 
-      if (!isCluster) {
-        popupHtml = `
-          <div class="batch-popup-card" style="min-width:240px;line-height:1.5;font-size:12px;">
-            <div style="color:#334155;margin-bottom:5px;font-size:11px;">
-              ⚡ <strong>設備：</strong>${escapeHtml(primaryRec.pole || "--")} · 🗺️ <strong>圖號：</strong><code style="font-family:monospace;font-weight:700;color:#0f766e;">${escapeHtml(primaryRec.code || "--")}</code>
-            </div>
-            ${buildSingleMeterDetailHtml(primaryRec, primaryIdx)}
-          </div>
-        `;
-      } else {
-        // 多戶共用同座標點位（同門牌透天大樓分表或同變壓器供電）
-        const headTitle = hasDoorplate ? "🏠 同門牌/住址點位" : "⚡ 變壓器/桿位共用點位";
-        const headCountBadge = hasDoorplate ? `共 ${group.length} 戶電表` : `共 ${group.length} 只電表`;
-        const headSubInfo = hasDoorplate
-          ? `📍 <strong>門牌：</strong>${escapeHtml(group[0].r.addr || "--")}${primaryRec.pole ? ` · ⚡ <strong>設備：</strong>${escapeHtml(primaryRec.pole)}` : ""}`
-          : `⚡ <strong>設備：</strong>${escapeHtml(primaryRec.pole || "--")} · 🗺️ <strong>圖號：</strong><code style="font-family:monospace;font-weight:700;color:#0f766e;">${escapeHtml(primaryRec.code || "--")}</code>`;
-
-        const globalNavUrl = googleNavUrl(lat, lng);
-        const globalNavText = "🗺️ 導航";
-
-        popupHtml = `
-          <div class="batch-popup-card" style="min-width:260px;max-width:320px;line-height:1.5;font-size:12px;">
-            <div class="batch-popup-cluster-head">
-              <div style="display:flex;justify-content:space-between;align-items:center;">
-                <strong style="color:#0f766e;font-size:13px;">${headTitle}</strong>
-                <span class="batch-popup-cluster-count">${headCountBadge}</span>
-              </div>
-              <div style="color:#475569;font-size:11px;margin-top:3px;">
-                ${headSubInfo}
-              </div>
-            </div>
-            <div style="max-height:240px;overflow-y:auto;padding-right:2px;display:flex;flex-direction:column;gap:6px;">
-              ${group.map(item => buildSingleMeterDetailHtml(item.r, item.idx)).join("")}
-            </div>
-            <div class="v2-cadastre-popup-actions" style="margin-top:8px;display:flex;gap:6px;">
-              <a class="popup-navigation-link" href="${globalNavUrl}" target="_blank" rel="noopener" style="flex:1;text-align:center;justify-content:center;">
-                ${globalNavText}
-              </a>
-            </div>
-          </div>
-        `;
-      }
+      // 3. Popup 彈窗詳細卡片（複用 buildBatchMarkerPopupHtml 確保群組刪除後內容同步更新）
+      const popupHtml = buildBatchMarkerPopupHtml(group);
 
       marker.bindPopup(popupHtml, { maxWidth: 320, maxHeight: 420, className: "batch-meter-popup" });
       // 注意：此處交由 Viewport Culling 依螢幕視野動態掛載至 state.layerGroup
@@ -3279,160 +5058,256 @@
   }
 
   // 渲染分頁 2 的結果卡片
-  function renderBatchList() {
+  function buildBatchCardBadgesHtml(r) {
+    const typeBadge = r.locType === "doorplate"
+      ? `<span style="background:#ecfdf5;color:#065f46;border:1px solid #a7f3d0;font-size:10px;padding:1px 5px;border-radius:4px;font-weight:700;white-space:nowrap;flex-shrink:0;">🏠 門牌</span>`
+      : `<span style="background:#eff6ff;color:#1e40af;border:1px solid #bfdbfe;font-size:10px;padding:1px 5px;border-radius:4px;font-weight:700;white-space:nowrap;flex-shrink:0;">⚡ 圖號</span>`;
+    const sharedBadge = (r._clusterSize && r._clusterSize > 1)
+      ? `<span class="v2-batch-badge-shared" title="與其他 ${r._clusterSize - 1} 戶共用同一變壓器/桿位座標">⚡ 同變壓器 (${r._clusterSize}戶)</span>`
+      : "";
+    return `
+      <div class="v2-batch-item-badges">
+        ${sharedBadge}
+        ${typeBadge}
+        <button type="button" class="v2-batch-compact-collapse-btn" onclick="event.stopPropagation(); window.__toggleBatchCardExpand?.('${escapeHtml(r.uid)}');" title="收合回精簡列">▴</button>
+      </div>
+    `;
+  }
+
+  function buildBatchCardExtraHtml(r, idx) {
+    const customFields = getAllCustomFields(r);
+    const chips = [];
+    if (r.extra?.["型式"]) chips.push(`<span class="v2-batch-chip is-type">型式: ${escapeHtml(r.extra["型式"])}</span>`);
+    if (r.extra?.["契約"]) chips.push(`<span class="v2-batch-chip is-contract">契約: ${escapeHtml(r.extra["契約"])}</span>`);
+    if (r.extra?.["相別"]) chips.push(`<span class="v2-batch-chip is-phase">相別: ${escapeHtml(r.extra["相別"])}</span>`);
+    if (r.meterNo) chips.push(`<span class="v2-batch-chip">表號: ${escapeHtml(r.meterNo)}</span>`);
+    if (r.inspectTerm) chips.push(`<span class="v2-batch-chip">檢定: ${escapeHtml(r.inspectTerm)}</span>`);
+    // 若無上述台電常見規格但有其他自訂欄位，動態取前 2 項作為標籤
+    if (chips.length === 0 && customFields.length > 0) {
+      customFields.slice(0, 2).forEach(f => {
+        chips.push(`<span class="v2-batch-chip">${escapeHtml(f.key)}: ${escapeHtml(f.val)}</span>`);
+      });
+    }
+
+    const cardCollapseHtml = customFields.length > 0 ? `
+      <details class="v2-batch-card-details" onclick="event.stopPropagation()">
+        <summary class="v2-batch-card-summary">
+          <span>📋 完整資料 (${customFields.length} 欄位)</span>
+          <span class="v2-batch-card-arrow">▼</span>
+        </summary>
+        <div class="v2-batch-card-body">
+          ${customFields.map(f => `
+            <div class="v2-batch-card-row">
+              <span class="v2-batch-card-key">${escapeHtml(f.key)}:</span>
+              <span class="v2-batch-card-val">${escapeHtml(f.val)}</span>
+            </div>
+          `).join("")}
+        </div>
+      </details>
+    ` : "";
+
+    const navUrl = (Number.isFinite(r.lat) && Number.isFinite(r.lng)) ? googleNavUrl(r.lat, r.lng) : "";
+    const parcelInfo = parseLandParcelInfo(r.addr);
+    const nfNoteHtml = (r.notFound && r.notFoundNote)
+      ? `<div class="v2-batch-not-found-note">❓ 找不到備註：${escapeHtml(r.notFoundNote)}</div>`
+      : "";
+    const holdBarHtml = (state.hideInspected !== false && r.inspected && r._keepVisibleWhileEditing)
+      ? `<div class="batch-editing-hold-bar"><span>📸 已標記已跑，暫保留供續拍第 2 張或刪照</span><button type="button" class="batch-editing-hold-btn" onclick="event.stopPropagation(); window.__finishEditingBatchPhoto?.('${escapeHtml(r.uid)}');">✓ 完成隱藏</button></div>`
+      : "";
+
+    return `
+      ${nfNoteHtml}
+      ${chips.length > 0 ? `<div class="v2-batch-chips-row">${chips.join("")}</div>` : ""}
+      ${cardCollapseHtml}
+      ${buildBatchPhotoActionsHtml(r)}
+      ${holdBarHtml}
+      <div class="v2-batch-item-footer">
+        <div style="display:flex;gap:4px;align-items:center;flex-wrap:wrap;">
+          <button type="button" class="batch-item-act-btn is-inspect ${r.inspected ? 'is-done' : ''}" data-act-uid="${escapeHtml(r.uid)}" onclick="event.stopPropagation(); window.__toggleBatchInspected?.('${escapeHtml(r.uid)}');" title="${r.inspected ? '點擊取消已跑並恢復顯示' : '標記此點已巡檢並隱藏'}">
+            ${r.inspected ? '✓ 已跑 (復原)' : '👁️ 標記已跑'}
+          </button>
+          <button type="button" class="batch-item-act-btn is-not-found ${r.notFound ? 'is-active' : ''}" data-nf-uid="${escapeHtml(r.uid)}" onclick="event.stopPropagation(); window.__toggleBatchNotFound?.('${escapeHtml(r.uid)}');" title="${r.notFound ? '點擊編輯或取消找不到標記' : '標記此點找不到（可加備註）'}">
+            ${r.notFound ? '❓ 找不到(編輯)' : '❓ 找不到'}
+          </button>
+        </div>
+        <div style="display:flex;gap:4px;align-items:center;">
+          ${parcelInfo ? `
+            <button type="button" class="batch-item-act-btn is-cadastre" data-cadastre-uid="${escapeHtml(r.uid)}" onclick="event.stopPropagation(); window.__lookupBatchCadastre?.('${escapeHtml(r.uid)}');" title="以地籍圖套繪「${escapeHtml(parcelInfo.sectionName)} ${escapeHtml(parcelInfo.parcelNo)} 地號」">
+              🗺️ 查地號
+            </button>
+          ` : ""}
+          ${navUrl ? `
+            <a class="popup-navigation-link batch-item-act-btn is-nav" href="${navUrl}" target="_blank" rel="noopener" onclick="event.stopPropagation();" title="以 Google Maps 導航至此電表精確座標">
+              🗺️ 導航
+            </a>
+          ` : ""}
+          ${!state.isReadOnlyShare ? `
+            <button type="button" class="batch-item-act-btn is-del batch-remove-single-btn" data-remove-uid="${escapeHtml(r.uid)}" data-remove-idx="${idx}" onclick="event.stopPropagation(); window.__removeBatchMeter?.('${escapeHtml(r.uid)}', { confirm: true });" title="從清單與地圖中移除此電表">
+              🗑️
+            </button>
+          ` : ""}
+        </div>
+      </div>
+    `;
+  }
+
+  function buildBatchCardShellHtml(r, idx, { hydrate = false } = {}) {
+    if (!r.seqNo) r.seqNo = idx + 1;
+    if (!r.uid) r.uid = "bm_" + Date.now() + "_" + Math.random().toString(36).slice(2, 8) + "_" + r.seqNo;
+    const formattedCustNo = formatCustNo(r.custNo);
+    const photoCnt = Number(r._photoCount) || 0;
+    const isExpanded = _expandedBatchCardUids.has(r.uid);
+    const isEditingHold = Boolean(state.hideInspected !== false && r.inspected && r._keepVisibleWhileEditing);
+    const shouldHydrate = Boolean(hydrate || isExpanded || isEditingHold);
+    const highlightModeOn = state.filterDisplayMode === "highlight" && hasActiveConditionFilter();
+    const isFilterHighlight = highlightModeOn && !r.filteredOut;
+    const isFilterDim = highlightModeOn && Boolean(r.filteredOut);
+    const cls = [
+      "v2-batch-item",
+      r.inspected ? "is-inspected" : "",
+      r.notFound ? "is-not-found" : "",
+      isExpanded ? "is-expanded" : "",
+      isEditingHold ? "has-editing-hold" : "",
+      isFilterHighlight ? "is-filter-highlight" : "",
+      isFilterDim ? "is-filter-dim" : ""
+    ].filter(Boolean).join(" ");
+
+    return `
+      <div class="${cls}" data-meter-idx="${idx}" data-meter-uid="${escapeHtml(r.uid)}" data-card-hydrated="${shouldHydrate ? '1' : '0'}">
+        <div class="v2-batch-item-title">
+          <span class="v2-batch-item-title-text">
+            ${isFilterHighlight ? '<span class="v2-batch-badge-filter-match">✨ 符合</span>' : ''}${r.inspected ? '<span class="v2-batch-badge-inspected">✓ 已跑</span>' : ''}${r.notFound ? '<span class="v2-batch-badge-not-found">❓ 找不到</span>' : ''}#${r.seqNo} ${escapeHtml(r.addr || r.code || formattedCustNo)}
+          </span>
+          <div class="v2-batch-compact-actions">
+            <button type="button" class="batch-compact-act-btn is-photo ${photoCnt > 0 ? 'has-photos' : ''}" data-compact-photo-uid="${escapeHtml(r.uid)}" onclick="event.stopPropagation(); window.__triggerBatchPhoto?.('${escapeHtml(r.uid)}');" title="現場拍照">📷${photoCnt > 0 ? photoCnt : ''}</button>
+            <button type="button" class="batch-compact-act-btn is-expand" data-compact-expand-uid="${escapeHtml(r.uid)}" onclick="event.stopPropagation(); window.__toggleBatchCardExpand?.('${escapeHtml(r.uid)}');" title="展開此戶完整資料與已跑操作">▾</button>
+          </div>
+          ${shouldHydrate ? buildBatchCardBadgesHtml(r) : ""}
+        </div>
+        <div class="v2-batch-item-meta">
+          <span>電號: <strong>${escapeHtml(formattedCustNo || "--")}</strong></span> · 
+          <span>桿名: ${escapeHtml(r.pole || "--")}</span> · 
+          <span>圖號: <code style="font-family:monospace;font-weight:700;color:#0f766e;">${escapeHtml(r.code || "--")}</code></span>
+        </div>
+        ${shouldHydrate ? buildBatchCardExtraHtml(r, idx) : ""}
+      </div>
+    `;
+  }
+
+  function hydrateBatchCardDetails(card, r, idx) {
+    if (!card || !r || card.dataset.cardHydrated === "1") return;
+    const titleEl = card.querySelector(".v2-batch-item-title");
+    if (titleEl && !titleEl.querySelector(".v2-batch-item-badges")) {
+      titleEl.insertAdjacentHTML("beforeend", buildBatchCardBadgesHtml(r));
+    }
+    card.insertAdjacentHTML("beforeend", buildBatchCardExtraHtml(r, idx));
+    card.dataset.cardHydrated = "1";
+    const cachedPhotos = _batchPhotosByUidCache.get(r.uid);
+    if (cachedPhotos && cachedPhotos.length > 0) {
+      updateSlotUI(r.uid, cachedPhotos);
+    }
+  }
+
+  function hydrateAllMountedBatchCards() {
     if (!controls.list) return;
-    if (!state.records.length) {
+    const byUid = new Map();
+    (state.records || []).forEach((r, idx) => byUid.set(r.uid, { r, idx }));
+    controls.list.querySelectorAll('.v2-batch-item[data-card-hydrated="0"]').forEach(card => {
+      const entry = byUid.get(card.dataset.meterUid);
+      if (entry) hydrateBatchCardDetails(card, entry.r, entry.idx);
+    });
+  }
+
+  function disconnectBatchListObserver() {
+    if (_batchListObserver) {
+      _batchListObserver.disconnect();
+      _batchListObserver = null;
+    }
+  }
+
+  function updateBatchListLoadMoreFooter() {
+    if (!controls.list) return;
+    let footer = document.getElementById("batchListLoadMoreWrap");
+    const total = _batchListFilteredItems.length;
+    if (_batchListRenderedCount >= total || total === 0) {
+      disconnectBatchListObserver();
+      footer?.remove();
+      return;
+    }
+    const remaining = total - _batchListRenderedCount;
+    const nextBatch = Math.min(BATCH_LIST_PAGE_SIZE, remaining);
+    if (!footer) {
+      footer = document.createElement("div");
+      footer.id = "batchListLoadMoreWrap";
+      footer.className = "v2-batch-load-more-wrap";
+      controls.list.appendChild(footer);
+    } else {
+      controls.list.appendChild(footer);
+    }
+    footer.innerHTML = `<button id="batchListLoadMoreBtn" type="button" class="v2-batch-load-more-btn">⬇️ 載入後續 ${nextBatch} 筆（已顯示 ${_batchListRenderedCount} / ${total} 筆）</button>`;
+    setupBatchListLoadMoreObserver(footer);
+  }
+
+  function setupBatchListLoadMoreObserver(targetEl) {
+    disconnectBatchListObserver();
+    if (!targetEl || typeof IntersectionObserver === "undefined") return;
+    const rootEl = controls.panel?.querySelector(".v2-batch-inner") || null;
+    _batchListObserver = new IntersectionObserver((entries) => {
+      if (entries.some(e => e.isIntersecting) && _batchListRenderedCount < _batchListFilteredItems.length) {
+        appendNextBatchListChunk(BATCH_LIST_PAGE_SIZE);
+      }
+    }, { root: rootEl, rootMargin: "240px 0px" });
+    _batchListObserver.observe(targetEl);
+  }
+
+  function appendNextBatchListChunk(chunkSize = BATCH_LIST_PAGE_SIZE) {
+    if (!controls.list || _batchListRenderedCount >= _batchListFilteredItems.length) {
+      updateBatchListLoadMoreFooter();
+      return;
+    }
+    const start = _batchListRenderedCount;
+    const slice = _batchListFilteredItems.slice(start, start + chunkSize);
+    const defaultHydrate = state.listViewMode === "full";
+    const chunkHtml = slice.map(({ r, idx }) => buildBatchCardShellHtml(r, idx, { hydrate: defaultHydrate })).join("");
+    const footer = document.getElementById("batchListLoadMoreWrap");
+    if (footer) {
+      footer.insertAdjacentHTML("beforebegin", chunkHtml);
+    } else {
+      controls.list.insertAdjacentHTML("beforeend", chunkHtml);
+    }
+    _batchListRenderedCount += slice.length;
+    slice.forEach(({ r }) => {
+      const list = _batchPhotosByUidCache.get(r.uid);
+      if (list && list.length > 0) updateSlotUI(r.uid, list);
+    });
+    updateBatchListLoadMoreFooter();
+  }
+
+  function renderVisibleBatchListChunks() {
+    if (!controls.list) return;
+    disconnectBatchListObserver();
+    if (!state.records || !state.records.length) {
+      _batchListFilteredItems = [];
+      _batchListRenderedCount = 0;
       controls.list.innerHTML = `<div style="text-align:center;padding:24px 8px;color:#94a3b8;font-size:12px;">尚未標記任何電表，請在第一頁貼上並點擊開始標記。</div>`;
       syncQuickSearchFeedback(0);
       return;
     }
-
-    const html = state.records.map((r, idx) => {
-      const typeBadge = r.locType === "doorplate"
-        ? `<span style="background:#ecfdf5;color:#065f46;border:1px solid #a7f3d0;font-size:10px;padding:1px 5px;border-radius:4px;font-weight:700;">🏠 門牌</span>`
-        : `<span style="background:#eff6ff;color:#1e40af;border:1px solid #bfdbfe;font-size:10px;padding:1px 5px;border-radius:4px;font-weight:700;">⚡ 圖號</span>`;
-
-      const formattedCustNo = formatCustNo(r.custNo);
-      const customFields = getAllCustomFields(r);
-
-      const chips = [];
-      if (r.extra?.["型式"]) chips.push(`<span class="v2-batch-chip is-type">型式: ${escapeHtml(r.extra["型式"])}</span>`);
-      if (r.extra?.["契約"]) chips.push(`<span class="v2-batch-chip is-contract">契約: ${escapeHtml(r.extra["契約"])}</span>`);
-      if (r.extra?.["相別"]) chips.push(`<span class="v2-batch-chip is-phase">相別: ${escapeHtml(r.extra["相別"])}</span>`);
-      if (r.meterNo) chips.push(`<span class="v2-batch-chip">表號: ${escapeHtml(r.meterNo)}</span>`);
-      if (r.inspectTerm) chips.push(`<span class="v2-batch-chip">檢定: ${escapeHtml(r.inspectTerm)}</span>`);
-      // 若無上述台電常見規格但有其他自訂欄位，動態取前 2 項作為標籤
-      if (chips.length === 0 && customFields.length > 0) {
-        customFields.slice(0, 2).forEach(f => {
-          chips.push(`<span class="v2-batch-chip">${escapeHtml(f.key)}: ${escapeHtml(f.val)}</span>`);
-        });
-      }
-
-      const cardCollapseHtml = customFields.length > 0 ? `
-        <details class="v2-batch-card-details" onclick="event.stopPropagation()">
-          <summary class="v2-batch-card-summary">
-            <span>📋 完整資料 (${customFields.length} 欄位)</span>
-            <span class="v2-batch-card-arrow">▼</span>
-          </summary>
-          <div class="v2-batch-card-body">
-            ${customFields.map(f => `
-              <div class="v2-batch-card-row">
-                <span class="v2-batch-card-key">${escapeHtml(f.key)}:</span>
-                <span class="v2-batch-card-val">${escapeHtml(f.val)}</span>
-              </div>
-            `).join("")}
-          </div>
-        </details>
-      ` : "";
-
-      const sharedBadge = (r._clusterSize && r._clusterSize > 1)
-        ? `<span class="v2-batch-badge-shared" title="與其他 ${r._clusterSize - 1} 戶共用同一變壓器/桿位座標">⚡ 同變壓器 (${r._clusterSize}戶)</span>`
-        : "";
-
-      if (!r.seqNo) r.seqNo = idx + 1;
-      if (!r.uid) r.uid = "bm_" + Date.now() + "_" + Math.random().toString(36).slice(2, 8) + "_" + r.seqNo;
-
-      const isHidden = shouldHideRecordCard(r);
-      const navUrl = (Number.isFinite(r.lat) && Number.isFinite(r.lng)) ? googleNavUrl(r.lat, r.lng) : "";
-
-      const photoCnt = Number(r._photoCount) || 0;
-      return `
-        <div class="v2-batch-item ${r.inspected ? 'is-inspected' : ''}" data-meter-idx="${idx}" data-meter-uid="${r.uid}" ${isHidden ? 'style="display:none;"' : ""}>
-          <div class="v2-batch-item-title">
-            <span class="v2-batch-item-title-text">
-              ${r.inspected ? '<span class="v2-batch-badge-inspected">✓ 已跑</span>' : ''}#${r.seqNo} ${escapeHtml(r.addr || r.code || formattedCustNo)}
-            </span>
-            <div class="v2-batch-compact-actions">
-              <button type="button" class="batch-compact-act-btn is-photo ${photoCnt > 0 ? 'has-photos' : ''}" data-compact-photo-uid="${escapeHtml(r.uid)}" onclick="event.stopPropagation(); window.__triggerBatchPhoto?.('${escapeHtml(r.uid)}');" title="現場拍照">📷${photoCnt > 0 ? photoCnt : ''}</button>
-              <button type="button" class="batch-compact-act-btn is-expand" data-compact-expand-uid="${escapeHtml(r.uid)}" onclick="event.stopPropagation(); window.__toggleBatchCardExpand?.('${escapeHtml(r.uid)}');" title="展開此戶完整資料與已跑操作">▾</button>
-            </div>
-            <div class="v2-batch-item-badges">
-              ${sharedBadge}
-              ${typeBadge}
-              <button type="button" class="v2-batch-compact-collapse-btn" onclick="event.stopPropagation(); window.__toggleBatchCardExpand?.('${escapeHtml(r.uid)}');" title="收合回精簡列">▴</button>
-            </div>
-          </div>
-          <div class="v2-batch-item-meta">
-            <span>電號: <strong>${escapeHtml(formattedCustNo || "--")}</strong></span> · 
-            <span>桿名: ${escapeHtml(r.pole || "--")}</span> · 
-            <span>圖號: <code style="font-family:monospace;font-weight:700;color:#0f766e;">${escapeHtml(r.code || "--")}</code></span>
-          </div>
-          ${chips.length > 0 ? `<div class="v2-batch-chips-row">${chips.join("")}</div>` : ""}
-          ${cardCollapseHtml}
-          <!-- 多張現場拍照 -->
-          ${buildBatchPhotoActionsHtml(r)}
-          <div class="v2-batch-item-footer">
-            <button type="button" class="batch-item-act-btn is-inspect ${r.inspected ? 'is-done' : ''}" data-act-uid="${r.uid}" onclick="event.stopPropagation(); window.__toggleBatchInspected?.('${r.uid}');" title="${r.inspected ? '點擊取消已跑並恢復顯示' : '標記此點已巡檢並隱藏'}">
-              ${r.inspected ? '✓ 已跑 (點擊復原)' : '👁️ 標記已跑'}
-            </button>
-            <div style="display:flex;gap:4px;align-items:center;">
-              ${navUrl ? `
-                <a class="popup-navigation-link batch-item-act-btn is-nav" href="${navUrl}" target="_blank" rel="noopener" onclick="event.stopPropagation();" title="以 Google Maps 導航至此電表精確座標">
-                  🗺️ 導航
-                </a>
-              ` : ""}
-              ${!state.isReadOnlyShare ? `
-                <button type="button" class="batch-item-act-btn is-del batch-remove-single-btn" data-remove-uid="${r.uid}" data-remove-idx="${idx}" onclick="event.stopPropagation(); window.__removeBatchMeter?.('${r.uid}');" title="從清單與地圖中移除此電表">
-                  🗑️
-                </button>
-              ` : ''}
-            </div>
-          </div>
-        </div>
-      `;
-    }).join("");
-
-    controls.list.innerHTML = html;
-    applyListViewMode(state.listViewMode, { persist: false });
-    syncQuickSearchFeedback(state.records.filter(r => !shouldHideRecordCard(r)).length);
-    refreshAllBatchPhotoSlots();
-
-    // 綁定卡片點擊聚焦
-    controls.list.querySelectorAll(".v2-batch-item").forEach(el => {
-      el.addEventListener("click", () => {
-        const uid = el.dataset.meterUid;
-        releaseEditingHold(uid);
-        clearTempInspectPeeks(uid);
-        const r = state.records.find(item => item.uid === uid) || state.records[parseInt(el.dataset.meterIdx, 10)];
-        const map = getMap();
-        if (map && r && Number.isFinite(r.lat) && Number.isFinite(r.lng)) {
-          if (!state.showLabels) {
-            toggleBatchLabels(true); // 使用者點選特定項目查看時，自動還原顯示標籤與標記
-          }
-          r._tempInspectPeek = true;
-          if (r.marker && !state.layerGroup.hasLayer(r.marker)) {
-            state.layerGroup.addLayer(r.marker);
-            if (state.showLabels && r.marker.getTooltip()) {
-              r.marker.openTooltip();
-            }
-          }
-          const flySeq = ++_pendingFlyPopupSeq;
-          map.flyTo([r.lat, r.lng], Math.max(map.getZoom(), 17), { duration: 0.8 });
-          if (r.marker) {
-            setTimeout(() => {
-              if (flySeq !== _pendingFlyPopupSeq) return;
-              if (!state.layerGroup.hasLayer(r.marker)) {
-                state.layerGroup.addLayer(r.marker);
-                if (state.showLabels && r.marker.getTooltip()) {
-                  r.marker.openTooltip();
-                }
-              }
-              r.marker.openPopup();
-              // 若為同變壓器多電表，自動將彈窗內對應電表捲入視野並短暫高亮
-              setTimeout(() => {
-                const targetEl = document.querySelector(`.batch-popup-meter-item[data-popup-meter-uid="${r.uid}"]`)
-                  || document.querySelector(`.batch-popup-meter-item[data-popup-meter-idx="${el.dataset.meterIdx}"]`);
-                if (targetEl) {
-                  targetEl.scrollIntoView({ behavior: "smooth", block: "nearest" });
-                  targetEl.style.boxShadow = "0 0 0 2px #0f766e";
-                  setTimeout(() => { targetEl.style.boxShadow = ""; }, 1800);
-                }
-              }, 120);
-            }, 400);
-          }
-        }
-      });
+    _batchListFilteredItems = [];
+    state.records.forEach((r, idx) => {
+      if (!shouldHideRecordCard(r)) _batchListFilteredItems.push({ r, idx });
     });
+    _batchListRenderedCount = 0;
+    controls.list.innerHTML = "";
+    appendNextBatchListChunk(BATCH_LIST_PAGE_SIZE);
+    syncQuickSearchFeedback(_batchListFilteredItems.length);
+  }
+
+  function renderBatchList() {
+    if (!controls.list) return;
+    renderVisibleBatchListChunks();
+    applyListViewMode(state.listViewMode, { persist: false });
+    refreshAllBatchPhotoSlots();
   }
 
   // 匯出帶座標與導航連結的 Excel
@@ -3642,7 +5517,10 @@
   function setRecordInspectedState(record, isInspected) {
     if (!record) return;
     record.inspected = Boolean(isInspected);
-    if (!record.inspected) {
+    if (record.inspected) {
+      record.notFound = false;
+      record.notFoundNote = "";
+    } else {
       record._keepVisibleWhileEditing = false;
     }
     record.inspectDate = record.inspected ? (record.inspectDate || new Date().toLocaleString("zh-TW")) : "";
@@ -3659,7 +5537,92 @@
     updateCardInspectedUI(record);
     updateMarkerInspectedUI(record);
     updatePopupInspectedUI(record);
+    updateRecordMarkerLabel(record);
     updateSummaryBadges();
+    updatePhotoFilterUI();
+  }
+
+  function setRecordNotFoundState(record, isNotFound, note = "") {
+    if (!record) return;
+    record.notFound = Boolean(isNotFound);
+    record.notFoundNote = record.notFound ? String(note || "").trim().slice(0, 60) : "";
+    if (record.notFound) {
+      record.inspected = false;
+      record._keepVisibleWhileEditing = false;
+      record.inspectDate = "";
+    }
+
+    if (state.isReadOnlyShare) {
+      saveGuestInspectedState();
+    } else {
+      try {
+        localStorage.setItem("tp_batch_meter_bookmarks_v1", JSON.stringify(getCleanRecords()));
+      } catch (e) {}
+    }
+
+    updateCardInspectedUI(record);
+    updateMarkerInspectedUI(record);
+    updatePopupInspectedUI(record);
+    updateRecordMarkerLabel(record);
+    updateSummaryBadges();
+    updatePhotoFilterUI();
+  }
+
+  function promptToggleRecordNotFound(uid) {
+    const record = state.records.find(r => r.uid === uid);
+    if (!record) return;
+    const curNote = record.notFound ? String(record.notFoundNote || "").trim() : "";
+    const targetDesc = `#${record.seqNo} ${record.addr || record.code || formatCustNo(record.custNo)}`;
+
+    if (window.GlobalModal && window.GlobalModal.show) {
+      const wasNotFound = Boolean(record.notFound);
+      const modalOpts = {
+        title: wasNotFound ? "❓ 編輯「找不到」備註" : "❓ 標記為「找不到」",
+        content: `
+          <div style="font-size:13px;line-height:1.5;color:#334155;">
+            <div style="margin-bottom:8px;color:#475569;font-weight:700;">${escapeHtml(targetDesc)}</div>
+            <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:6px;">
+              <button type="button" id="bmNfPresetMeterReader" class="bm-nf-preset-chip${curNote === "待問抄表員" ? " is-selected" : ""}" onclick="event.preventDefault(); const inp=document.getElementById('bmNotFoundNoteInput'); if(!inp)return; const same=inp.value.trim()==='待問抄表員'; inp.value=same?'':'待問抄表員'; this.classList.toggle('is-selected', !same); inp.focus();">📋 待問抄表員</button>
+            </div>
+            <input id="bmNotFoundNoteInput" type="text" maxlength="60" placeholder="自訂文字（可留空，或點上方「待問抄表員」）" value="${escapeHtml(curNote)}" oninput="const c=document.getElementById('bmNfPresetMeterReader'); if(c) c.classList.toggle('is-selected', this.value.trim()==='待問抄表員');"
+              style="width:100%;margin-top:4px;padding:8px 10px;border:1px solid #cbd5e1;border-radius:6px;font-size:13px;box-sizing:border-box;" />
+            <div style="margin-top:6px;font-size:11px;color:#64748b;">※ 標記「找不到」時會留在畫面上提醒（不會跟已跑一起隱藏）。</div>
+          </div>
+        `,
+        type: "confirm",
+        confirmText: wasNotFound ? "💾 儲存備註" : "❓ 確認標記找不到",
+        cancelText: "取消",
+        onConfirm: () => {
+          const noteVal = (document.getElementById("bmNotFoundNoteInput")?.value || "").trim().slice(0, 60);
+          setRecordNotFoundState(record, true, noteVal);
+          showToast(`❓ 已標記 #${record.seqNo} 找不到${noteVal ? `（${noteVal}）` : ""}`);
+        },
+        onCancel: () => {}
+      };
+      if (wasNotFound) {
+        modalOpts.discardText = "↩ 取消找不到標記";
+        modalOpts.onDiscard = () => {
+          setRecordNotFoundState(record, false, "");
+          showToast(`✓ 已取消 #${record.seqNo} 找不到標記`);
+        };
+      }
+      window.GlobalModal.show(modalOpts);
+      return;
+    }
+
+    const ans = window.prompt(
+      `${targetDesc}\n輸入找不到備註（可直接輸入「待問抄表員」或自訂文字；留空清除）：`,
+      curNote || "待問抄表員"
+    );
+    if (ans === null) return;
+    const trimmed = ans.trim();
+    if (!trimmed && record.notFound) {
+      setRecordNotFoundState(record, false, "");
+      showToast(`✓ 已取消 #${record.seqNo} 找不到標記`);
+    } else {
+      setRecordNotFoundState(record, true, trimmed);
+      showToast(`❓ 已標記 #${record.seqNo} 找不到${trimmed ? `（${trimmed}）` : ""}`);
+    }
   }
 
   const _batchThumbUrlsByUid = new Map();
@@ -3759,24 +5722,27 @@
     if (!window.BatchPhotoDB) return;
     try {
       const photos = await window.BatchPhotoDB.getPhotoListForUid(uid);
+      _batchPhotosByUidCache.set(uid, photos);
       updateSlotUI(uid, photos);
 
-      // 智慧連動判定：根據剩餘相片數自動判定是否已跑 (有照片皆為已跑，0張自動恢復為未跑)
+      // 智慧連動判定：僅於「有拍照」自動標記已跑，或「原本有照片 (>0張) → 刪光變 0 張」時才回復未跑；手動標記的已跑（原本即 0 張）絕不誤洗！
       const photoCount = photos.length;
       const todayKey = getTodayLocalDateKey();
       const rec = state.records.find(r => r.uid === uid);
       if (rec) {
+        const prevPhotoCount = Number(rec._photoCount) || 0;
         rec._photoCount = photoCount;
         rec._hasTodayPhoto = photos.some(p => getBatchPhotoDateKey(p) === todayKey);
         rec._photoBytes = photos.reduce((s, p) => s + (Number(p?.size || p?.blob?.size) || 0), 0);
         updateRecordMarkerLabel(rec);
         if (photoCount > 0 && !rec.inspected) {
           setRecordInspectedState(rec, true);
-        } else if (photoCount === 0 && rec.inspected) {
+        } else if (prevPhotoCount > 0 && photoCount === 0 && rec.inspected) {
           setRecordInspectedState(rec, false);
         } else {
           updateCardInspectedUI(rec);
           updateMarkerInspectedUI(rec);
+          updatePopupInspectedUI(rec);
         }
       }
       updatePhotoFilterUI();
@@ -3797,17 +5763,17 @@
   function updateRecordMarkerLabel(record) {
     if (!record || !record.marker) return;
     try {
-      const badgeClass = record.locType === "doorplate" ? "is-doorplate" : (record.locType === "fallback" ? "is-fallback" : "is-grid");
-      const photoBadgeHtml = record._photoCount > 0 ? `<span class="batch-label-photo-badge" title="已拍攝 ${record._photoCount} 張相片">📷${record._photoCount > 1 ? record._photoCount : ""}</span>` : "";
-      const formattedCustNo = formatCustNo(record.custNo);
-      const labelHtml = `
-        <div class="batch-map-label ${badgeClass}">
-          <span class="batch-label-index">#${record.seqNo}</span>${photoBadgeHtml}
-          <span class="batch-label-text">${escapeHtml(record.addr || record.code || formattedCustNo)}</span>
-          ${record.pole ? `<span class="batch-label-pole">(${escapeHtml(record.pole)})</span>` : ""}
-        </div>
-      `;
-      record.marker.setTooltipContent(labelHtml);
+      const group = record.marker._batchClusterGroup || [{ r: record }];
+      const dominantDistrict = typeof state._dominantDistrict === "string"
+        ? state._dominantDistrict
+        : getBatchDominantDistrict(state.records);
+      const labelHtml = buildBatchMarkerLabelHtml(group, dominantDistrict);
+      record.marker._batchLabelHtml = labelHtml;
+      if (record.marker.getTooltip()) {
+        record.marker.setTooltipContent(labelHtml);
+        const isClusterAllDone = group.every(item => item.r.inspected);
+        applyBatchMarkerDoneClass(record.marker, isClusterAllDone, true);
+      }
     } catch (e) {}
   }
 
@@ -3891,12 +5857,21 @@
       state.orphanPhotoCount = state.isReadOnlyShare ? 0 : orphanCount;
       state.orphanPhotoBytes = state.isReadOnlyShare ? 0 : orphanBytes;
 
+      const mountedUids = new Set();
+      controls.list?.querySelectorAll(".v2-batch-item[data-meter-uid]").forEach(el => {
+        if (el.dataset.meterUid) mountedUids.add(el.dataset.meterUid);
+      });
+      document.querySelectorAll(".batch-popup-card [data-photo-uid]").forEach(el => {
+        if (el.dataset.photoUid) mountedUids.add(el.dataset.photoUid);
+      });
+      _batchPhotosByUidCache = new Map();
       state.records.forEach(r => {
         const list = window.BatchPhotoDB.sortPhotos(photosByUid.get(r.uid) || []);
+        _batchPhotosByUidCache.set(r.uid, list);
         r._photoCount = list.length;
         r._hasTodayPhoto = list.some(p => getBatchPhotoDateKey(p) === todayKey);
         r._photoBytes = list.reduce((s, p) => s + (Number(p?.size || p?.blob?.size) || 0), 0);
-        updateSlotUI(r.uid, list);
+        if (mountedUids.has(r.uid)) updateSlotUI(r.uid, list);
       });
       updatePhotoFilterUI();
       applyBatchCardVisibility();
@@ -5186,6 +7161,23 @@
 
     const csvContent = "\uFEFF" + photoCsvRows.map(row => row.map(cell => `"${String(cell).replace(/"/g, '""')}"`).join(",")).join("\n");
     zip.file("現場相片明細清單.csv", csvContent, { compression: "DEFLATE", compressionOptions: { level: 6 } });
+
+    const notFoundRecs = (state.records || []).filter(r => r.notFound);
+    if (notFoundRecs.length > 0) {
+      const nfRows = [
+        ["編號", "電號", "用電地址", "土木設備", "圖號座標", "找不到備註"],
+        ...notFoundRecs.map(r => [
+          r.seqNo || "",
+          formatCustNo(r.custNo) || "",
+          r.addr || "",
+          r.pole || "",
+          r.code || "",
+          r.notFoundNote || ""
+        ])
+      ];
+      const nfCsv = "\uFEFF" + nfRows.map(row => row.map(cell => `"${String(cell).replace(/"/g, '""')}"`).join(",")).join("\n");
+      zip.file("找不到清單.csv", nfCsv, { compression: "DEFLATE", compressionOptions: { level: 6 } });
+    }
 
     const zipBlob = await zip.generateAsync(
       { type: "blob", compression: "DEFLATE", compressionOptions: { level: 6 } },
@@ -7676,7 +9668,7 @@
       const extraKeyList = Array.from(allExtraKeys);
 
       const headerRow = [
-        "編號", "電號", "用電地址", "土木設備(桿名)", "圖號座標", "電表表號", "檢定期限", "定位型態", "巡檢狀態",
+        "編號", "電號", "用電地址", "土木設備(桿名)", "圖號座標", "電表表號", "檢定期限", "定位型態", "巡檢狀態", "找不到備註",
         ...extraKeyList,
         "緯度(Lat)", "經度(Lng)", "Google導航網址"
       ];
@@ -7692,7 +9684,8 @@
           r.meterNo || "",
           r.inspectTerm || "",
           r.locLabel || "",
-          r.inspected ? "已巡檢(已跑)" : "待巡檢"
+          r.notFound ? "找不到" : (r.inspected ? "已巡檢(已跑)" : "待巡檢"),
+          r.notFound ? (r.notFoundNote || "") : ""
         ];
         extraKeyList.forEach(k => {
           row.push(r.extra?.[k] || "");
@@ -7726,6 +9719,8 @@
         r.uid = "bm_" + Date.now() + "_" + Math.random().toString(36).slice(2, 8) + "_" + r.seqNo;
       }
       r.inspected = Boolean(r.inspected);
+      r.notFound = r.inspected ? false : Boolean(r.notFound);
+      r.notFoundNote = r.notFound ? String(r.notFoundNote || "").trim().slice(0, 60) : "";
       if (!r.addr && (r.address || r.fullAddress || r.rawAddress || r.name || r.title)) {
         r.addr = r.address || r.fullAddress || r.rawAddress || r.name || r.title;
       }
@@ -7765,6 +9760,8 @@
       seqNo: r.seqNo,
       uid: r.uid,
       inspected: Boolean(r.inspected),
+      notFound: r.inspected ? false : Boolean(r.notFound),
+      notFoundNote: (r.notFound && !r.inspected) ? String(r.notFoundNote || "").trim().slice(0, 60) : "",
       custNo: r.custNo || "",
       addr: r.addr || "",
       pole: r.pole || "",
@@ -7996,8 +9993,11 @@
         const merged = state.records.map(r => {
           const k = getKey(r);
           const match = incomingMap.get(k);
-          if (match && match.inspected !== undefined) {
-            return { ...r, inspected: Boolean(match.inspected) };
+          if (match && (match.inspected !== undefined || match.notFound !== undefined)) {
+            const nextInsp = match.inspected !== undefined ? Boolean(match.inspected) : Boolean(r.inspected);
+            const nextNf = nextInsp ? false : (match.notFound !== undefined ? Boolean(match.notFound) : Boolean(r.notFound));
+            const nextNote = nextNf ? String(match.notFoundNote !== undefined ? match.notFoundNote : (r.notFoundNote || "")).trim().slice(0, 60) : "";
+            return { ...r, inspected: nextInsp, notFound: nextNf, notFoundNote: nextNote };
           }
           return r;
         });
@@ -8019,7 +10019,9 @@
 
       state.records = finalRecords;
       state.activeFilters = {};
+      state.patrolStatusFilter = "all";
       state.photoStatusFilter = "all";
+      updatePatrolFilterUI();
       clearQuickSearchInput(false);
       localStorage.setItem("tp_batch_meter_bookmarks_v1", JSON.stringify(state.records));
       hideBackgroundPoleLabels();
@@ -8146,10 +10148,18 @@
       return;
     }
     if (!state.records.length) return;
+    exitBatchDispatchSelectMode({ clearSelection: true });
     if (state.layerGroup) state.layerGroup.clearLayers();
     state.records = [];
+    _expandedBatchCardUids.clear();
+    _batchPhotosByUidCache.clear();
+    _batchListFilteredItems = [];
+    _batchListRenderedCount = 0;
+    disconnectBatchListObserver();
     state.activeFilters = {};
+    state.patrolStatusFilter = "all";
     state.photoStatusFilter = "all";
+    updatePatrolFilterUI();
     clearQuickSearchInput(false);
     updateFilterStatusUI(0);
     updatePhotoFilterUI();
@@ -8164,6 +10174,7 @@
     }
     renderBatchList();
     updateSummaryBadges(0, 0, 0);
+    updateBatchLabelFabVisibility();
     showToast("🗑️ 已清空批次電表標記、清單與現場相片");
   }
 
@@ -8180,6 +10191,111 @@
 
     controls.toggle?.addEventListener("click", () => setPanelOpen(!controls.panel?.classList.contains("is-open")));
     controls.close?.addEventListener("click", () => setPanelOpen(false));
+
+    // 方案 A：批次頂部工具總抽屜滑出頂端視野自動收折（含高度差防跳動補償＋進度條保護）
+    (function initBatchToolsFoldAutoCollapse() {
+      const fold = document.getElementById("batchToolsMasterFold");
+      const advFold = document.getElementById("batchAdvancedFold");
+      const scrollEl = controls.panel?.querySelector(".v2-batch-inner") || null;
+      const listPane = controls.panel?.querySelector('.v2-tab-pane[data-pane="list"]') || null;
+      if (!fold || !scrollEl) return;
+      const isBatchToolsBusy = () => {
+        const expP = document.getElementById("batchExportProgress");
+        const drvP = document.getElementById("batchDriveProgress");
+        return Boolean((expP && !expP.hidden) || (drvP && !drvP.hidden));
+      };
+      let lastScrollTop = scrollEl.scrollTop;
+      const collapseBatchTools = ({ compensate = false } = {}) => {
+        if (!fold.open || isBatchToolsBusy()) return false;
+        const anchorEl = compensate ? fold.nextElementSibling : null;
+        const anchorBeforeTop = anchorEl ? anchorEl.getBoundingClientRect().top : null;
+        fold.open = false;
+        if (advFold) advFold.open = false;
+        if (anchorEl && anchorBeforeTop !== null) {
+          const anchorShift = anchorEl.getBoundingClientRect().top - anchorBeforeTop;
+          if (Math.abs(anchorShift) > 0.5) {
+            scrollEl.scrollTop = Math.max(0, scrollEl.scrollTop + anchorShift);
+          }
+          lastScrollTop = scrollEl.scrollTop;
+        }
+        return true;
+      };
+      let foldRaf = 0;
+      scrollEl.addEventListener("scroll", () => {
+        if (foldRaf) return;
+        foldRaf = window.requestAnimationFrame(() => {
+          foldRaf = 0;
+          const curTop = scrollEl.scrollTop;
+          const scrollingDown = curTop > lastScrollTop;
+          lastScrollTop = curTop;
+          if (!scrollingDown || !fold.open || isBatchToolsBusy()) return;
+          if (listPane && listPane.hidden) return;
+          const foldRect = fold.getBoundingClientRect();
+          const wrapRect = scrollEl.getBoundingClientRect();
+          if (wrapRect.height > 0 && foldRect.bottom <= wrapRect.top + 8) {
+            collapseBatchTools({ compensate: true });
+          }
+        });
+      }, { passive: true });
+      const collapseOnLowerInteract = () => {
+        collapseBatchTools({ compensate: scrollEl.scrollTop > 0 });
+      };
+      document.getElementById("batchQuickSearchInput")?.addEventListener("focus", collapseOnLowerInteract);
+      document.getElementById("batchPhotoFilterRow")?.addEventListener("click", collapseOnLowerInteract);
+      document.getElementById("batchPatrolBar")?.addEventListener("click", collapseOnLowerInteract);
+      document.getElementById("batchMeterList")?.addEventListener("click", collapseOnLowerInteract);
+    })();
+
+    // 清單區單一事件委派（涵蓋載入更多與點擊卡片聚焦地圖，避免上千筆重複綁定）
+    controls.list?.addEventListener("click", (e) => {
+      const moreBtn = e.target.closest("#batchListLoadMoreBtn");
+      if (moreBtn) {
+        e.preventDefault();
+        e.stopPropagation();
+        appendNextBatchListChunk(BATCH_LIST_PAGE_SIZE);
+        return;
+      }
+      if (e.target.closest("button, a, summary, details, input, .batch-photo-thumb-wrap")) return;
+      const el = e.target.closest(".v2-batch-item");
+      if (!el) return;
+      const uid = el.dataset.meterUid;
+      releaseEditingHold(uid);
+      clearTempInspectPeeks(uid);
+      const r = state.records.find(item => item.uid === uid) || state.records[parseInt(el.dataset.meterIdx, 10)];
+      const map = getMap();
+      if (map && r && Number.isFinite(r.lat) && Number.isFinite(r.lng)) {
+        if (!state.showLabels) {
+          toggleBatchLabels(true); // 使用者點選特定項目查看時，自動還原顯示標籤與標記
+        }
+        r._tempInspectPeek = true;
+        if (r.marker && !state.layerGroup.hasLayer(r.marker)) {
+          state.layerGroup.addLayer(r.marker);
+          syncBatchMarkerTooltip(r.marker);
+        }
+        const flySeq = ++_pendingFlyPopupSeq;
+        map.flyTo([r.lat, r.lng], Math.max(map.getZoom(), 17), { duration: 0.8 });
+        if (r.marker) {
+          setTimeout(() => {
+            if (flySeq !== _pendingFlyPopupSeq) return;
+            if (!state.layerGroup.hasLayer(r.marker)) {
+              state.layerGroup.addLayer(r.marker);
+              syncBatchMarkerTooltip(r.marker);
+            }
+            r.marker.openPopup();
+            // 若為同變壓器多電表，自動將彈窗內對應電表捲入視野並短暫高亮
+            setTimeout(() => {
+              const targetEl = document.querySelector(`.batch-popup-meter-item[data-popup-meter-uid="${r.uid}"]`)
+                || document.querySelector(`.batch-popup-meter-item[data-popup-meter-idx="${el.dataset.meterIdx}"]`);
+              if (targetEl) {
+                targetEl.scrollIntoView({ behavior: "smooth", block: "nearest" });
+                targetEl.style.boxShadow = "0 0 0 2px #0f766e";
+                setTimeout(() => { targetEl.style.boxShadow = ""; }, 1800);
+              }
+            }, 120);
+          }, 400);
+        }
+      }
+    });
 
     controls.tabs?.forEach(btn => {
       btn.addEventListener("click", () => switchTab(btn.dataset.tab));
@@ -8231,24 +10347,34 @@
       }
     });
 
-    controls.fitBoundsBtn?.addEventListener("click", () => {
+    function fitBatchAllMarkers() {
       const map = getMap();
       if (map && state.records.length > 0) {
         let switchedToShowAll = false;
+        let resetFilters = false;
         if (state.hideInspected !== false) {
           state.hideInspected = false;
           switchedToShowAll = true;
           updatePatrolToggleUI();
+        }
+        if (state.patrolStatusFilter !== "all" || state.photoStatusFilter !== "all") {
+          state.patrolStatusFilter = "all";
+          state.photoStatusFilter = "all";
+          resetFilters = true;
+          updatePatrolFilterUI();
+          updatePhotoFilterUI();
+        }
+        if (switchedToShowAll || resetFilters) {
           state.records.forEach(r => {
             r._keepVisibleWhileEditing = false;
             r._tempInspectPeek = false;
-            updateCardInspectedUI(r);
           });
+          applyBatchCardVisibility();
           updateSummaryBadges();
         }
         if (!state.showLabels) {
           toggleBatchLabels(true); // 點擊全體視野時自動還原批次標記
-        } else if (switchedToShowAll) {
+        } else if (switchedToShowAll || resetFilters) {
           updateBatchViewportCulling();
         }
         hideBackgroundPoleLabels(); // 總覽整批點位時一併隱藏底圖設備標籤，保持地圖清爽
@@ -8260,6 +10386,35 @@
           showToast("🔍 全體視野：已自動切換為「全部顯示」（已跑＋待跑一併檢視）");
         }
       }
+    }
+
+    window.__markerLayerAdapters = window.__markerLayerAdapters || {};
+    window.__markerLayerAdapters.batch = {
+      key: "batch",
+      label: "批次清單",
+      icon: "📋",
+      hasData: () => Boolean(state.records && state.records.length > 0),
+      count: () => (state.records || []).length,
+      visibleCount: () => state.labelMode === "hidden" ? 0 : (state.records || []).length,
+      isVisible: () => Boolean(state.records && state.records.length > 0) && state.labelMode !== "hidden",
+      getMode: () => state.labelMode,
+      setMode: (mode) => setBatchLabelMode(mode),
+      cycleMode: () => cycleBatchLabelMode(),
+      setVisible: (v) => setBatchLabelMode(v ? (_lastVisibleBatchLabelMode || "auto") : "hidden"),
+      isReadOnlyShare: () => Boolean(state.isReadOnlyShare),
+      getBounds: () => getBatchRecordsBounds(),
+      hideBackgroundLabels: () => hideBackgroundPoleLabels(),
+      fitOnly: () => fitBatchAllMarkers(),
+    };
+
+    controls.fitBoundsBtn?.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (window.__mapMarkersHub?.onFitAllClick) {
+        window.__mapMarkersHub.onFitAllClick();
+        return;
+      }
+      fitBatchAllMarkers();
     });
 
     controls.exportBtn?.addEventListener("click", exportToExcel);
@@ -8277,10 +10432,29 @@
     controls.filterApplyBtn?.addEventListener("click", applyDrawerFilters);
     controls.filterResetAllBtn?.addEventListener("click", resetAllFilters);
     controls.filterResetQuickBtn?.addEventListener("click", resetAllFilters);
+    controls.filterModeQuickBtn?.addEventListener("click", () => {
+      state.filterDisplayMode = state.filterDisplayMode === "highlight" ? "hide" : "highlight";
+      applyFilters();
+      showToast(
+        state.filterDisplayMode === "highlight"
+          ? "✨ 已切換為「高亮顯示全部」：符合條件標金高亮，其餘鄰近點保留顯示"
+          : "🙈 已切換為「只看符合」：隱藏不符合條件的點位"
+      );
+    });
 
     // 標籤控制
     controls.toggleBgLabelsBtn?.addEventListener("click", toggleBackgroundPoleLabels);
-    controls.toggleLabelsBtn?.addEventListener("click", () => toggleBatchLabels());
+    controls.toggleLabelsBtn?.addEventListener("click", () => cycleBatchLabelMode());
+    document.getElementById("batchLabelModeFab")?.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (window.__mapMarkersHub?.onMarkerFabClick) {
+        window.__mapMarkersHub.onMarkerFabClick();
+        return;
+      }
+      cycleBatchLabelMode();
+    });
+    updateBatchLabelModeUI();
 
     // 本機檔案備份與還原 (公司內網 / 手機互傳)
     controls.downloadJsonBtn?.addEventListener("click", () => downloadBatchJson());
@@ -8291,12 +10465,45 @@
       e.target.value = "";
     });
 
+    // 手動清除本機門牌定位快取（不影響照片與清單）
+    const clearDpCacheBtn = document.getElementById("batchClearDoorplateCacheBtn");
+    clearDpCacheBtn?.addEventListener("click", async () => {
+      const prevCount = await DoorplateGeoCache.count();
+      doorplateCache.clear();
+      doorplateInFlight.clear();
+      await DoorplateGeoCache.clear();
+      showToast(prevCount > 0
+        ? `🧹 已清除 ${prevCount} 筆本機門牌定位快取，下次解析將重新查詢`
+        : "🧹 本機門牌定位快取目前為空");
+    });
+
+    // 巡檢進度快速篩選（待跑 / 已跑，可與下方「未拍 / 已拍 / 今日」疊加）
+    controls.patrolFilterGroup?.addEventListener("click", (e) => {
+      const btn = e.target.closest?.(".v2-batch-patrol-pill[data-patrol-filter]");
+      if (!btn) return;
+      const target = btn.dataset.patrolFilter || "all";
+      const nextFilter = state.patrolStatusFilter === target ? "all" : target;
+      state.patrolStatusFilter = nextFilter;
+      if (nextFilter === "done" && state.photoStatusFilter === "not_found") {
+        state.photoStatusFilter = "all";
+      }
+      clearTempInspectPeeks();
+      updatePatrolFilterUI();
+      updatePhotoFilterUI();
+      applyBatchCardVisibility();
+      updateBatchViewportCulling();
+    });
+
     // 拍照狀態快速篩選膠囊
     controls.photoFilterRow?.addEventListener("click", (e) => {
       const btn = e.target.closest?.(".batch-photo-filter-pill");
       if (!btn) return;
       const nextFilter = btn.dataset.photoFilter || "all";
       state.photoStatusFilter = nextFilter;
+      if (nextFilter === "not_found" && state.patrolStatusFilter === "done") {
+        state.patrolStatusFilter = "all";
+        updatePatrolFilterUI();
+      }
       clearTempInspectPeeks();
       updatePhotoFilterUI();
       applyBatchCardVisibility();
@@ -8477,14 +10684,100 @@
     });
   }
 
-  // 標記已跑切換 (依永久 uid 鎖定)
-  window.__toggleBatchInspected = function(uid) { toggleRecordInspected(uid); };
-  window.__removeBatchMeter = function(uid) { removeRecordByUid(uid); };
+  // 標記已跑 / 找不到切換 (依永久 uid 鎖定)
+  function confirmToggleBatchInspected(uid) {
+    const record = state.records.find(r => r.uid === uid);
+    if (!record) return;
+    const custText = escapeHtml(formatCustNo(record.custNo) || "--");
+    const addrText = escapeHtml(record.addr || "--");
+    const willMarkDone = !record.inspected;
+    const willAutoHide = willMarkDone && state.hideInspected !== false && state.patrolStatusFilter !== "done";
+    const infoHtml = `<div style="font-size:13px;line-height:1.6;color:#1e293b;">
+      <div><strong>#${record.seqNo}</strong> 電號 <strong>${custText}</strong></div>
+      <div style="color:#475569;margin-top:2px;">📍 ${addrText}</div>
+      ${willMarkDone
+        ? `<div style="margin-top:8px;font-size:12px;color:#0f766e;">${willAutoHide ? "確定標記為「已跑」？標記後將自動從地圖隱藏，可於清單「已跑」頁籤找回復原。" : "確定將此電表標記為「已跑」？"}</div>`
+        : `<div style="margin-top:8px;font-size:12px;color:#475569;">確定取消「已跑」並復原為「待巡檢」？</div>`}
+    </div>`;
+
+    if (window.GlobalModal && window.GlobalModal.show) {
+      window.GlobalModal.show({
+        title: willMarkDone ? "確認標記已跑" : "確認復原待跑",
+        content: infoHtml,
+        type: "confirm",
+        confirmText: willMarkDone ? "✓ 確定標記已跑" : "👁️ 確定復原",
+        cancelText: "取消",
+        onConfirm: () => toggleRecordInspected(uid)
+      });
+    } else {
+      const msg = willMarkDone
+        ? `確定標記 #${record.seqNo}（${formatCustNo(record.custNo) || "--"}）為已跑？`
+        : `確定復原 #${record.seqNo}（${formatCustNo(record.custNo) || "--"}）為待巡檢？`;
+      if (window.confirm(msg)) toggleRecordInspected(uid);
+    }
+  }
+
+  function confirmRemoveBatchMeter(uid) {
+    if (state.isReadOnlyShare) {
+      showToast("此地圖為唯讀巡查模式，無法移除點位！", "dup");
+      return;
+    }
+    const record = state.records.find(r => r.uid === uid);
+    if (!record) return;
+    const custText = escapeHtml(formatCustNo(record.custNo) || "--");
+    const addrText = escapeHtml(record.addr || "--");
+    const photoCount = Number(record._photoCount) || 0;
+    const photoNote = photoCount > 0
+      ? `並一併刪除已拍攝的 <strong>${photoCount} 張現場照片</strong>`
+      : "若有拍攝現場照片亦會一併清除";
+    const infoHtml = `<div style="font-size:13px;line-height:1.6;color:#1e293b;">
+      <div><strong>#${record.seqNo}</strong> 電號 <strong>${custText}</strong></div>
+      <div style="color:#475569;margin-top:2px;">📍 ${addrText}</div>
+      <div style="margin-top:8px;background:#fef2f2;border:1px solid #fecaca;border-radius:6px;padding:8px 10px;color:#991b1b;font-size:12px;">
+        將從批次清單與地圖永久移除，${photoNote}，移除後無法復原。
+      </div>
+    </div>`;
+
+    if (window.GlobalModal && window.GlobalModal.show) {
+      window.GlobalModal.show({
+        title: "⚠️ 確認移除此電表",
+        content: infoHtml,
+        type: "confirm",
+        confirmText: "🗑️ 確定移除",
+        cancelText: "取消",
+        onConfirm: () => removeRecordByUid(uid)
+      });
+    } else {
+      const msg = `確定永久移除 #${record.seqNo}（${formatCustNo(record.custNo) || "--"}）與相關現場照片？移除後無法復原。`;
+      if (window.confirm(msg)) removeRecordByUid(uid);
+    }
+  }
+
+  window.__toggleBatchInspected = function(uid, opts) {
+    if (opts && opts.confirm) confirmToggleBatchInspected(uid);
+    else toggleRecordInspected(uid);
+  };
+  window.__toggleBatchNotFound = function(uid) { promptToggleRecordNotFound(uid); };
+  window.__removeBatchMeter = function(uid, opts) {
+    if (opts && opts.confirm) confirmRemoveBatchMeter(uid);
+    else removeRecordByUid(uid);
+  };
 
   window.__toggleBatchCardExpand = function(uid) {
     const card = document.querySelector(`.v2-batch-item[data-meter-uid="${uid}"]`);
     if (!card) return;
-    card.classList.toggle("is-expanded");
+    const willExpand = !card.classList.contains("is-expanded");
+    if (willExpand) {
+      if (card.dataset.cardHydrated !== "1") {
+        const idx = state.records.findIndex(item => item.uid === uid);
+        if (idx >= 0) hydrateBatchCardDetails(card, state.records[idx], idx);
+      }
+      _expandedBatchCardUids.add(uid);
+      card.classList.add("is-expanded");
+    } else {
+      _expandedBatchCardUids.delete(uid);
+      card.classList.remove("is-expanded");
+    }
   };
 
   function syncHoldBarDOM(container, record, hintText) {
@@ -8509,18 +10802,56 @@
     }
   }
 
+  function syncNotFoundNoteDOM(container, record, anchorSelector) {
+    if (!container || !record) return;
+    let noteEl = container.querySelector(".v2-batch-not-found-note");
+    if (record.notFound && record.notFoundNote) {
+      if (!noteEl) {
+        noteEl = document.createElement("div");
+        noteEl.className = "v2-batch-not-found-note";
+        const anchor = anchorSelector ? container.querySelector(anchorSelector) : null;
+        if (anchor && anchor.parentNode) {
+          anchor.parentNode.insertBefore(noteEl, anchor);
+        } else {
+          container.appendChild(noteEl);
+        }
+      }
+      noteEl.textContent = `❓ 找不到備註：${record.notFoundNote}`;
+    } else if (noteEl) {
+      noteEl.remove();
+    }
+  }
+
       // --- 局部精準更新 (O(1)) 效能核心：直接更新對應 DOM 與 Marker，避免全量重繪 ---
   function updateCardInspectedUI(record) {
     const card = document.querySelector(`.v2-batch-item[data-meter-uid="${record.uid}"]`);
-    if (!card) return;
+    if (!card) {
+      if (!shouldHideRecordCard(record)) {
+        applyBatchCardVisibility();
+      }
+      return;
+    }
+
+    if (record._keepVisibleWhileEditing && card.dataset.cardHydrated !== "1") {
+      const idx = state.records.indexOf(record);
+      if (idx >= 0) hydrateBatchCardDetails(card, record, idx);
+    }
 
     card.classList.toggle("is-inspected", record.inspected);
+    card.classList.toggle("is-not-found", Boolean(record.notFound));
 
     const btn = card.querySelector(".batch-item-act-btn.is-inspect");
     if (btn) {
       btn.classList.toggle("is-done", record.inspected);
-      btn.textContent = record.inspected ? "✓ 已跑 (點擊復原)" : "👁️ 標記已跑";
+      btn.textContent = record.inspected ? "✓ 已跑 (復原)" : "👁️ 標記已跑";
       btn.title = record.inspected ? "點擊取消已跑並恢復顯示" : "標記此點已巡檢並隱藏";
+    }
+
+    const nfBtn = card.querySelector(".batch-item-act-btn.is-not-found");
+    if (nfBtn) {
+      nfBtn.classList.toggle("is-active", Boolean(record.notFound));
+      nfBtn.textContent = record.notFound ? "❓ 找不到(編輯)" : "❓ 找不到";
+      nfBtn.title = record.notFound ? "點擊編輯或取消找不到標記" : "標記此點找不到（可加備註）";
     }
 
     const titleSpan = card.querySelector(".v2-batch-item-title > span");
@@ -8534,8 +10865,20 @@
       } else if (!record.inspected && badge) {
         badge.remove();
       }
+      let nfBadge = titleSpan.querySelector(".v2-batch-badge-not-found");
+      if (record.notFound && !nfBadge) {
+        const span = document.createElement("span");
+        span.className = "v2-batch-badge-not-found";
+        span.textContent = "❓ 找不到";
+        titleSpan.prepend(span);
+      } else if (!record.notFound && nfBadge) {
+        nfBadge.remove();
+      }
     }
 
+    if (card.dataset.cardHydrated === "1") {
+      syncNotFoundNoteDOM(card, record, ".v2-batch-chips-row, .v2-batch-card-details, .batch-card-photo-actions, .v2-batch-item-footer");
+    }
     syncHoldBarDOM(card, record, "📸 已標記已跑，暫保留供續拍第 2 張或刪照");
     card.style.display = shouldHideRecordCard(record) ? "none" : "";
   }
@@ -8545,12 +10888,20 @@
     if (!popupCard) return;
 
     popupCard.classList.toggle("is-inspected", record.inspected);
+    popupCard.classList.toggle("is-not-found", Boolean(record.notFound));
 
     const btn = popupCard.querySelector(".batch-popup-act-btn.is-inspect");
     if (btn) {
       btn.classList.toggle("is-done", record.inspected);
       btn.textContent = record.inspected ? "✓ 已跑(復原)" : "👁️ 標記已跑";
       btn.title = record.inspected ? "點擊取消已跑並恢復顯示" : "標記此點已巡檢並隱藏";
+    }
+
+    const nfBtn = popupCard.querySelector(".batch-popup-act-btn.is-not-found");
+    if (nfBtn) {
+      nfBtn.classList.toggle("is-active", Boolean(record.notFound));
+      nfBtn.textContent = record.notFound ? "❓ 找不到(編輯)" : "❓ 找不到";
+      nfBtn.title = record.notFound ? "點擊編輯或取消找不到標記" : "標記此點找不到（可加備註）";
     }
 
     const titleStrong = popupCard.querySelector("strong");
@@ -8564,16 +10915,28 @@
       } else if (!record.inspected && badge) {
         badge.remove();
       }
+      let nfBadge = titleStrong.querySelector(".v2-batch-badge-not-found");
+      if (record.notFound && !nfBadge) {
+        const newBadge = document.createElement("span");
+        newBadge.className = "v2-batch-badge-not-found";
+        newBadge.textContent = "❓ 找不到";
+        titleStrong.appendChild(newBadge);
+      } else if (!record.notFound && nfBadge) {
+        nfBadge.remove();
+      }
     }
 
+    syncNotFoundNoteDOM(popupCard, record, ".v2-batch-chips-row, .batch-popup-collapse, .batch-card-photo-actions, .batch-popup-item-actions");
     syncHoldBarDOM(popupCard, record, "📸 已標記已跑（關閉彈窗後自動隱藏）");
   }
 
   function updateMarkerInspectedUI(record) {
+    if (!record || !state.records.includes(record)) return;
     if (!record.marker || !state.layerGroup) return;
 
     const group = record.marker._batchClusterGroup || [{ r: record }];
     const isClusterAllDone = group.every(g => g.r.inspected);
+    const hasNotFound = group.some(g => g.r.notFound);
     const map = getMap();
     const bounds = map ? map.getBounds().pad(0.25) : null;
     const inView = bounds ? bounds.contains(record.marker.getLatLng()) : true;
@@ -8588,19 +10951,14 @@
       return;
     }
 
-    // 保留或還原可視範圍內點位，並同步已跑半透明標記樣式
+    // 保留或還原可視範圍內點位，並同步已跑/找不到標記樣式
     if (inView) {
       if (!state.layerGroup.hasLayer(record.marker)) {
         state.layerGroup.addLayer(record.marker);
-        if (state.showLabels && record.marker.getTooltip()) {
-          record.marker.openTooltip();
-        }
+        syncBatchMarkerTooltip(record.marker);
       }
     }
-    const pin = record.marker.getElement()?.querySelector(".batch-marker-pin");
-    if (pin) pin.classList.toggle("is-all-done", isClusterAllDone);
-    const tooltipEl = record.marker.getTooltip()?.getElement();
-    if (tooltipEl) tooltipEl.classList.toggle("is-all-done", isClusterAllDone);
+    applyBatchMarkerDoneClass(record.marker, isClusterAllDone, true, hasNotFound);
   }
 
   // 標記已跑切換 (O(1) 局部即時更新)
@@ -8610,7 +10968,8 @@
     record._keepVisibleWhileEditing = false;
     setRecordInspectedState(record, !record.inspected);
 
-    const hideSuffix = state.hideInspected ? " (已隱藏)" : "";
+    const actuallyHidden = record.inspected && state.hideInspected !== false && state.patrolStatusFilter !== "done";
+    const hideSuffix = actuallyHidden ? " (已隱藏)" : "";
     showToast(record.inspected ? `✓ 已標記 #${record.seqNo} 為已跑${hideSuffix}` : `👁️ 已復原 #${record.seqNo} 為待巡檢`);
   }
 
@@ -8624,28 +10983,42 @@
     if (idx === -1) return;
     const removed = state.records.splice(idx, 1)[0];
 
-    // 1. 局部移除地圖圖標
-    if (removed.marker && state.layerGroup) {
-      const group = removed.marker._batchClusterGroup;
-      if (group && group.length > 1) {
+    // 1. 局部移除地圖圖標（單戶或多戶皆須先移出 _batchClusterGroup，防止 popupclose 將已刪圖標復活）
+    const marker = removed.marker;
+    if (marker) {
+      const group = marker._batchClusterGroup;
+      if (Array.isArray(group)) {
         const gIdx = group.findIndex(g => g.r.uid === uid);
         if (gIdx !== -1) group.splice(gIdx, 1);
-        if (group.length === 0) {
-          state.layerGroup.removeLayer(removed.marker);
-        } else {
-          const primaryRec = group[0].r;
-          const pin = removed.marker.getElement()?.querySelector(".batch-marker-pin-main");
-          if (pin) pin.textContent = primaryRec.seqNo;
-          const badge = removed.marker.getElement()?.querySelector(".batch-marker-pin-badge");
-          if (badge) {
-            if (group.length > 1) badge.textContent = `+${group.length - 1}`;
-            else badge.remove();
-          }
+      }
+      if (Array.isArray(group) && group.length > 0) {
+        const primaryRec = group[0].r;
+        group.forEach(item => { item.r._clusterSize = group.length; });
+        if (typeof marker.setPopupContent === "function") {
+          marker.setPopupContent(buildBatchMarkerPopupHtml(group));
         }
+        const pin = marker.getElement()?.querySelector(".batch-marker-pin-main");
+        if (pin) pin.textContent = primaryRec.seqNo;
+        const badge = marker.getElement()?.querySelector(".batch-marker-pin-badge");
+        if (badge) {
+          if (group.length > 1) badge.textContent = `+${group.length - 1}`;
+          else badge.remove();
+        }
+        updateRecordMarkerLabel(primaryRec);
+        applyBatchMarkerDoneClass(marker, group.every(g => g.r.inspected), true, group.some(g => g.r.notFound));
       } else {
-        state.layerGroup.removeLayer(removed.marker);
+        marker._batchClusterGroup = [];
+        try { marker.closeTooltip?.(); } catch (e) {}
+        try { marker.unbindTooltip?.(); } catch (e) {}
+        try { marker.closePopup?.(); } catch (e) {}
+        try { marker.unbindPopup?.(); } catch (e) {}
+        if (state.layerGroup && state.layerGroup.hasLayer(marker)) {
+          state.layerGroup.removeLayer(marker);
+        }
+        try { marker.remove?.(); } catch (e) {}
       }
     }
+    removed.marker = null;
 
     // 2. 局部移除抽屜卡片
     const card = document.querySelector(`.v2-batch-item[data-meter-uid="${uid}"]`);
@@ -8666,6 +11039,10 @@
 
     localStorage.setItem("tp_batch_meter_bookmarks_v1", JSON.stringify(getCleanRecords()));
     updateSummaryBadges();
+    updatePhotoFilterUI();
+    updateBatchPhotoStorageStat();
+    updateBatchLabelFabVisibility();
+    updateBatchViewportCulling();
     showToast(`已移除 #${removed.seqNo} 標記與相片`);
   }
 
@@ -8678,8 +11055,8 @@
     state.records.forEach(r => {
       r._keepVisibleWhileEditing = false;
       r._tempInspectPeek = false;
-      updateCardInspectedUI(r);
     });
+    applyBatchCardVisibility();
 
     // 2. 地圖圖層與視野動態裁切
     updateBatchViewportCulling();
@@ -8710,8 +11087,20 @@
         updateSummaryBadges();
         updateFilterStatusUI(state.records.length);
       } else {
+        state.records = [];
+    _expandedBatchCardUids.clear();
+    _batchPhotosByUidCache.clear();
+    _batchListFilteredItems = [];
+    _batchListRenderedCount = 0;
+    disconnectBatchListObserver();
+        state._dominantDistrict = "";
+        if (state.layerGroup) state.layerGroup.clearLayers();
+        renderBatchList();
+        updateSummaryBadges(0, 0, 0);
+        updateFilterStatusUI(0);
         updatePhotoFilterUI();
         updateBatchPhotoStorageStat();
+        updateBatchLabelFabVisibility();
       }
     } catch (err) {
       console.error("restoreLocalCachedBatch error:", err);
@@ -8864,8 +11253,24 @@
     try {
       const inspectedSeqNos = state.records.filter(r => r.inspected).map(r => r.seqNo);
       localStorage.setItem(getShareInspectedKey(state.shareHash), JSON.stringify(inspectedSeqNos));
+      const notFoundMap = {};
+      state.records.forEach(r => {
+        if (r.notFound) notFoundMap[String(r.seqNo)] = String(r.notFoundNote || "").trim().slice(0, 60);
+      });
+      localStorage.setItem(getShareNotFoundKey(state.shareHash), JSON.stringify(notFoundMap));
       touchShareRegistry(state.shareHash, state.shareTitle);
     } catch (e) {}
+  }
+
+  function loadGuestNotFoundMap(shareHash) {
+    try {
+      const raw = localStorage.getItem(getShareNotFoundKey(shareHash));
+      if (!raw) return null;
+      const obj = JSON.parse(raw);
+      return (obj && typeof obj === "object" && !Array.isArray(obj)) ? obj : null;
+    } catch {
+      return null;
+    }
   }
 
   function applyDeterministicShareUids(records, shareHash) {
@@ -8932,8 +11337,147 @@
     return longUrl;
   }
 
-  // 點擊「分享連結」時：先命名派工任務與決定是否重置為待跑，再上傳至 Google 雲端（可隨時作廢）
-  async function handleShareLinkClick() {
+  // 彙整目前生效中的條件篩選設定，供派工分享帶入（無篩選時回傳 null，確保分享視窗零干擾）
+  function buildSharePresetFilter() {
+    if (!state.records || !state.records.length) return null;
+    const dims = getFilterableDimensions();
+    const filtersObj = {};
+    const summaryParts = [];
+
+    dims.forEach(dim => {
+      const set = state.activeFilters[dim.key];
+      if (!set || !(set instanceof Set) || set.size === 0 || set.size >= dim.values.length) return;
+      const vals = Array.from(set);
+      filtersObj[dim.key] = vals;
+
+      const yearGroups = extractYearGroups(dim);
+      if (yearGroups.length > 0) {
+        const coveredVals = new Set();
+        const fullYears = [];
+        yearGroups.forEach(g => {
+          const hit = g.vals.filter(v => set.has(v)).length;
+          if (hit === g.vals.length) {
+            fullYears.push(g.year);
+            g.vals.forEach(v => coveredVals.add(v));
+          }
+        });
+        if (fullYears.length > 0 && coveredVals.size === set.size) {
+          summaryParts.push(`${dim.key} ${fullYears.join("、")}年`);
+          return;
+        }
+      }
+      summaryParts.push(`${dim.key} ${vals.length}項`);
+    });
+
+    if (summaryParts.length === 0) return null;
+    return {
+      mode: state.filterDisplayMode === "highlight" ? "highlight" : "hide",
+      filters: filtersObj,
+      summary: summaryParts.join(" · "),
+      matchedCount: state.records.filter(r => !r.filteredOut).length,
+      totalCount: state.records.length
+    };
+  }
+
+  // 於載入派工分享時還原預設篩選設定（向下相容完整格式與 #share= 精簡格式）
+  function applySharePresetFilter(presetFilter) {
+    state.activeFilters = {};
+    state.filterDisplayMode = "hide";
+    if (!presetFilter || typeof presetFilter !== "object" || !state.records || !state.records.length) {
+      return null;
+    }
+    const rawFilters = (presetFilter.filters && typeof presetFilter.filters === "object")
+      ? presetFilter.filters
+      : ((presetFilter.f && typeof presetFilter.f === "object") ? presetFilter.f : null);
+    if (!rawFilters) return null;
+
+    const rawMode = String(presetFilter.mode || presetFilter.m || "hide");
+    const dims = getFilterableDimensions();
+    let appliedCount = 0;
+
+    dims.forEach(dim => {
+      const arr = rawFilters[dim.key];
+      if (!Array.isArray(arr) || !arr.length) return;
+      const validAll = new Set(dim.values.map(v => v.val));
+      const valid = arr.map(v => String(v)).filter(v => validAll.has(v));
+      if (valid.length > 0 && valid.length < dim.values.length) {
+        state.activeFilters[dim.key] = new Set(valid);
+        appliedCount++;
+      }
+    });
+
+    if (!appliedCount) {
+      state.activeFilters = {};
+      state.filterDisplayMode = "hide";
+      return null;
+    }
+
+    state.filterDisplayMode = (rawMode === "highlight" || rawMode === "h") ? "highlight" : "hide";
+    state.records.forEach(r => {
+      r.filteredOut = !isRecordVisible(r);
+    });
+    return {
+      mode: state.filterDisplayMode,
+      matchedCount: state.records.filter(r => !r.filteredOut).length
+    };
+  }
+
+  function toCleanShareRecordList(records) {
+    return (records || []).map(r => ({
+      seqNo: r.seqNo,
+      uid: r.uid,
+      inspected: Boolean(r.inspected),
+      notFound: r.inspected ? false : Boolean(r.notFound),
+      notFoundNote: (r.notFound && !r.inspected) ? String(r.notFoundNote || "").trim().slice(0, 60) : "",
+      custNo: r.custNo || "",
+      addr: r.addr || "",
+      pole: r.pole || "",
+      code: r.code || "",
+      meterNo: r.meterNo || "",
+      inspectTerm: r.inspectTerm || "",
+      locType: r.locType || "grid",
+      locLabel: r.locLabel || "",
+      lat: r.lat,
+      lng: r.lng,
+      extra: r.extra || null
+    }));
+  }
+
+  function getShareScopeCandidates(preselectedUids = null) {
+    const all = (state.records || []).slice();
+    const hasQuickSearch = Boolean(String(state.quickSearchQuery || "").trim());
+    const hasCondFilter = hasActiveConditionFilter();
+    const filtered = (hasCondFilter || hasQuickSearch)
+      ? all.filter(r => (!hasCondFilter || !r.filteredOut) && (!hasQuickSearch || recordMatchesQuickSearch(r, state.quickSearchQuery)))
+      : [];
+    const pending = all.filter(r => !r.inspected);
+    const map = getMap();
+    const viewBounds = map && typeof map.getBounds === "function" ? map.getBounds() : null;
+    const viewport = viewBounds
+      ? all.filter(r => isRecordSelectableOnMap(r) && viewBounds.contains([r.lat, r.lng]))
+      : [];
+    const seqs = all.map(r => Number(r.seqNo)).filter(n => Number.isFinite(n) && n > 0);
+    const minSeq = seqs.length ? Math.min(...seqs) : 1;
+    const maxSeq = seqs.length ? Math.max(...seqs) : all.length;
+    const custom = (preselectedUids instanceof Set && preselectedUids.size > 0)
+      ? all.filter(r => preselectedUids.has(r.uid))
+      : [];
+    return {
+      all,
+      filtered,
+      hasFilteredSubset: filtered.length > 0 && filtered.length < all.length,
+      pending,
+      hasPendingSubset: pending.length > 0 && pending.length < all.length,
+      viewport,
+      minSeq,
+      maxSeq,
+      custom,
+      hasCustom: custom.length > 0
+    };
+  }
+
+  // 點擊「分享連結」時：支援方案 A（範圍選擇）與方案 B（地圖拉框／點選派工），保留原始序號且不動母檔
+  async function handleShareLinkClick(arg = null) {
     if (state.isReadOnlyShare) {
       showToast("現場派工巡查模式禁止再次分享！", "dup");
       return;
@@ -8943,41 +11487,242 @@
       return;
     }
 
-    let shareOpts = { shareTitle: "", resetInspected: true };
+    const preselectedUids = (arg && !(arg instanceof Event) && arg.preselectedUids instanceof Set && arg.preselectedUids.size > 0)
+      ? new Set(arg.preselectedUids)
+      : null;
+    const scopes = getShareScopeCandidates(preselectedUids);
+    const defaultScope = scopes.hasCustom ? "custom" : "all";
+    const currentPreset = buildSharePresetFilter();
+
+    const getRangeRecords = (startVal, endVal) => {
+      const s = Number(startVal);
+      const e = Number(endVal);
+      if (!Number.isFinite(s) || !Number.isFinite(e)) return [];
+      const lo = Math.min(s, e);
+      const hi = Math.max(s, e);
+      return scopes.all.filter(r => Number(r.seqNo) >= lo && Number(r.seqNo) <= hi);
+    };
+
+    let shareOpts = {
+      shareTitle: "",
+      resetInspected: true,
+      presetFilter: null,
+      records: toCleanShareRecordList(scopes.all),
+      recordUids: scopes.all.map(r => r.uid),
+      scopeLabel: ""
+    };
+
     if (window.GlobalModal && window.GlobalModal.show) {
-      const doneCount = state.records.filter(r => r.inspected).length;
+      const initialRecs = defaultScope === "custom" ? scopes.custom : scopes.all;
+      const initialDone = initialRecs.filter(r => r.inspected).length;
+      const scopeOptHtml = (val, label, extra = "", disabled = false) => `
+        <label class="bm-share-scope-opt${disabled ? " is-disabled" : ""}${defaultScope === val ? " is-checked" : ""}">
+          <input type="radio" name="bmShareScope" value="${val}" ${defaultScope === val ? "checked" : ""} ${disabled ? "disabled" : ""} />
+          <span>${label}</span>
+          ${extra}
+        </label>
+      `;
+      const customHtml = scopes.hasCustom
+        ? scopeOptHtml("custom", `🟩 地圖框選點位（已選 <strong>${scopes.custom.length}</strong> 只）`, `<button type="button" id="bmShareEditMapSelectBtn" class="bm-share-inline-btn">重新框選</button>`)
+        : "";
+      const filteredHtml = scopes.hasFilteredSubset
+        ? scopeOptHtml("filtered", `🌪️ 僅目前篩選／搜尋結果（<strong>${scopes.filtered.length}</strong> 只）`)
+        : "";
+      const pendingHtml = scopes.hasPendingSubset
+        ? scopeOptHtml("pending", `⏳ 僅尚未已跑（待跑 <strong>${scopes.pending.length}</strong> 只）`)
+        : "";
+      const viewportHtml = scopeOptHtml(
+        "viewport",
+        scopes.viewport.length > 0
+          ? `🗺️ 目前地圖視野內（<strong>${scopes.viewport.length}</strong> 只）`
+          : `🗺️ 目前地圖視野內（視野內無點位）`,
+        "",
+        scopes.viewport.length === 0
+      );
+      const rangeHtml = `
+        <label class="bm-share-scope-opt">
+          <input type="radio" name="bmShareScope" value="range" />
+          <span class="bm-share-range-row">
+            🔢 序號
+            <input type="number" id="bmShareRangeStart" min="${scopes.minSeq}" max="${scopes.maxSeq}" value="${scopes.minSeq}" />
+            ～
+            <input type="number" id="bmShareRangeEnd" min="${scopes.minSeq}" max="${scopes.maxSeq}" value="${Math.min(scopes.maxSeq, scopes.minSeq + Math.max(0, Math.min(99, scopes.maxSeq - scopes.minSeq)))}" />
+            <span id="bmShareRangeCount" class="bm-share-range-count"></span>
+          </span>
+        </label>
+      `;
+
+      const presetFilterOptionHtml = currentPreset ? `
+              <label id="bmSharePresetFilterWrap" style="display:flex;align-items:flex-start;gap:8px;margin-top:8px;padding:8px 10px;background:#fffbeb;border:1px solid #fcd34d;border-radius:6px;cursor:pointer;font-size:12px;color:#92400e;">
+                <input id="bmShareIncludeFilterChk" type="checkbox" checked style="margin-top:2px;flex-shrink:0;" />
+                <span>
+                  <strong>一併帶入目前的篩選設定（${currentPreset.mode === "highlight" ? "✨ 高亮顯示全部" : "🙈 只看符合"}）</strong><br>
+                  <span style="color:#b45309;">${escapeHtml(currentPreset.summary)}（符合 ${currentPreset.matchedCount} / ${currentPreset.totalCount} 筆）；同仁開啟即自動套用，仍可隨時切換或重設。</span>
+                </span>
+              </label>
+      ` : "";
+
+      const getCurrentSelection = () => {
+        const checkedScope = document.querySelector('input[name="bmShareScope"]:checked')?.value || defaultScope;
+        let recs = scopes.all;
+        let label = "";
+        if (checkedScope === "custom") { recs = scopes.custom; label = `地圖框選 ${recs.length}只`; }
+        else if (checkedScope === "filtered") { recs = scopes.filtered; label = `篩選結果 ${recs.length}只`; }
+        else if (checkedScope === "pending") { recs = scopes.pending; label = `僅待跑 ${recs.length}只`; }
+        else if (checkedScope === "viewport") { recs = scopes.viewport; label = `地圖視野內 ${recs.length}只`; }
+        else if (checkedScope === "range") {
+          const s = document.getElementById("bmShareRangeStart")?.value;
+          const e = document.getElementById("bmShareRangeEnd")?.value;
+          recs = getRangeRecords(s, e);
+          const lo = Math.min(Number(s), Number(e));
+          const hi = Math.max(Number(s), Number(e));
+          label = `序號 #${lo}~#${hi}`;
+        }
+        return { scope: checkedScope, recs, label };
+      };
+
       const modalRes = await new Promise((resolve) => {
+        let settled = false;
+        const finish = (val) => {
+          if (settled) return;
+          settled = true;
+          const gmConfirm = document.getElementById("gmConfirmBtn");
+          if (gmConfirm) gmConfirm.disabled = false;
+          resolve(val);
+        };
+
         window.GlobalModal.show({
           title: "🔗 建立現場派工分享連結",
           content: `
             <div style="font-size:13px;line-height:1.5;color:#334155;">
-              <div style="margin-bottom:10px;">
-                請輸入此批派工名稱（自己與同仁皆可一眼辨識，最多 40 字；可留空）：
-                <input id="bmShareTitleInput" type="text" maxlength="40" placeholder="例：新化洋子段巡檢、王小明 12/06"
-                  style="width:100%;margin-top:6px;padding:8px 10px;border:1px solid #cbd5e1;border-radius:6px;font-size:13px;box-sizing:border-box;" />
+              <div style="margin-bottom:8px;">
+                派工名稱（自己與同仁皆可一眼辨識，最多 40 字；可留空）：
+                <input id="bmShareTitleInput" type="text" maxlength="40" placeholder="例：新化洋子段巡檢、王小明 12/31"
+                  style="width:100%;margin-top:5px;padding:7px 10px;border:1px solid #cbd5e1;border-radius:6px;font-size:13px;box-sizing:border-box;" />
+              </div>
+              <div class="bm-share-scope-box">
+                <div class="bm-share-scope-title">📦 本次派工範圍 <small>（保留原始序號，不影響本機母檔）</small></div>
+                ${customHtml}
+                ${scopeOptHtml("all", `🌐 全部電表（<strong>${scopes.all.length}</strong> 只）`)}
+                ${filteredHtml}
+                ${pendingHtml}
+                ${viewportHtml}
+                ${rangeHtml}
+                <button type="button" id="bmShareOpenMapSelectBtn" class="bm-share-map-btn">🟩 改用地圖拉框／點選派工…</button>
               </div>
               <label style="display:flex;align-items:flex-start;gap:8px;padding:8px 10px;background:#f0fdf4;border:1px solid #bbf7d0;border-radius:6px;cursor:pointer;font-size:12px;color:#065f46;">
                 <input id="bmShareResetInspectedChk" type="checkbox" checked style="margin-top:2px;flex-shrink:0;" />
                 <span>
                   <strong>全部重置為「待跑」給同仁重新巡查</strong>（推薦）<br>
-                  <span style="color:#047857;">目前本機已有 ${doneCount} / ${state.records.length} 戶為已跑；勾選後同仁點開會看見完整 ${state.records.length} 戶待跑，不影響您本機進度。</span>
+                  <span id="bmShareResetSubText" style="color:#047857;">目前選取範圍已有 ${initialDone} / ${initialRecs.length} 戶為已跑；勾選後同仁點開會看見完整 ${initialRecs.length} 戶待跑，不影響您本機進度。</span>
                 </span>
               </label>
+              ${presetFilterOptionHtml}
             </div>
           `,
           type: "confirm",
-          confirmText: "☁️ 建立分享連結",
+          confirmText: `☁️ 建立分享連結（${initialRecs.length} 只）`,
           cancelText: "取消",
           onConfirm: () => {
             const titleVal = document.getElementById("bmShareTitleInput")?.value?.trim() || "";
             const resetVal = Boolean(document.getElementById("bmShareResetInspectedChk")?.checked);
-            resolve({ ok: true, shareTitle: titleVal, resetInspected: resetVal });
+            const includeFilter = Boolean(document.getElementById("bmShareIncludeFilterChk")?.checked);
+            const sel = getCurrentSelection();
+            const hasMixedFilter = sel.recs.some(r => !r.filteredOut) && sel.recs.some(r => r.filteredOut);
+            finish({
+              ok: true,
+              shareTitle: titleVal,
+              resetInspected: resetVal,
+              recs: sel.recs,
+              scopeLabel: sel.label,
+              presetFilter: (currentPreset && sel.scope !== "filtered" && includeFilter && hasMixedFilter)
+                ? { mode: currentPreset.mode, filters: currentPreset.filters, summary: currentPreset.summary }
+                : null
+            });
           },
-          onCancel: () => resolve({ ok: false })
+          onCancel: () => finish({ ok: false })
         });
+
+        setTimeout(() => {
+          const rangeStart = document.getElementById("bmShareRangeStart");
+          const rangeEnd = document.getElementById("bmShareRangeEnd");
+          const rangeCount = document.getElementById("bmShareRangeCount");
+          const resetSub = document.getElementById("bmShareResetSubText");
+          const presetWrap = document.getElementById("bmSharePresetFilterWrap");
+          const presetChk = document.getElementById("bmShareIncludeFilterChk");
+          const gmConfirm = document.getElementById("gmConfirmBtn");
+
+          const syncModalScopeUI = () => {
+            document.querySelectorAll(".bm-share-scope-opt").forEach(lbl => {
+              const r = lbl.querySelector('input[name="bmShareScope"]');
+              lbl.classList.toggle("is-checked", Boolean(r?.checked));
+            });
+            if (rangeStart && rangeEnd && rangeCount) {
+              const rRecs = getRangeRecords(rangeStart.value, rangeEnd.value);
+              rangeCount.textContent = `共 ${rRecs.length} 只`;
+            }
+            const sel = getCurrentSelection();
+            const count = sel.recs.length;
+            const doneCnt = sel.recs.filter(r => r.inspected).length;
+            if (gmConfirm) {
+              gmConfirm.disabled = count === 0;
+              gmConfirm.textContent = count > 0 ? `☁️ 建立分享連結（${count} 只）` : "所選範圍無電表";
+            }
+            if (resetSub) {
+              resetSub.textContent = `目前選取範圍已有 ${doneCnt} / ${count} 戶為已跑；勾選後同仁點開會看見完整 ${count} 戶待跑，不影響您本機進度。`;
+            }
+            if (presetWrap) {
+              const hidePreset = sel.scope === "filtered";
+              presetWrap.style.display = hidePreset ? "none" : "flex";
+              if (hidePreset && presetChk) presetChk.checked = false;
+            }
+          };
+
+          document.querySelectorAll('input[name="bmShareScope"]').forEach(el => {
+            el.addEventListener("change", syncModalScopeUI);
+          });
+          [rangeStart, rangeEnd].forEach(inp => {
+            inp?.addEventListener("input", () => {
+              const rangeRadio = document.querySelector('input[name="bmShareScope"][value="range"]');
+              if (rangeRadio && !rangeRadio.checked) rangeRadio.checked = true;
+              syncModalScopeUI();
+            });
+          });
+
+          const openMapSelect = (seedSet) => {
+            if (window.GlobalModal?.overlay) window.GlobalModal.overlay.style.display = "none";
+            finish({ ok: false, openMapSelect: true, seedUids: seedSet });
+          };
+          document.getElementById("bmShareOpenMapSelectBtn")?.addEventListener("click", () => {
+            openMapSelect(preselectedUids ? new Set(preselectedUids) : null);
+          });
+          document.getElementById("bmShareEditMapSelectBtn")?.addEventListener("click", (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            openMapSelect(preselectedUids ? new Set(preselectedUids) : null);
+          });
+
+          syncModalScopeUI();
+        }, 30);
       });
+
+      if (modalRes && modalRes.openMapSelect) {
+        enterBatchDispatchSelectMode(modalRes.seedUids || null);
+        return;
+      }
       if (!modalRes || !modalRes.ok) return;
-      shareOpts = { shareTitle: modalRes.shareTitle, resetInspected: modalRes.resetInspected };
+      if (!modalRes.recs || !modalRes.recs.length) {
+        showToast("所選範圍內沒有符合的電表，請調整範圍後再試", "dup");
+        return;
+      }
+      shareOpts = {
+        shareTitle: modalRes.shareTitle,
+        resetInspected: modalRes.resetInspected,
+        presetFilter: modalRes.presetFilter,
+        records: toCleanShareRecordList(modalRes.recs),
+        recordUids: modalRes.recs.map(r => r.uid),
+        scopeLabel: modalRes.scopeLabel || ""
+      };
     }
 
     if (window.__bookmarkDrive && window.__bookmarkDrive.share) {
@@ -9012,7 +11757,10 @@
       showToast("正在產生專屬短網址…");
       const resetInspected = options?.resetInspected !== false;
       const shareTitle = String(options?.shareTitle || "").trim();
-      const compact = state.records.map(r => [
+      const targetRecords = (Array.isArray(options?.records) && options.records.length > 0)
+        ? options.records
+        : state.records;
+      const compact = targetRecords.map(r => [
         r.seqNo,
         Number(Number(r.lat).toFixed(5)),
         Number(Number(r.lng).toFixed(5)),
@@ -9027,7 +11775,13 @@
         cleanExtraForShare(r.extra, r)
       ]);
 
-      const b64 = await compressShareData(compact);
+      const pf = (options?.presetFilter && typeof options.presetFilter === "object" && options.presetFilter.filters)
+        ? options.presetFilter
+        : null;
+      const payloadToCompress = pf
+        ? { v: 2, r: compact, pf: { m: pf.mode === "highlight" ? "h" : "f", f: pf.filters } }
+        : compact;
+      const b64 = await compressShareData(payloadToCompress);
       const longUrl = `${location.origin}${location.pathname}#share=${b64}`;
       const shortUrl = await createShortUrl(longUrl);
       const isShort = Boolean(shortUrl && shortUrl !== longUrl);
@@ -9040,7 +11794,7 @@
         }
       } catch (clipErr) {}
 
-      showShareModal(shortUrl, longUrl, state.records.length, copied, isShort, "", shareTitle);
+      showShareModal(shortUrl, longUrl, targetRecords.length, copied, isShort, "", shareTitle);
     } catch (err) {
       console.error("產生分享連結失敗：", err);
       showToast("產生分享連結失敗：" + err.message, "error");
@@ -9171,6 +11925,8 @@
 
     // 1. 隱藏巡查排程列上的清除全部按鈕與嚴禁外洩的母檔匯出／備份按鈕
     document.getElementById("batchExportGrid")?.classList.add("is-share-mode");
+    const clearAllSection = document.getElementById("batchClearAllSection");
+    if (clearAllSection) clearAllSection.style.display = "none";
     if (controls.clearAllBtn) controls.clearAllBtn.style.display = "none";
     if (controls.exportBtn) controls.exportBtn.style.display = "none";
     const backupAccordion = document.getElementById("batchBackupAccordion");
@@ -9247,27 +12003,53 @@
 
   async function exitReadOnlyShareMode() {
     const shareHash = state.shareHash;
+    const prefix = shareHash ? getShareUidPrefix(shareHash) : "";
     let sharePhotoCount = 0;
-    if (shareHash && window.BatchPhotoDB) {
+    if (prefix && window.BatchPhotoDB) {
       try {
-        const allPhotos = await window.BatchPhotoDB.getAllPhotos();
-        const prefix = getShareUidPrefix(shareHash);
-        sharePhotoCount = (allPhotos || []).filter(p => window.BatchPhotoDB.resolveUid(p).startsWith(prefix)).length;
-      } catch {}
+        if (typeof window.BatchPhotoDB.countPhotosByPrefix === "function") {
+          sharePhotoCount = await window.BatchPhotoDB.countPhotosByPrefix(prefix);
+        } else {
+          const allPhotos = await window.BatchPhotoDB.getAllPhotos();
+          sharePhotoCount = (allPhotos || []).filter(p => window.BatchPhotoDB.resolveUid(p).startsWith(prefix)).length;
+        }
+      } catch (e) {
+        console.warn("統計派工分享相片數失敗：", e);
+      }
     }
 
-    const doExit = async (clearSharePhotos) => {
-      stripShareParamsFromUrl();
-
+    const doExit = async (clearSharePhotos, { hadPhotos = sharePhotoCount > 0 } = {}) => {
       if (clearSharePhotos && shareHash) {
-        await purgeShareLocalData(shareHash);
+        try {
+          await purgeShareLocalData(shareHash);
+          if (prefix && window.BatchPhotoDB?.countPhotosByPrefix) {
+            let remaining = await window.BatchPhotoDB.countPhotosByPrefix(prefix);
+            if (remaining > 0) {
+              await purgeShareLocalData(shareHash);
+              remaining = await window.BatchPhotoDB.countPhotosByPrefix(prefix);
+            }
+            if (remaining > 0) {
+              showToast(`⚠️ 尚有 ${remaining} 張派工相片未能清除，請重新嘗試或重新整理後再清除！`, "error");
+              return;
+            }
+          }
+        } catch (err) {
+          showToast("⚠️ 清除派工暫存相片失敗，為避免殘留請再試一次！", "error");
+          return;
+        }
       }
+
+      stripShareParamsFromUrl();
 
       state.isReadOnlyShare = false;
       state.shareHash = "";
       state.shareTitle = "";
       state.shareCreatedAt = "";
+      state.patrolStatusFilter = "all";
       state.photoStatusFilter = "all";
+      state.activeFilters = {};
+      state.filterDisplayMode = "hide";
+      updatePatrolFilterUI();
       clearQuickSearchInput(false);
 
       document.getElementById("batchShareBanner")?.remove();
@@ -9276,6 +12058,8 @@
       if (controls.shareUploadResultBtn) controls.shareUploadResultBtn.style.display = "none";
       if (controls.shareExitSection) controls.shareExitSection.style.display = "none";
 
+      const clearAllSection = document.getElementById("batchClearAllSection");
+      if (clearAllSection) clearAllSection.style.display = "";
       if (controls.clearAllBtn) controls.clearAllBtn.style.display = "";
       if (controls.exportBtn) controls.exportBtn.style.display = "";
 
@@ -9300,9 +12084,13 @@
       if (typeof refreshAllBatchPhotoSlots === "function") {
         await refreshAllBatchPhotoSlots();
       }
-      showToast(clearSharePhotos
-        ? "已清除本次派工暫存資料並恢復本機電表清單！"
-        : "已退出現場巡查模式，本批相片暫存仍為您保留（30 天內點原連結可續拍）！");
+      if (!clearSharePhotos) {
+        showToast("已退出現場巡查模式，本批相片暫存仍為您保留（30 天內點原連結可續拍）！");
+      } else if (hadPhotos) {
+        showToast(`已清空本次 ${sharePhotoCount} 張派工相片並退出，恢復本機電表清單！`);
+      } else {
+        showToast("已退出派工巡查模式並恢復本機電表清單！");
+      }
     };
 
     if (sharePhotoCount > 0 && window.GlobalModal && window.GlobalModal.show) {
@@ -9310,10 +12098,10 @@
         window.GlobalModal.show({
           title: "🚪 確認退出本次派工巡查？",
           content: `目前本任務尚有 <strong>${sharePhotoCount}</strong> 張現場照片暫存於此裝置：<br><br>
-            • 若還沒上傳至 Google 雲端或印出報表，請選「<strong>僅退出（保留相片稍後續拍）</strong>」。<br>
-            • 若已完成交件不再需要，可選「<strong>清空本次相片並退出</strong>」釋放空間。`,
+            • 若還沒上傳至 Google 雲端或印出報表，請選「<strong>保留相片退出（稍後續拍）</strong>」。<br>
+            • 若已完成交件不再需要，請點下方「<strong>🗑️ 清空相片並退出</strong>」釋放空間。`,
           type: "confirm",
-          confirmText: "僅退出（保留相片）",
+          confirmText: "保留相片退出",
           discardText: "🗑️ 清空相片並退出",
           cancelText: "取消",
           onConfirm: () => resolve("keep"),
@@ -9321,12 +12109,12 @@
           onCancel: () => resolve("cancel")
         });
       });
-      if (choice === "purge") await doExit(true);
-      else if (choice === "keep") await doExit(false);
+      if (choice === "purge") await doExit(true, { hadPhotos: true });
+      else if (choice === "keep") await doExit(false, { hadPhotos: true });
     } else if (window.GlobalModal && window.GlobalModal.confirm) {
-      window.GlobalModal.confirm("確定退出本次派工巡查？將關閉分享畫面並恢復您本機的電表清單。", () => doExit(true));
+      window.GlobalModal.confirm("確定退出本次派工巡查？將關閉分享畫面並恢復您本機的電表清單。", () => doExit(true, { hadPhotos: false }));
     } else {
-      if (window.confirm("確定退出本次派工巡查？將恢復您本機的電表清單。")) await doExit(true);
+      if (window.confirm("確定退出本次派工巡查？將恢復您本機的電表清單。")) await doExit(true, { hadPhotos: false });
     }
   }
 
@@ -9425,18 +12213,35 @@
           return false;
         }
 
+        exitBatchDispatchSelectMode({ clearSelection: true });
         state.isReadOnlyShare = true;
         state.shareHash = targetShareHash;
         state.shareTitle = isV2Obj ? String(rawPayload.shareTitle || "").trim() : "";
         state.shareCreatedAt = isV2Obj ? String(rawPayload.createdAt || "").trim() : "";
+        state.patrolStatusFilter = "all";
         state.photoStatusFilter = "all";
+        state.activeFilters = {};
+        state.filterDisplayMode = "hide";
+        updatePatrolFilterUI();
         clearQuickSearchInput(false);
         state.records = applyDeterministicShareUids(normalizeImportedRecords(rawRecords), state.shareHash);
+        const loadedPresetFilter = isV2Obj ? (rawPayload.presetFilter || null) : null;
+        const appliedPreset = applySharePresetFilter(loadedPresetFilter);
 
         const guestSet = loadGuestInspectedSeqSet(state.shareHash);
         if (guestSet) {
           state.records.forEach(r => {
             if (guestSet.has(r.seqNo)) r.inspected = true;
+          });
+        }
+        const guestNfMap = loadGuestNotFoundMap(state.shareHash);
+        if (guestNfMap) {
+          state.records.forEach(r => {
+            const k = String(r.seqNo);
+            if (!r.inspected && Object.prototype.hasOwnProperty.call(guestNfMap, k)) {
+              r.notFound = true;
+              r.notFoundNote = String(guestNfMap[k] || "").trim().slice(0, 60);
+            }
           });
         }
         touchShareRegistry(state.shareHash, state.shareTitle);
@@ -9447,7 +12252,7 @@
         await refreshAllBatchPhotoSlots();
         updatePatrolToggleUI();
         updateSummaryBadges();
-        updateFilterStatusUI(state.records.length);
+        updateFilterStatusUI();
         applyReadOnlyShareUI(state.records.length);
 
         const map = getMap();
@@ -9463,7 +12268,12 @@
         setTimeout(() => { switchTab("list"); setPanelOpen(true); }, 350);
 
         const labelPrefix = state.shareTitle ? `「${state.shareTitle}」` : "";
-        showToast(`📋 已載入派工分享${labelPrefix}（共 ${state.records.length} 只電表）`);
+        if (appliedPreset) {
+          const modeLabel = appliedPreset.mode === "highlight" ? "高亮篩選" : "預設篩選";
+          showToast(`📋 已載入派工分享${labelPrefix}（共 ${state.records.length} 只 · 已套用${modeLabel}，符合 ${appliedPreset.matchedCount} 筆）`);
+        } else {
+          showToast(`📋 已載入派工分享${labelPrefix}（共 ${state.records.length} 只電表）`);
+        }
         return true;
       } catch (err) {
         console.error("載入雲端分享失敗：", err);
@@ -9488,24 +12298,43 @@
     if (!raw) return false;
 
     try {
-      const tuples = await decompressShareData(raw);
+      const decoded = await decompressShareData(raw);
+      const isCompactV2Obj = Boolean(decoded && !Array.isArray(decoded) && typeof decoded === "object" && Array.isArray(decoded.r));
+      const tuples = isCompactV2Obj ? decoded.r : decoded;
       if (!Array.isArray(tuples) || !tuples.length) return false;
 
       const records = tuples.map((t, idx) => tupleToRecord(t, idx));
       if (!records.length) return false;
 
+      exitBatchDispatchSelectMode({ clearSelection: true });
       state.isReadOnlyShare = true;
       state.shareHash = hashString(raw);
       state.shareTitle = "";
       state.shareCreatedAt = "";
+      state.patrolStatusFilter = "all";
       state.photoStatusFilter = "all";
+      state.activeFilters = {};
+      state.filterDisplayMode = "hide";
+      updatePatrolFilterUI();
       clearQuickSearchInput(false);
       state.records = applyDeterministicShareUids(records, state.shareHash);
+      const loadedPresetFilter = isCompactV2Obj ? (decoded.pf || null) : null;
+      const appliedPreset = applySharePresetFilter(loadedPresetFilter);
 
       const guestSet = loadGuestInspectedSeqSet(state.shareHash);
       if (guestSet) {
         state.records.forEach(r => {
           if (guestSet.has(r.seqNo)) r.inspected = true;
+        });
+      }
+      const guestNfMap = loadGuestNotFoundMap(state.shareHash);
+      if (guestNfMap) {
+        state.records.forEach(r => {
+          const k = String(r.seqNo);
+          if (!r.inspected && Object.prototype.hasOwnProperty.call(guestNfMap, k)) {
+            r.notFound = true;
+            r.notFoundNote = String(guestNfMap[k] || "").trim().slice(0, 60);
+          }
         });
       }
       touchShareRegistry(state.shareHash, "");
@@ -9516,7 +12345,7 @@
       await refreshAllBatchPhotoSlots();
       updatePatrolToggleUI();
       updateSummaryBadges();
-      updateFilterStatusUI(state.records.length);
+      updateFilterStatusUI();
       applyReadOnlyShareUI(state.records.length);
 
       const map = getMap();
@@ -9531,7 +12360,12 @@
       setPanelOpen(true);
       setTimeout(() => { switchTab("list"); setPanelOpen(true); }, 350);
 
-      showToast(`📋 已載入現場巡查分享（共 ${records.length} 只電表，唯讀保護）`);
+      if (appliedPreset) {
+        const modeLabel = appliedPreset.mode === "highlight" ? "高亮篩選" : "預設篩選";
+        showToast(`📋 已載入現場巡查分享（共 ${records.length} 只 · 已套用${modeLabel}，符合 ${appliedPreset.matchedCount} 筆）`);
+      } else {
+        showToast(`📋 已載入現場巡查分享（共 ${records.length} 只電表，唯讀保護）`);
+      }
       return true;
     } catch (err) {
       console.error("解析分享資料失敗：", err);

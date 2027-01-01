@@ -11,12 +11,12 @@
     <link rel="apple-touch-icon" href="icon-192.png">
     <link rel="icon" type="image/png" href="icon-192.png">
     <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" integrity="sha384-sHL9NAb7lN7rfvG5lfHpm643Xkcjzp4jFvuavGOndn6pjVqS6ny56CAt3nsEVT4H" crossorigin="anonymous" />
-    <link rel="stylesheet" href="cadastre.css" />
-    <link rel="stylesheet" href="batch-meter.css?v=2.8.34" />
+    <link rel="stylesheet" href="cadastre.css?v=2.8.80" />
+    <link rel="stylesheet" href="batch-meter.css?v=2.8.80" />
     <script src="https://accounts.google.com/gsi/client" async defer></script>
     <script type="module" src="./src/utils/cdn.js"></script>
 
-    <link rel="stylesheet" href="./src/styles/main.css" />
+    <link rel="stylesheet" href="./src/styles/main.css?v=2.8.80" />
   </head>
 
   <body>
@@ -73,6 +73,10 @@
         <footer class="photo-viewer-foot">
           <span id="photoViewerMeta"></span>
           <div class="photo-viewer-actions">
+            <label id="photoViewerStampToggleLabel" class="photo-viewer-stamp-toggle is-checked" title="控制巡檢卡是否附上「巡視｜改修」蓋章格">
+              <input id="photoViewerStampToggle" type="checkbox" checked />
+              <span>附蓋章格</span>
+            </label>
             <button id="photoViewerDownloadCard" class="photo-viewer-action photo-viewer-share-card" type="button" hidden>下載巡檢卡</button>
             <button id="photoViewerCopy" class="photo-viewer-action" type="button">複製圖片</button>
             <button id="photoViewerShare" class="photo-viewer-action photo-viewer-share-card" type="button">分享巡檢卡</button>
@@ -84,9 +88,8 @@
     </div>
 
     <div class="top-controls">
-      <button id="panelToggle" class="icon-button" type="button"
-        aria-expanded="false" title="展開面板"
-        style="box-shadow:0 8px 20px rgba(22,36,52,0.18)">≡</button>
+      <button id="panelToggle" class="map-search-btn panel-toggle-btn" type="button"
+        aria-expanded="false" aria-controls="panel" title="展開巡檢面板">🛠️ 巡檢</button>
       <button id="mapSearchToggle" class="map-search-btn" type="button"
         aria-expanded="false" aria-controls="mapSearchPanel" title="搜尋設備">🔍 設備</button>
       <button id="v2CadastreToggle" class="map-search-btn" type="button"
@@ -145,12 +148,12 @@
     </div>
 
     <div id="mapSearchPanel" class="map-search-panel">
+      <div class="panel-drag-handle" aria-hidden="true"><span class="panel-drag-handle-bar"></span></div>
       <div class="map-search-inner">
-        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:4px;">
-          <span style="font-weight:800; font-size:14px; color:var(--accent-dark)">🔍 搜尋設備</span>
-          <button id="mapSearchClose"
-            style="background:transparent; color:var(--muted); border:none; min-height:unset; padding:4px 8px; font-size:16px; cursor:pointer;">✕</button>
-        </div>
+        <header class="map-search-head">
+          <span class="map-search-title">🔍 搜尋設備</span>
+          <button id="mapSearchClose" class="map-search-close" type="button" title="關閉搜尋設備" aria-label="關閉搜尋設備">×</button>
+        </header>
         <nav class="v2-bookmark-tabs" role="tablist" aria-label="搜尋分頁">
           <button class="v2-tab-btn is-active" data-search-tab="device" role="tab" aria-selected="true">🔍 設備</button>
           <button class="v2-tab-btn" data-search-tab="coord" role="tab" aria-selected="false">📍 座標</button>
@@ -207,6 +210,7 @@
     </div>
 
     <section id="v2CadastrePanel" class="v2-cadastre-panel" aria-hidden="true" aria-label="地籍圖查詢">
+      <div class="panel-drag-handle" aria-hidden="true"><span class="panel-drag-handle-bar"></span></div>
       <div class="v2-cadastre-inner">
         <header class="v2-cadastre-head">
           <span class="v2-cadastre-title">🗺️ 地籍圖查詢</span>
@@ -214,13 +218,40 @@
         </header>
         <nav class="v2-bookmark-tabs" role="tablist" aria-label="地籍分頁">
           <button class="v2-tab-btn is-active" data-tab="search" data-panel="cadastre" role="tab" aria-selected="true">🔍 查詢</button>
+          <button class="v2-tab-btn" data-tab="batch" data-panel="cadastre" role="tab" aria-selected="false">📷 識圖</button>
           <button class="v2-tab-btn" data-tab="bookmarks" data-panel="cadastre" role="tab" aria-selected="false">⭐ 收藏 <span class="v2-tab-count" id="v2CadastreCount">0</span></button>
         </nav>
         <div class="v2-tab-pane is-active" data-pane="search" data-panel="cadastre">
-        <p class="v2-cadastre-description">支援全台縣市地籍查詢。選擇縣市、行政區與地段後，輸入地號即可精確定位並套繪地籍圖資。</p>
+        <div id="v2CadastreSourceTabs" class="v2-cadastre-source-switch" role="tablist" aria-label="地籍資料來源">
+          <button type="button" class="v2-cadastre-source-btn is-active" data-cadastre-source="taiwan" role="tab" aria-selected="true">
+            <span class="v2-cadastre-source-main">🇹🇼 全臺地籍</span>
+            <span class="v2-cadastre-source-sub">極速・含國土利用</span>
+          </button>
+          <button type="button" class="v2-cadastre-source-btn" data-cadastre-source="tainan" role="tab" aria-selected="false">
+            <span class="v2-cadastre-source-main">🏛️ 臺南地籍</span>
+            <span class="v2-cadastre-source-sub">向量・含重測</span>
+          </button>
+        </div>
+        <p id="v2CadastreDesc" class="v2-cadastre-description">全臺 22 縣市國土測繪圖資，載入極速並附帶土地資訊與歷年國土利用。</p>
+        <div id="v2CadastreBboxBar" class="v2-cadastre-bbox-bar">
+          <div class="v2-cadastre-bbox-head">
+            <span class="v2-cadastre-bbox-title">🔲 區域整片載入（臺南限定・免截圖）</span>
+            <span id="v2CadastreBboxBadge" class="v2-cadastre-bbox-badge" hidden>0 筆</span>
+          </div>
+          <div class="v2-cadastre-bbox-actions">
+            <button id="v2CadastreLoadViewportBtn" class="v2-cadastre-bbox-btn" type="button">🗺️ 載入目前視野地籍</button>
+            <button id="v2CadastreClearAreaBtn" class="v2-cadastre-bbox-btn is-clear" type="button" hidden>✕ 清除</button>
+          </div>
+          <div id="v2CadastreAreaBatchRow" class="v2-cadastre-bbox-actions is-batch-row" hidden>
+            <button id="v2CadastreAreaBookmarkAllBtn" class="v2-cadastre-bbox-btn is-save-all" type="button">⭐ 收藏全部</button>
+            <button id="v2CadastreAreaMultiBtn" class="v2-cadastre-bbox-btn is-multi" type="button" aria-pressed="false">☑️ 連點多選</button>
+          </div>
+          <p id="v2CadastreBboxHint" class="v2-cadastre-bbox-hint">放大至街道層級後點擊，1～2 秒載入臺南地籍線與地號；可點單塊收藏、一鍵「收藏全部」（上限 200 筆）或開「連點多選」挑地塊。</p>
+        </div>
         <form id="v2CadastreForm" class="v2-cadastre-form" novalidate>
           <div class="v2-cadastre-field">
-            <label for="v2CadastreCity">縣市</label>
+            <label id="v2CadastreCityLabel" for="v2CadastreCity">縣市</label>
+            <div id="v2CadastreCityFixed" class="v2-cadastre-fixed-value" aria-label="固定縣市：臺南市" hidden>臺南市 <span>固定</span></div>
             <select id="v2CadastreCity" disabled>
               <option value="">載入縣市清單中…</option>
             </select>
@@ -253,7 +284,68 @@
           </div>
         </form>
         <p id="v2CadastreStatus" class="v2-cadastre-status" aria-live="polite"></p>
+        <div id="v2CadastreFallbackWrap" class="v2-cadastre-fallback-wrap" hidden>
+          <button id="v2CadastreFallbackBtn" class="v2-cadastre-fallback-btn" type="button">⚡ 改用「🇹🇼 全臺地籍」立即重查</button>
+        </div>
         <div id="v2CadastreResult" class="v2-cadastre-result" hidden></div>
+        </div>
+        <div class="v2-tab-pane v2-cadastre-batch-pane" data-pane="batch" data-panel="cadastre" hidden>
+          <div id="v2CadastreOcrBox" class="v2-cadastre-ocr-box">
+            <input id="v2CadastreOcrFile" type="file" accept="image/*" hidden />
+            <div class="v2-cadastre-ocr-actions">
+              <button id="v2CadastreOcrPickBtn" class="v2-cadastre-ocr-btn" type="button">📷 選擇／拍攝地籍圖</button>
+              <button id="v2CadastreOcrPasteBtn" class="v2-cadastre-ocr-btn is-secondary" type="button">📋 貼上截圖</button>
+            </div>
+            <p class="v2-cadastre-ocr-hint">支援國土測繪截圖，辨識率不高，僅供娛樂參考。</p>
+            <div id="v2CadastreOcrPreviewWrap" class="v2-cadastre-ocr-preview" hidden>
+              <img id="v2CadastreOcrPreviewImg" alt="待辨識地籍圖預覽" />
+              <div id="v2CadastreOcrStatus" class="v2-cadastre-ocr-status" aria-live="polite"></div>
+            </div>
+          </div>
+          <div class="v2-cadastre-batch-fields">
+            <div class="v2-cadastre-batch-row">
+              <div class="v2-cadastre-field">
+                <label for="v2CadastreBatchCity">縣市</label>
+                <select id="v2CadastreBatchCity"><option value="">載入中…</option></select>
+              </div>
+              <div class="v2-cadastre-field">
+                <label for="v2CadastreBatchTown">鄉鎮市區</label>
+                <select id="v2CadastreBatchTown" disabled><option value="">請先選縣市</option></select>
+              </div>
+            </div>
+            <div class="v2-cadastre-field">
+              <label for="v2CadastreBatchSectionSearch">地段（可輸入關鍵字篩選）</label>
+              <input id="v2CadastreBatchSectionSearch" type="search" placeholder="輸入地段關鍵字，例如 太子廟、下湖" autocomplete="off" disabled />
+              <select id="v2CadastreBatchSection" disabled><option value="">請先選行政區</option></select>
+            </div>
+            <div class="v2-cadastre-field">
+              <div class="v2-cadastre-batch-label-row">
+                <label for="v2CadastreBatchParcels">地號清單（支援連號 <code>~</code>）</label>
+                <span class="v2-cadastre-batch-label-right">
+                  <span id="v2CadastreBatchParsedCount" class="v2-cadastre-bbox-badge">0 筆</span>
+                  <button id="v2CadastreBatchCleanBtn" class="v2-cadastre-mini-btn" type="button" title="展開連號並整理去重">🧹 整理</button>
+                  <button id="v2CadastreBatchClearBtn" class="v2-cadastre-mini-btn is-danger" type="button" title="清空地號清單與識圖預覽">✕ 清除</button>
+                </span>
+              </div>
+              <textarea id="v2CadastreBatchParcels" class="v2-cadastre-batch-textarea" rows="3" placeholder="AI 辨識會自動填入，也可手動貼上或輸入連號：&#10;例：1395~1412, 1405-1, 1440-1~1446-1"></textarea>
+            </div>
+            <div class="v2-cadastre-field">
+              <label for="v2CadastreBatchEngine">查詢引擎</label>
+              <select id="v2CadastreBatchEngine">
+                <option value="taiwan">🇹🇼 全臺極速（推薦・22 縣市皆通）</option>
+                <option value="tainan">🏛️ 臺南向量（僅限臺南市）</option>
+              </select>
+            </div>
+            <div class="v2-cadastre-actions">
+              <button id="v2CadastreBatchRunBtn" class="v2-cadastre-action" type="button">🚀 批次查詢並全部收藏</button>
+              <button id="v2CadastreBatchStopBtn" class="v2-cadastre-action is-secondary" type="button" hidden>⏹ 中止</button>
+            </div>
+            <div id="v2CadastreBatchProgress" class="v2-sync-progress" hidden>
+              <div class="v2-sync-progress-bar"><div id="v2CadastreBatchProgressFill" class="v2-sync-progress-fill"></div></div>
+              <span id="v2CadastreBatchProgressText" class="v2-sync-progress-text"></span>
+            </div>
+            <div id="v2CadastreBatchSummary" class="v2-cadastre-batch-summary" hidden></div>
+          </div>
         </div>
         <div class="v2-tab-pane" data-pane="bookmarks" data-panel="cadastre" hidden>
           <div class="v2-bookmark-toolbar">
@@ -277,7 +369,17 @@
       </div>
     </section>
 
+    <div id="v2CadastreMultiBar" class="v2-cadastre-multi-bar" role="region" aria-label="區域地籍連點多選工具列" hidden>
+      <div class="v2-cadastre-multi-info">☑️ 多選模式：已選 <strong id="v2CadastreMultiCount">0</strong> 筆<span class="v2-cadastre-multi-sub">（點地塊選取／取消）</span></div>
+      <div class="v2-cadastre-multi-btns">
+        <button id="v2CadastreMultiSaveBtn" class="v2-cadastre-multi-btn is-primary" type="button" disabled>⭐ 收藏所選 (0)</button>
+        <button id="v2CadastreMultiClearBtn" class="v2-cadastre-multi-btn" type="button" disabled>🧹 清選</button>
+        <button id="v2CadastreMultiExitBtn" class="v2-cadastre-multi-btn is-exit" type="button">✕ 結束</button>
+      </div>
+    </div>
+
     <section id="v2AddressPanel" class="v2-address-panel" aria-hidden="true" aria-label="門牌地址查詢">
+      <div class="panel-drag-handle" aria-hidden="true"><span class="panel-drag-handle-bar"></span></div>
       <div class="v2-address-inner">
         <header class="v2-address-head">
           <span class="v2-address-title">🏠 門牌地址查詢</span>
@@ -319,6 +421,7 @@
     </section>
 
     <section id="v2BatchMeterPanel" class="v2-batch-panel" aria-hidden="true" aria-label="批次電表清單標記">
+      <div class="panel-drag-handle" aria-hidden="true"><span class="panel-drag-handle-bar"></span></div>
       <div class="v2-batch-inner">
         <header class="v2-batch-head">
           <span class="v2-batch-title">📋 批次電表清單標記</span>
@@ -386,14 +489,7 @@
               <span class="v2-batch-master-stat">共 <strong id="batchTotalCount">0</strong>（🏠<strong id="batchDoorplateCount">0</strong>·⚡<strong id="batchGridCount">0</strong>）</span>
             </summary>
             <div class="panel-fold-body">
-              <!-- 第 1 排：地圖視角與清空 -->
-              <div class="v2-batch-trio-row">
-                <button id="batchFitBoundsBtn" class="v2-batch-trio-btn" type="button" title="將地圖縮放至涵蓋此批次全部標記點位，並自動切換為「全部顯示」（已跑＋待跑一併檢視）且隱藏底圖設備標籤">🔍 全體視野</button>
-                <button id="batchToggleBgLabelsBtn" class="v2-batch-trio-btn is-active" type="button" title="點擊切換底圖設備標籤與桿名點位">👁️ 設備標籤</button>
-                <button id="batchClearAllBtn" class="v2-batch-patrol-clear-btn" type="button" title="清空此批次所有定位標記與資料">🗑️ 清空清單</button>
-              </div>
-
-              <!-- 第 2 排：匯出與清單分享 -->
+              <!-- 第 1 排：匯出與清單分享 -->
               <div class="v2-batch-export-grid" id="batchExportGrid">
                 <button id="batchA4ReportBtn" class="btn-action" style="background:#0284c7;color:#fff;font-weight:700;" type="button" title="產出 A4 巡查報告並直接開啟電腦列印 / 另存 PDF">🖨️ A4 巡查報告</button>
                 <button id="batchExportZipBtn" class="btn-action" style="background:#7c3aed;color:#fff;font-weight:700;" type="button" title="整批打包下載全部現場照片 (依電號命名) 與離線互動排版報告 HTML">📦 打包報告 ZIP</button>
@@ -441,13 +537,20 @@
                     <span class="batch-a4-rotate-text">🔄 報表照片智慧轉向放大 <small>(印紙本推薦)</small></span>
                   </label>
                   <div class="folder-btn-group v2-batch-adv-local-row">
-                    <button id="batchToggleLabelsBtn" class="btn-action v2-batch-trio-btn is-active" type="button" title="點擊顯示或隱藏批次電表本身的地址標籤與定位標記">🏷️ 地址標籤</button>
+                    <button id="batchToggleLabelsBtn" class="btn-action v2-batch-trio-btn is-active" type="button" title="切換批次標籤模式：自動 → 只圖標 → 全隱藏">🏷️ 標籤自動</button>
                     <button id="batchDownloadJsonBtn" class="btn-action btn-export-zip" type="button" title="下載本機備份檔 (.zip 含相片或 .json，免登入)">💾 下載備份檔</button>
                     <button id="batchRestoreJsonBtn" class="btn-action btn-add-folder" type="button" title="讀取本機備份檔 (.json 或 .zip 完整含照片備份)">📂 讀取備份檔</button>
                     <input type="file" id="batchJsonFileInput" accept=".json,.zip,application/zip" style="display:none;" />
                   </div>
+                  <div style="margin-top:6px;">
+                    <button id="batchClearDoorplateCacheBtn" class="btn-action" type="button" style="width:100%;background:#f8fafc;color:#475569;border:1px solid #cbd5e1;font-size:12px;" title="清除瀏覽器內已快取的電子門牌座標（不影響照片與清單，下次解析將重新查詢最新門牌）">🧹 清除本機門牌定位快取</button>
+                  </div>
                 </div>
               </details>
+
+              <div id="batchClearAllSection" class="v2-batch-clear-footer">
+                <button id="batchClearAllBtn" class="v2-batch-patrol-clear-btn" type="button" title="清空此批次所有定位標記與資料">🗑️ 清空清單</button>
+              </div>
 
               <div id="batchShareExitSection" style="display:none;margin-top:6px;padding-top:6px;border-top:1px dashed #cbd5e1;">
                 <button id="batchExitShareBtn" type="button" class="batch-share-exit-safe-btn" title="退出此分享派工任務，並可選擇保留暫存相片或一併清除">🚪 退出本次派工巡查</button>
@@ -455,11 +558,11 @@
             </div>
           </details>
 
-          <!-- 常駐精簡列 1：巡檢進度 + 隱藏已跑 + 篩選 + 精簡/完整模式切換 -->
+          <!-- 常駐精簡列 1：巡檢進度 (可點擊篩選) + 隱藏已跑 + 篩選 + 精簡/完整模式切換 -->
           <div id="batchPatrolBar" class="v2-batch-patrol-bar">
-            <div class="v2-batch-patrol-stats">
-              <span class="v2-batch-patrol-pill is-pending" title="剩餘待巡檢電表數">待跑 <strong id="batchPendingCount">0</strong></span>
-              <span class="v2-batch-patrol-pill is-done" title="已完成巡檢電表數">已跑 <strong id="batchDoneCount">0</strong></span>
+            <div class="v2-batch-patrol-stats" id="batchPatrolFilterGroup" role="group" aria-label="巡檢進度快速篩選">
+              <button type="button" id="batchPatrolPendingBtn" class="v2-batch-patrol-pill is-pending" data-patrol-filter="pending" aria-pressed="false" title="點擊只看「待跑」電表（再點一次取消）">待跑 <strong id="batchPendingCount">0</strong></button>
+              <button type="button" id="batchPatrolDoneBtn" class="v2-batch-patrol-pill is-done" data-patrol-filter="done" aria-pressed="false" title="點擊只看「已跑」電表（可搭配下方「未拍」看已跑未拍照；再點一次取消）">已跑 <strong id="batchDoneCount">0</strong></button>
             </div>
             <div class="v2-batch-patrol-actions">
               <button id="batchToggleHideDoneBtn" class="v2-batch-patrol-toggle-btn is-active" type="button" title="點擊切換顯示或隱藏已跑點位">
@@ -474,32 +577,36 @@
             </div>
           </div>
 
-          <!-- 常駐精簡列 2：單行四等分拍照狀態快速篩選膠囊 -->
-          <div id="batchPhotoFilterRow" class="batch-photo-filter-row" role="group" aria-label="拍照狀態快速篩選">
+          <!-- 常駐精簡列 2：單行五等分狀態快速篩選膠囊 -->
+          <div id="batchPhotoFilterRow" class="batch-photo-filter-row" role="group" aria-label="拍照與巡檢狀態快速篩選">
             <button type="button" class="batch-photo-filter-pill is-active" data-photo-filter="all" title="顯示全部電表">全部 <span class="batch-pf-cnt" id="batchPfAll">0</span></button>
             <button type="button" class="batch-photo-filter-pill" data-photo-filter="no_photo" title="只看尚未拍照的電表">未拍 <span class="batch-pf-cnt" id="batchPfNo">0</span></button>
             <button type="button" class="batch-photo-filter-pill" data-photo-filter="has_photo" title="只看已拍照的電表">已拍 <span class="batch-pf-cnt" id="batchPfHas">0</span></button>
             <button type="button" class="batch-photo-filter-pill" data-photo-filter="today_photo" title="只看今日有拍照的電表">今日 <span class="batch-pf-cnt" id="batchPfToday">0</span></button>
+            <button type="button" class="batch-photo-filter-pill is-not-found-pill" data-photo-filter="not_found" title="只看標記為找不到的電表">找不到 <span class="batch-pf-cnt" id="batchPfNotFound">0</span></button>
           </div>
 
-          <!-- 常駐精簡列 3：單行快速搜尋（支援免打 "-" 搜電號、序號、地址、圖號、桿名） -->
+          <!-- 常駐精簡列 3：單行快速搜尋（支援免打 "-" 搜電號、序號、地址、圖號、桿名、備註） -->
           <div id="batchQuickSearchRow" class="batch-quick-search-row">
             <span class="batch-quick-search-icon" aria-hidden="true">🔍</span>
-            <input id="batchQuickSearchInput" class="batch-quick-search-input" type="search" inputmode="search" autocomplete="off" spellcheck="false" placeholder="搜電號(免打-) / 序號 / 地址 / 桿名…" aria-label="搜尋批次清單電號或地址" />
+            <input id="batchQuickSearchInput" class="batch-quick-search-input" type="search" inputmode="search" autocomplete="off" spellcheck="false" placeholder="搜電號(免打-) / 地址 / 桿名 / 備註…" aria-label="搜尋批次清單電號或地址" />
             <span id="batchQuickSearchCount" class="batch-quick-search-count" hidden></span>
             <button id="batchQuickSearchClearBtn" class="batch-quick-search-clear" type="button" title="清除搜尋" aria-label="清除搜尋" hidden>✕</button>
           </div>
 
           <!-- 篩選生效時顯示之狀態提示列 -->
-          <div id="batchFilterActiveBar" style="display:none;align-items:center;justify-content:space-between;background:#ecfdf5;border:1px solid #a7f3d0;border-radius:6px;padding:4px 8px;margin:0;font-size:11px;color:#065f46;">
-            <span>🌪️ 篩選生效中：顯示 <strong id="batchFilterVisibleCount">0</strong> / <span id="batchFilterTotalCount">0</span> 筆</span>
-            <button id="batchFilterResetQuickBtn" type="button" style="background:none;border:none;color:#dc2626;font-size:11px;cursor:pointer;font-weight:700;text-decoration:underline;">✕ 重設篩選</button>
+          <div id="batchFilterActiveBar" style="display:none;align-items:center;justify-content:space-between;gap:6px;background:#ecfdf5;border:1px solid #a7f3d0;border-radius:6px;padding:4px 8px;margin:0;font-size:11px;color:#065f46;">
+            <span style="min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">🌪️ 篩選：<strong id="batchFilterVisibleCount">0</strong> / <span id="batchFilterTotalCount">0</span> 筆</span>
+            <div style="display:flex;align-items:center;gap:6px;flex:0 0 auto;">
+              <button id="batchFilterModeQuickBtn" class="v2-filter-active-mode-btn" type="button" title="切換地圖顯示模式：只看符合 / 高亮顯示全部">🙈 只看符合</button>
+              <button id="batchFilterResetQuickBtn" type="button" style="background:none;border:none;color:#dc2626;font-size:11px;cursor:pointer;font-weight:700;text-decoration:underline;white-space:nowrap;">✕ 重設</button>
+            </div>
           </div>
 
           <div id="batchMeterList" class="v2-batch-list"></div>
         </div>
 
-        <p class="v2-cadastre-disclaimer" style="margin-top:auto;padding-top:6px;">定位結果依公部門電子門牌與台電圖資反推，僅供工作查對與巡檢導航參考。 · <span style="font-weight:700;color:#0f766e;">v2.8.34</span></p>
+        <p class="v2-cadastre-disclaimer" style="margin-top:auto;padding-top:6px;">定位結果依公部門電子門牌與台電圖資反推，僅供工作查對與巡檢導航參考。 · <span style="font-weight:700;color:#0f766e;">v2.8.80</span></p>
       </div>
     </section>
 
@@ -584,8 +691,8 @@
       <aside id="panel" class="panel is-collapsed">
         <div id="panelDragHandle" class="panel-drag-handle" aria-hidden="true"><span class="panel-drag-handle-bar"></span></div>
         <header class="panel-head">
-          <div class="panel-title"><h1>全台土木設備分布地圖</h1></div>
-          <button id="panelCloseButton" class="panel-collapse-button" type="button" aria-label="收合巡檢紀錄面板" title="收合巡檢紀錄面板">▼</button>
+          <div class="panel-title"><h1>🛠️ 設備巡檢</h1></div>
+          <button id="panelCloseButton" class="panel-collapse-button" type="button" aria-label="收合巡檢紀錄面板" title="收合巡檢紀錄面板">×</button>
         </header>
         <nav class="tab-nav">
           <button class="tab-btn is-active" id="tabRecordsBtn">📋 巡視紀錄</button>
@@ -596,10 +703,6 @@
 
         <div id="tabStats" class="tab-content" style="flex-direction:column; min-height:0;">
           <div id="defectStatsContent" style="flex:1; overflow-y:auto; padding:14px 18px;"></div>
-          <div style="flex-shrink:0; display:flex; justify-content:flex-end; gap:6px; padding:8px 12px; border-top:1px solid var(--line); background:#fff;">
-            <button id="statsScrollTopBtn" style="min-height:32px; padding:0 14px; font-size:13px; background:#f1f5f9; color:var(--accent-dark); border:1px solid var(--line); border-radius:20px; font-weight:bold;">▲ 頂部</button>
-            <button id="statsScrollBotBtn" style="min-height:32px; padding:0 14px; font-size:13px; background:#f1f5f9; color:var(--accent-dark); border:1px solid var(--line); border-radius:20px; font-weight:bold;">▼ 底部</button>
-          </div>
         </div>
 
         <div id="tabPhotos" class="tab-content" style="flex-direction:column; min-height:0;">
@@ -624,16 +727,12 @@
             </div>
             <div id="photoBrowserGrid" class="photo-browser-grid"></div>
           </div>
-          <div class="tab-scroll-controls" aria-label="照片瀏覽捲動控制">
-            <button id="photoScrollTopBtn" type="button">▲ 頂部</button>
-            <button id="photoScrollBotBtn" type="button">▼ 底部</button>
-          </div>
         </div>
 
         <div id="tabRecords" class="tab-content is-active">
           <section class="folders-section" aria-label="巡視紀錄">
             <details class="panel-fold" id="recordsToolsFold">
-              <summary>🧰 資料備份與還原</summary>
+              <summary>⚙️ 備份・同步・儲存空間</summary>
               <div class="panel-fold-body">
                 <div class="folder-btn-group">
                   <button id="addFolderBtn" class="btn-action btn-add-folder">+ 新增最上層資料夾</button>
@@ -657,11 +756,7 @@
                   <div class="v2-sync-progress-bar"><div id="backupProgressFill" class="v2-sync-progress-fill"></div></div>
                   <span id="backupProgressText" class="v2-sync-progress-text"></span>
                 </div>
-              </div>
-            </details>
-            <details class="panel-fold" id="storageHealthFold">
-              <summary>💾 資料儲存空間</summary>
-              <div class="panel-fold-body">
+                <div class="records-tools-divider"></div>
                 <section class="storage-health" aria-label="裝置儲存狀態">
                   <div class="storage-health-head">
                     <strong>裝置儲存</strong>
@@ -704,12 +799,20 @@
                 <button id="batchDeleteBtn" style="background:#dc2626; color:white; border:none; padding:6px 12px; border-radius:4px; font-size:12px; font-weight:bold; cursor:pointer; min-height:0;">刪除 🗑️</button>
               </div>
             </div>
+            <div class="records-filter-bar" role="search" aria-label="搜尋巡視紀錄">
+              <input id="recordsSearchInput" type="search" placeholder="🔍 搜設備 / 圖號 / 不良項目…" autocomplete="off" />
+              <select id="recordsUrgencyFilter" aria-label="依緩急篩選">
+                <option value="">全部緩急</option>
+                <option value="A">A:極嚴重</option>
+                <option value="B">B:次嚴重</option>
+                <option value="C">C:較輕</option>
+                <option value="D">D:當場處理</option>
+                <option value="CORR">⚠️ 圖號不符</option>
+              </select>
+              <button id="recordsFilterClearBtn" type="button" class="records-filter-clear" hidden title="清除篩選" aria-label="清除篩選">✕</button>
+            </div>
             <div id="folderList" class="folder-list"></div>
           </section>
-          <div style="flex-shrink:0; display:flex; justify-content:flex-end; gap:6px; padding:8px 12px; border-top:1px solid var(--line); background:#fff;">
-            <button id="scrollTopBtn" style="min-height:32px; padding:0 14px; font-size:13px; background:#f1f5f9; color:var(--accent-dark); border:1px solid var(--line); border-radius:20px; font-weight:bold;">▲ 頂部</button>
-            <button id="scrollBotBtn" style="min-height:32px; padding:0 14px; font-size:13px; background:#f1f5f9; color:var(--accent-dark); border:1px solid var(--line); border-radius:20px; font-weight:bold;">▼ 底部</button>
-          </div>
         </div>
 
         <div id="tabEdit" class="tab-content" style="flex-direction:column; min-height:0;">
@@ -721,6 +824,7 @@
                 <div id="editUnsavedBadge" class="edit-unsaved-badge" hidden>尚有未儲存變更</div>
               </div>
               <div id="editPanelActions" style="display:none; flex-direction:row; gap:6px; flex-shrink:0; align-items:center;">
+                <button type="button" id="sidebarPeekMapBtn" class="edit-peek-map-btn" title="暫時收合面板查看地圖">🗺️ 看地圖</button>
                 <a id="sidebarNavBtn" href="#" target="_blank" rel="noopener" style="display:inline-flex; align-items:center; gap:4px; padding:4px 8px; background:#eef8f9; color:var(--accent-dark); border:1px solid var(--line); border-radius:4px; text-decoration:none; font-size:12px; font-weight:bold; transition:0.2s;" onmouseover="this.style.background='var(--accent)'; this.style.color='#fff';" onmouseout="this.style.background='#eef8f9'; this.style.color='var(--accent-dark)';">🗺️ 導航</a>
               </div>
             </div>
@@ -733,19 +837,6 @@
 
           <div id="editFormScrollArea" style="flex:1; overflow-y:auto; padding:14px 18px; position:relative;">
             <div id="editFormContainer" style="display:none; flex-direction:column; gap:8px;">
-              <label style="font-size:12px; font-weight:bold;">🏷️ 設備名稱
-                <input id="sidebar-name-input" type="text" style="width:100%; min-height:32px; padding:4px 8px; font-size:13px; margin-top:3px; border:1px solid #ccc; border-radius:4px; box-sizing:border-box;">
-              </label>
-              <div style="margin-top:4px; padding:6px; background:#fef2f2; border:1px dashed #fca5a5; border-radius:4px;">
-                <label style="display:flex; align-items:center; gap:6px; cursor:pointer;">
-                  <input type="checkbox" id="sidebar-correction-flag" style="width:16px; height:16px; cursor:pointer;">
-                  <span style="font-size:12px; color:#b91c1c; font-weight:bold;">⚠️ 現場圖號座標不符</span>
-                </label>
-                <div id="sidebar-correct-code-container" style="display:none; margin-top:6px; gap:4px;">
-                  <input type="text" id="sidebar-correct-code-input" placeholder="請填寫正確的圖號座標..." style="width:100%; min-height:28px; padding:4px 8px; font-size:12px; border:1px solid #fca5a5; border-radius:4px; box-sizing:border-box;">
-                  <button type="button" id="btn-fill-gps-code" style="white-space:nowrap; background:#fee2e2; color:#b91c1c; border:1px solid #fca5a5; border-radius:4px; font-size:12px; padding:0 8px; cursor:pointer; font-weight:bold; transition:all 0.2s;">📍 定位帶入</button>
-                </div>
-              </div>
               <div style="display:flex; gap:8px;">
                 <label style="font-size:12px; font-weight:bold; flex:2;">📁 存入資料夾
                   <select id="sidebar-folder" style="width:100%; min-height:32px; padding:4px 6px; font-size:13px; margin-top:3px; border:1px solid #ccc; border-radius:4px;"></select>
@@ -759,26 +850,12 @@
                   </select>
                 </label>
               </div>
-              <div style="display:flex; align-items:center; justify-content:space-between; margin-top:8px;">
+              <div style="display:flex; align-items:center; justify-content:space-between; margin-top:6px;">
                 <label style="font-size:12px; font-weight:bold;">🔧 不良項目</label>
                 <button type="button" id="defectEditToggle" style="border:1px dashed #94a3b8; background:#f8fafc; color:#475569; font-size:12px; font-weight:bold; padding:4px 10px; border-radius:4px; cursor:pointer;">✎ 編輯選項</button>
               </div>
               <input type="text" id="sidebar-defect-input" placeholder="輸入或點選標籤" style="width:100%; min-height:28px; padding:4px 8px; font-size:12px; border:1px solid #94a3b8; border-radius:4px; box-sizing:border-box; margin-top:3px;">
               <div id="sidebar-defect-groups"></div>
-              <label style="font-size:12px; font-weight:bold; margin-top:8px;">🎨 地圖圖示</label>
-              <div style="display:flex; align-items:center; justify-content:space-between; margin-top:3px; background:#f8fafc; border:1px solid #cbd5e1; border-radius:6px; padding:8px 10px;">
-                <div style="display:flex; align-items:center; gap:8px;">
-                  <span id="icon-status-text" style="font-size:13px; color:var(--text); font-weight:bold;">自動判斷：</span>
-                  <div id="sidebar-icon-current-display" class="preview-badge" style="background-color:#0f766e; font-size:15px; min-width:32px; height:32px; border-radius:16px; box-shadow:0 2px 5px rgba(0,0,0,0.2); display:flex; justify-content:center; align-items:center; color:#fff; font-weight:900; transition: background 0.3s;">📍</div>
-                </div>
-                <div style="display:flex; gap:6px;">
-                  <button type="button" id="sidebar-icon-auto-btn" style="display:none; border:1px solid #cbd5e1; background:#fff; color:var(--accent-dark); font-size:12px; font-weight:bold; padding:4px 8px; border-radius:4px; cursor:pointer; min-height:28px;">↺ 恢復自動</button>
-                  <button type="button" id="toggle-manual-icon-btn" style="border:1px dashed var(--accent); background:transparent; color:var(--accent); font-size:12px; font-weight:bold; padding:4px 8px; border-radius:4px; cursor:pointer; min-height:28px; transition:all 0.2s;">✎ 手動修改</button>
-                </div>
-              </div>
-              <input type="hidden" id="sidebar-icon-input" value="">
-              <div id="sidebar-icon-groups" style="display:none; border:1px solid var(--line); border-radius:6px; padding:8px; background:#fff; margin-top:6px; flex-direction:column; gap:6px;">
-              </div>
               <section class="photo-panel" aria-label="巡檢照片">
                 <div class="photo-panel-head">
                   <div>
@@ -794,14 +871,45 @@
                 <input id="photoInput" type="file" accept="image/*" multiple style="display:none">
                 <div id="photoStrip" class="photo-strip"></div>
               </section>
+              <details id="editAdvancedFold" class="panel-fold edit-advanced-fold">
+                <summary id="editAdvancedSummary">
+                  <span>⚙️ 進階（設備名稱・圖號修正・圖示）</span>
+                  <span id="editAdvancedBadge" class="edit-advanced-badge" hidden></span>
+                </summary>
+                <div class="panel-fold-body edit-advanced-body">
+                  <label style="font-size:12px; font-weight:bold;">🏷️ 設備名稱
+                    <input id="sidebar-name-input" type="text" style="width:100%; min-height:32px; padding:4px 8px; font-size:13px; margin-top:3px; border:1px solid #ccc; border-radius:4px; box-sizing:border-box;">
+                  </label>
+                  <div style="margin-top:2px; padding:6px; background:#fef2f2; border:1px dashed #fca5a5; border-radius:4px;">
+                    <label style="display:flex; align-items:center; gap:6px; cursor:pointer;">
+                      <input type="checkbox" id="sidebar-correction-flag" style="width:16px; height:16px; cursor:pointer;">
+                      <span style="font-size:12px; color:#b91c1c; font-weight:bold;">⚠️ 現場圖號座標不符</span>
+                    </label>
+                    <div id="sidebar-correct-code-container" style="display:none; margin-top:6px; gap:4px;">
+                      <input type="text" id="sidebar-correct-code-input" placeholder="請填寫正確的圖號座標..." style="width:100%; min-height:28px; padding:4px 8px; font-size:12px; border:1px solid #fca5a5; border-radius:4px; box-sizing:border-box;">
+                      <button type="button" id="btn-fill-gps-code" style="white-space:nowrap; background:#fee2e2; color:#b91c1c; border:1px solid #fca5a5; border-radius:4px; font-size:12px; padding:0 8px; cursor:pointer; font-weight:bold; transition:all 0.2s;">📍 定位帶入</button>
+                    </div>
+                  </div>
+                  <label style="font-size:12px; font-weight:bold; margin-top:2px;">🎨 地圖圖示</label>
+                  <div style="display:flex; align-items:center; justify-content:space-between; background:#f8fafc; border:1px solid #cbd5e1; border-radius:6px; padding:8px 10px;">
+                    <div style="display:flex; align-items:center; gap:8px;">
+                      <span id="icon-status-text" style="font-size:13px; color:var(--text); font-weight:bold;">自動判斷：</span>
+                      <div id="sidebar-icon-current-display" class="preview-badge" style="background-color:#0f766e; font-size:15px; min-width:32px; height:32px; border-radius:16px; box-shadow:0 2px 5px rgba(0,0,0,0.2); display:flex; justify-content:center; align-items:center; color:#fff; font-weight:900; transition: background 0.3s;">📍</div>
+                    </div>
+                    <div style="display:flex; gap:6px;">
+                      <button type="button" id="sidebar-icon-auto-btn" style="display:none; border:1px solid #cbd5e1; background:#fff; color:var(--accent-dark); font-size:12px; font-weight:bold; padding:4px 8px; border-radius:4px; cursor:pointer; min-height:28px;">↺ 恢復自動</button>
+                      <button type="button" id="toggle-manual-icon-btn" style="border:1px dashed var(--accent); background:transparent; color:var(--accent); font-size:12px; font-weight:bold; padding:4px 8px; border-radius:4px; cursor:pointer; min-height:28px; transition:all 0.2s;">✎ 手動修改</button>
+                    </div>
+                  </div>
+                  <input type="hidden" id="sidebar-icon-input" value="">
+                  <div id="sidebar-icon-groups" style="display:none; border:1px solid var(--line); border-radius:6px; padding:8px; background:#fff; margin-top:4px; flex-direction:column; gap:6px;">
+                  </div>
+                </div>
+              </details>
             </div>
           </div>
-          <div style="flex-shrink:0; display:flex; justify-content:space-between; align-items:center; padding:8px 12px; border-top:1px solid var(--line); background:#fff; gap:8px; z-index:10; box-shadow:0 -2px 10px rgba(0,0,0,0.05);">
-            <div style="display:flex; gap:6px;">
-              <button id="editScrollTopBtn" style="min-height:32px; padding:0 12px; font-size:12px; background:#f1f5f9; color:var(--accent-dark); border:1px solid var(--line); border-radius:20px; font-weight:bold;">▲</button>
-              <button id="editScrollBotBtn" style="min-height:32px; padding:0 12px; font-size:12px; background:#f1f5f9; color:var(--accent-dark); border:1px solid var(--line); border-radius:20px; font-weight:bold;">▼</button>
-            </div>
-            <button id="sidebarSaveBtn" class="btn-save-record" style="margin-top:0; width:auto; flex-grow:1;" disabled>💾 儲存紀錄</button>
+          <div style="flex-shrink:0; display:flex; justify-content:stretch; align-items:center; padding:8px 12px; border-top:1px solid var(--line); background:#fff; gap:8px; z-index:10; box-shadow:0 -2px 10px rgba(0,0,0,0.05);">
+            <button id="sidebarSaveBtn" class="btn-save-record" style="margin-top:0; width:100%; flex-grow:1;" disabled>💾 儲存紀錄</button>
           </div>
         </div>
       </aside>
@@ -816,6 +924,9 @@
           <span id="tpcGridReadoutMeta" class="tpc-grid-readout-meta">開啟圖號網格後，放大地圖查看分割線</span>
         </section>
         <button id="locateButton" class="map-locate-button" type="button" aria-label="定位目前位置" aria-pressed="false" title="定位目前位置">⌖</button>
+        <button id="batchLabelModeFab" class="map-locate-button batch-label-mode-fab is-mode-auto" type="button" hidden aria-label="圖面標記快控" aria-expanded="false" aria-controls="markerOverlayPopover" title="圖面標記快控（點擊展開）"><span class="batch-label-mode-fab-icon">👁️</span><span class="batch-label-mode-fab-text">標記</span></button>
+        <button id="batchFitBoundsBtn" class="map-locate-button batch-fit-bounds-fab" type="button" hidden aria-label="智慧全視野" title="智慧全視野：縮放至目前所有可見標記範圍"><span class="batch-label-mode-fab-icon">🔍</span><span class="batch-label-mode-fab-text">全視野</span></button>
+        <section id="markerOverlayPopover" class="marker-overlay-popover" aria-label="圖面標記快控" hidden></section>
         <section id="locationInfoPanel" class="location-info-panel" aria-live="off" data-state="idle" hidden>
           <div class="location-info-head">
             <div class="location-info-title-wrap">
@@ -872,15 +983,16 @@
 
     <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" integrity="sha384-cxOPjt7s7Iz04uaHJceBmS+qpjv2JkIHNVcuOrM+YHwZOmJGBXI00mdUXEq65HTH" crossorigin="anonymous"></script>
 
-        <script src="panel-mutex.js"></script>
-    <script type="module" src="./src/main.js?v=2.8.34"></script>
-    <script src="cadastre-config.js"></script>
+        <script src="panel-mutex.js?v=2.8.80"></script>
+    <script type="module" src="./src/main.js?v=2.8.80"></script>
+    <script src="cadastre-config.js?v=2.8.80"></script>
     <script src="src/utils/app-db.js"></script>
     <script src="src/utils/bookmark-db.js?v=2.6.3"></script>
-    <script src="cadastre.js"></script>
-    <script src="address-search.js?v=2.6.13"></script>
-    <script src="batch-meter.js?v=2.8.34"></script>
-    <script src="sync.js"></script>
+    <script src="cadastre.js?v=2.8.80"></script>
+    <script src="address-search.js?v=2.8.80"></script>
+    <script src="batch-meter.js?v=2.8.80"></script>
+    <script src="map-markers-hub.js?v=2.8.80"></script>
+    <script src="sync.js?v=2.8.80"></script>
     <script>
     /* 版本對帳：主程式 5 秒內沒開機（舊 JS 配新殼 / 載入失敗）就跳橫幅請重整，
        避免新介面點不動。慢網路有 5 秒寬限，不會誤報。 */

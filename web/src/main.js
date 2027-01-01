@@ -2,6 +2,11 @@ import "./modules/modal.js";
 import "./modules/coords.js";
 import "./modules/constants.js";
 import { createPMTilesLayer } from "./pmtiles_layer.js";
+import {
+  INSPECTION_CARD_FILE,
+  createInspectionCardDetailHtml,
+  createInspectionCardHtml,
+} from "./modules/inspection-report.js";
 const { STORAGE_KEY, LEGACY_STORAGE_KEYS, PHOTO_DB_NAME, PHOTO_DB_VERSION, PHOTO_STORE_NAME, DRAFT_STORE_NAME, APP_DATA_STORE_NAME,
         DRAFT_ACTIVE_ID, EQUIPMENT_CACHE_ID, BACKUP_SUMMARY_KEY, BACKUP_FORMAT_VERSION, MAX_DIRECT_POINTS, MAX_ROUTE_POINTS } = window;
 // 開機旗標：index.html 內聯腳本用它判斷主程式是否成功載入（版本錯位時提示重整）
@@ -70,7 +75,25 @@ window.__appBooted = true;
         const isOpen = !inspectionPanel.classList.contains("is-collapsed");
         panelToggle.setAttribute("aria-expanded", String(isOpen));
         panelToggle.classList.toggle("is-active", isOpen);
-        panelToggle.title = isOpen ? "收合面板" : "展開面板";
+        panelToggle.title = isOpen ? "收合巡檢面板" : "展開巡檢面板";
+      }
+
+      function syncEditAdvancedFold({ autoOpen = false, point = null } = {}) {
+        const fold = document.getElementById("editAdvancedFold");
+        const badge = document.getElementById("editAdvancedBadge");
+        const needCorr = !!document.getElementById("sidebar-correction-flag")?.checked;
+        const customIcon = !!document.getElementById("sidebar-icon-input")?.value?.trim();
+        const isManualPoint = Boolean(point && (!point.code || !point.name || point.name === "手動新增設備"));
+        const parts = [];
+        if (needCorr) parts.push("圖號不符");
+        if (customIcon) parts.push("自訂圖示");
+        if (badge) {
+          badge.textContent = parts.join("・");
+          badge.hidden = parts.length === 0;
+        }
+        if (fold && autoOpen) {
+          fold.open = Boolean(needCorr || customIcon || isManualPoint);
+        }
       }
 
       function syncMapSearchState() {
@@ -152,13 +175,13 @@ window.__appBooted = true;
         const willOpen = layerMenuPanel?.hidden !== false;
         if (!layerMenuPanel || !layerMenuToggle) return;
         if (willOpen) {
-          if (window.__closeAllPanelsExcept) {
+          if (!collapsePanelControl()) return;
+          if (typeof window.__closeAllPanelsExcept === "function") {
             window.__closeAllPanelsExcept("layer");
           } else {
             closeMapSearchPanel();
             closeAddressPanel();
             window.__closeSyncPanel && window.__closeSyncPanel();
-            if (!collapsePanelControl()) return;
           }
           document.dispatchEvent(new CustomEvent("v2-layer-open"));
         }
@@ -196,18 +219,21 @@ window.__appBooted = true;
         disableRouteLayerForTools();
         const willOpen = !mapSearchPanel.classList.contains("is-open");
         if (willOpen) {
-          if (window.__closeAllPanelsExcept) {
+          if (!collapsePanelControl()) return;
+          if (typeof window.__closeAllPanelsExcept === "function") {
             window.__closeAllPanelsExcept("search");
           } else {
             closeLayerMenu();
             window.__closeSyncPanel && window.__closeSyncPanel();
             closeAddressPanel();
-            if (!collapsePanelControl()) return;
           }
           document.dispatchEvent(new CustomEvent("v2-search-open"));
         }
         mapSearchPanel.classList.toggle("is-open", willOpen);
         syncMapSearchState();
+        if (willOpen && !window.matchMedia?.("(pointer: coarse)").matches) {
+          window.setTimeout(() => document.getElementById("searchInput")?.focus(), 60);
+        }
       });
       document.getElementById("mapSearchClose").addEventListener("click", () => {
         closeMapSearchPanel();
@@ -425,8 +451,9 @@ window.__appBooted = true;
         }).join("");
         document.getElementById("sidebar-icon-groups").innerHTML = groupsHtml;
 
-        document.getElementById('editScrollTopBtn').addEventListener('click', () => { document.getElementById('editFormScrollArea').scrollTo({ top: 0, behavior: 'smooth' }); });
-        document.getElementById('editScrollBotBtn').addEventListener('click', () => { const el = document.getElementById('editFormScrollArea'); el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' }); });
+        document.getElementById('editScrollTopBtn')?.addEventListener('click', () => { document.getElementById('editFormScrollArea').scrollTo({ top: 0, behavior: 'smooth' }); });
+        document.getElementById('editScrollBotBtn')?.addEventListener('click', () => { const el = document.getElementById('editFormScrollArea'); el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' }); });
+        document.getElementById('sidebarPeekMapBtn')?.addEventListener('click', () => setPanelCollapsed(true));
 
         // 桌機的拍照鈕跟相簿鈕開的是同一個檔案對話框（還只能單選），直接隱藏；手機保留直達相機
         function isMobilePhotoDevice() {
@@ -553,14 +580,29 @@ window.__appBooted = true;
           });
           const toolsFold = document.getElementById("recordsToolsFold");
           if (toolsFold) {
-            const collapseToolsFold = () => {
-              if (toolsFold.open) {
-                toolsFold.open = false;
-                try { localStorage.setItem("recordsToolsOpen", "0"); } catch { /* ignore */ }
+            const scrollEl = document.querySelector("#tabRecords .folders-section");
+            const isRecordsToolsBusy = () => {
+              const progress = document.getElementById("backupProgress");
+              return Boolean(progress && !progress.hidden);
+            };
+            let lastScrollTop = scrollEl ? scrollEl.scrollTop : 0;
+            const collapseToolsFold = ({ compensate = false } = {}) => {
+              if (!toolsFold.open || isRecordsToolsBusy()) return false;
+              const anchorEl = (compensate && scrollEl) ? toolsFold.nextElementSibling : null;
+              const anchorBeforeTop = anchorEl ? anchorEl.getBoundingClientRect().top : null;
+              toolsFold.open = false;
+              try { localStorage.setItem("recordsToolsOpen", "0"); } catch { /* ignore */ }
+              if (anchorEl && anchorBeforeTop !== null && scrollEl) {
+                const anchorShift = anchorEl.getBoundingClientRect().top - anchorBeforeTop;
+                if (Math.abs(anchorShift) > 0.5) {
+                  scrollEl.scrollTop = Math.max(0, scrollEl.scrollTop + anchorShift);
+                }
+                lastScrollTop = scrollEl.scrollTop;
               }
+              return true;
             };
             toolsFold.querySelectorAll("button").forEach(btn => {
-              if (btn.id === "driveBackupBtn" || btn.id === "driveRestoreBtn" || btn.id === "driveDeleteBtn") return;
+              if (["driveBackupBtn", "driveRestoreBtn", "driveDeleteBtn", "storageRefreshBtn", "requestPersistentStorageBtn", "cleanOrphanPhotosBtn"].includes(btn.id)) return;
               btn.addEventListener("click", () => {
                 const progress = document.getElementById("backupProgress");
                 setTimeout(() => {
@@ -570,11 +612,39 @@ window.__appBooted = true;
                     });
                     obs.observe(progress, { attributes: true, attributeFilter: ["hidden"] });
                   } else {
-                    setTimeout(collapseToolsFold, 800);
+                    setTimeout(() => collapseToolsFold(), 800);
                   }
                 }, 400);
               });
             });
+            if (scrollEl) {
+              let foldRaf = 0;
+              scrollEl.addEventListener("scroll", () => {
+                if (foldRaf) return;
+                foldRaf = window.requestAnimationFrame(() => {
+                  foldRaf = 0;
+                  const curTop = scrollEl.scrollTop;
+                  const scrollingDown = curTop > lastScrollTop;
+                  lastScrollTop = curTop;
+                  if (!scrollingDown || !toolsFold.open || isRecordsToolsBusy()) return;
+                  const foldRect = toolsFold.getBoundingClientRect();
+                  const wrapRect = scrollEl.getBoundingClientRect();
+                  if (wrapRect.height > 0 && foldRect.bottom <= wrapRect.top + 8) {
+                    collapseToolsFold({ compensate: true });
+                  }
+                });
+              }, { passive: true });
+            }
+            const collapseOnLowerInteract = () => {
+              collapseToolsFold({ compensate: Boolean(scrollEl && scrollEl.scrollTop > 0) });
+            };
+            document.getElementById("recordsSearchInput")?.addEventListener("focus", collapseOnLowerInteract);
+            document.getElementById("recordsUrgencyFilter")?.addEventListener("focus", collapseOnLowerInteract);
+            document.getElementById("recordsUrgencyFilter")?.addEventListener("change", collapseOnLowerInteract);
+            document.getElementById("folderList")?.addEventListener("click", collapseOnLowerInteract);
+            document.getElementById("showAllStarsBtn")?.addEventListener("click", collapseOnLowerInteract);
+            document.getElementById("hideAllStarsBtn")?.addEventListener("click", collapseOnLowerInteract);
+            document.getElementById("selectAllBtn")?.addEventListener("click", collapseOnLowerInteract);
           }
         })();
         document.getElementById("photoBrowserSelectAllBtn").addEventListener("click", selectAllVisibleBrowserPhotos);
@@ -1263,6 +1333,7 @@ window.__appBooted = true;
         document.querySelectorAll("#tabEdit .icon-chip-btn").forEach(btn => btn.classList.remove("is-selected"));
         beginEditPhotos(null);
         updateSidebarIconPreview();
+        syncEditAdvancedFold({ autoOpen: false });
       }
 
       async function discardEditChanges(onProceed) {
@@ -1336,6 +1407,7 @@ window.__appBooted = true;
         editDraftState.restored = true;
         renderEditPhotos();
         updateEditDraftUi();
+        syncEditAdvancedFold({ autoOpen: true, point });
         const scrollArea = document.getElementById("editFormScrollArea");
         if (scrollArea) scrollArea.scrollTop = Number(draft.scrollTop) || 0;
         setStatus("已恢復上次草稿，請確認後儲存");
@@ -1563,99 +1635,245 @@ window.__appBooted = true;
         return lines;
       }
 
+      const INSPECTION_CARD_STAMP_KEY = "taipower_inspection_card_stamp_v1";
+
+      function getInspectionCardShowStamp() {
+        try {
+          return localStorage.getItem(INSPECTION_CARD_STAMP_KEY) !== "0";
+        } catch {
+          return true;
+        }
+      }
+
+      function setInspectionCardShowStamp(show) {
+        const enabled = Boolean(show);
+        try {
+          localStorage.setItem(INSPECTION_CARD_STAMP_KEY, enabled ? "1" : "0");
+        } catch {}
+        const chk = document.getElementById("photoViewerStampToggle");
+        const lbl = document.getElementById("photoViewerStampToggleLabel");
+        if (chk) chk.checked = enabled;
+        if (lbl) lbl.classList.toggle("is-checked", enabled);
+      }
+
+      function drawCanvasRoundedRect(context, x, y, width, height, radius) {
+        const r = Math.min(radius, width / 2, height / 2);
+        context.beginPath();
+        context.moveTo(x + r, y);
+        context.arcTo(x + width, y, x + width, y + height, r);
+        context.arcTo(x + width, y + height, x, y + height, r);
+        context.arcTo(x, y + height, x, y, r);
+        context.arcTo(x, y, x + width, y, r);
+        context.closePath();
+      }
+
+      function formatCardCapturedTime(value) {
+        if (!value) return "";
+        const d = new Date(value);
+        if (Number.isNaN(d.getTime())) return String(value).trim();
+        const pad = n => String(n).padStart(2, "0");
+        return `${d.getFullYear()}/${pad(d.getMonth() + 1)}/${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+      }
+
       // Build a self-contained image so mobile sharing includes the needed inspection context instead of a page link.
-      async function createInspectionShareCard() {
+      async function createInspectionShareCard(options = {}) {
         if (!photoViewerPhoto?.id) throw new Error("尚未選擇照片");
         const blob = await getPhotoBlob(photoViewerPhoto.id, photoViewerPhoto);
         if (!blob) throw new Error("找不到目前開啟的照片");
 
         const image = await loadImageFromBlob(blob);
         const record = photoViewerRecord || {};
-        // 版型對齊 ZIP 網頁版列印卡（.inspection-card @media print）：
-        // 白底滿版，標頭／照片／明細上下相接，照片滿版無側邊留白
+        const includeStamp = options.includeStamp !== undefined
+          ? Boolean(options.includeStamp)
+          : getInspectionCardShowStamp();
+        const urgencyRaw = String(record.urgency || "C").trim().toUpperCase();
+        const urgencyMap = {
+          A: { label: "A:緊急", bg: "#dc2626" },
+          B: { label: "B:一般", bg: "#d97706" },
+          C: { label: "C:較輕", bg: "#059669" },
+        };
+        const urgencyInfo = urgencyMap[urgencyRaw.charAt(0)] || urgencyMap.C;
+        const folderPath = typeof getFullFolderPath === "function" && record.folderId
+          ? String(getFullFolderPath(record.folderId) || "").trim()
+          : "";
+        const needCorrection = Boolean(record.needCorrection);
+        const correctCode = String(record.correctCode || "").trim();
+        const timeText = formatCardCapturedTime(photoViewerPhoto?.capturedAt);
+
+        // 版型對齊新版巡檢報告工作台（白底不遮圖，可選是否附「巡視｜改修」蓋章格）
         const width = 1200;
-        const SIDE = 40;
+        const SIDE = 36;
         const FRAME = 8;
         const DIVIDER = 2;
-        const BOTTOM = 32;
+        const BOTTOM = 26;
         const title = record.name || record.code || "巡檢紀錄";
         const photoW = width - FRAME * 2;
         const photoH = Math.max(1, Math.round(image.naturalHeight * (photoW / Math.max(1, image.naturalWidth))));
-        // 與 ZIP 網頁版巡檢卡同結構：左文案 + 右蓋章表格（巡視/改修）
+
         const FONT_TITLE = '700 34px "Microsoft JhengHei", "Noto Sans TC", system-ui, sans-serif';
-        const FONT_DETAIL = '400 28px "Microsoft JhengHei", "Noto Sans TC", system-ui, sans-serif';
-        const FONT_STAMP = '700 30px "Microsoft JhengHei", "Noto Sans TC", system-ui, sans-serif';
-        const STAMP_W = 180, STAMP_LABEL_H = 46, STAMP_AREA_H = 110, STAMP_BORDER = 4;
+        const FONT_BADGE = '700 22px "Microsoft JhengHei", "Noto Sans TC", system-ui, sans-serif';
+        const FONT_SUB_HEAD = '600 22px "Microsoft JhengHei", "Noto Sans TC", system-ui, sans-serif';
+        const FONT_BANNER = '700 24px "Microsoft JhengHei", "Noto Sans TC", system-ui, sans-serif';
+        const FONT_DETAIL = '700 28px "Microsoft JhengHei", "Noto Sans TC", system-ui, sans-serif';
+        const FONT_META = '500 22px "Microsoft JhengHei", "Noto Sans TC", system-ui, sans-serif';
+        const FONT_STAMP = '700 28px "Microsoft JhengHei", "Noto Sans TC", system-ui, sans-serif';
+
+        const STAMP_W = 176, STAMP_LABEL_H = 44, STAMP_AREA_H = 104, STAMP_BORDER = 4;
         const stampsWidth = STAMP_W * 2;
-        const textWidth = width - SIDE * 2 - stampsWidth - 32;
-        const details = [
-          `圖號：${record.code || "未填寫"}`,
-          `改善事項：${record.defect || "未填寫"}`,
-        ];
+        const textWidth = includeStamp ? (width - SIDE * 2 - stampsWidth - 32) : (width - SIDE * 2);
 
         const measureCanvas = document.createElement("canvas");
         const measure = measureCanvas.getContext("2d");
+
+        measure.font = FONT_BADGE;
+        const pillPadX = 18;
+        const pillH = 38;
+        const pillW = Math.ceil(measure.measureText(urgencyInfo.label).width) + pillPadX * 2;
+
         measure.font = FONT_TITLE;
-        const titleLines = wrapCanvasText(measure, title, width - SIDE * 2);
+        const titleMaxW = Math.max(200, width - SIDE * 2 - pillW - 20);
+        const titleLines = wrapCanvasText(measure, title, titleMaxW);
+
+        const headMetaParts = [];
+        if (folderPath) headMetaParts.push(`📁 ${folderPath}`);
+        headMetaParts.push(`圖號：${record.code || "未填寫"}`);
+        measure.font = FONT_SUB_HEAD;
+        const headMetaLines = wrapCanvasText(measure, headMetaParts.join("  ｜  "), width - SIDE * 2);
+
+        const headerHeight = 22 + titleLines.length * 42 + 8 + headMetaLines.length * 30 + 18;
+
+        const bannerText = needCorrection
+          ? (`⚠ 現場圖號座標不符` + (correctCode ? `    正確圖號：${correctCode}` : ""))
+          : "";
+        measure.font = FONT_BANNER;
+        const bannerLines = bannerText ? wrapCanvasText(measure, bannerText, width - SIDE * 2) : [];
+        const bannerHeight = bannerLines.length ? (14 + bannerLines.length * 34 + 14) : 0;
+
         measure.font = FONT_DETAIL;
-        const detailLines = details.flatMap(detail => wrapCanvasText(measure, detail, textWidth));
-        const headerHeight = 26 + titleLines.length * 42 + 22;
-        const textBlockHeight = 34 + detailLines.length * 42 + 26;
-        const stampsHeight = STAMP_LABEL_H + STAMP_AREA_H + STAMP_BORDER;
-        const detailHeight = Math.max(textBlockHeight, stampsHeight + 16);
+        const defectLines = wrapCanvasText(measure, `改善事項：${record.defect || "未填寫"}`, textWidth);
+
+        const footMetaParts = [`圖號：${record.code || "未填寫"}`];
+        if (timeText) footMetaParts.push(`拍攝：${timeText}`);
+        measure.font = FONT_META;
+        const footMetaLines = wrapCanvasText(measure, footMetaParts.join("  ｜  "), textWidth);
+
+        const textBlockHeight = 20 + defectLines.length * 40 + 10 + footMetaLines.length * 32 + 12;
+        const stampsHeight = includeStamp ? (STAMP_LABEL_H + STAMP_AREA_H + STAMP_BORDER) : 0;
+        const detailHeight = includeStamp ? Math.max(textBlockHeight, stampsHeight + 34) : textBlockHeight;
+
         const canvas = document.createElement("canvas");
         canvas.width = width;
-        canvas.height = headerHeight + FRAME + photoH + FRAME + DIVIDER + detailHeight + BOTTOM;
+        canvas.height = headerHeight + bannerHeight + FRAME + photoH + FRAME + DIVIDER + detailHeight + BOTTOM;
         const context = canvas.getContext("2d");
 
+        // 白底
         context.fillStyle = "#ffffff";
         context.fillRect(0, 0, canvas.width, canvas.height);
+
+        // 標頭背景
         context.fillStyle = "#087f8c";
         context.fillRect(0, 0, canvas.width, headerHeight);
+
+        // 標頭設備名
         context.fillStyle = "#ffffff";
         context.font = FONT_TITLE;
-        let titleY = 50;
+        context.textBaseline = "alphabetic";
+        let titleY = 54;
         titleLines.forEach(line => {
           context.fillText(line, SIDE, titleY);
           titleY += 42;
         });
 
+        // 右上角緩急徽章
+        const pillX = width - SIDE - pillW;
+        const pillY = 22;
+        drawCanvasRoundedRect(context, pillX, pillY, pillW, pillH, pillH / 2);
+        context.fillStyle = urgencyInfo.bg;
+        context.fill();
+        context.fillStyle = "#ffffff";
+        context.font = FONT_BADGE;
+        context.textAlign = "center";
+        context.textBaseline = "middle";
+        context.fillText(urgencyInfo.label, pillX + pillW / 2, pillY + pillH / 2 + 1);
+        context.textAlign = "left";
+        context.textBaseline = "alphabetic";
+
+        // 標頭次要資訊（目錄日期＋圖號）
+        context.fillStyle = "#e0f7fa";
+        context.font = FONT_SUB_HEAD;
+        let subY = 22 + titleLines.length * 42 + 28;
+        headMetaLines.forEach(line => {
+          context.fillText(line, SIDE, subY);
+          subY += 30;
+        });
+
+        // 圖資修正警示橫幅
+        let cursorY = headerHeight;
+        if (bannerLines.length) {
+          context.fillStyle = "#fffbeb";
+          context.fillRect(0, cursorY, canvas.width, bannerHeight);
+          context.fillStyle = "#fcd34d";
+          context.fillRect(0, cursorY + bannerHeight - 2, canvas.width, 2);
+          context.fillStyle = "#92400e";
+          context.font = FONT_BANNER;
+          let by = cursorY + 38;
+          bannerLines.forEach(line => {
+            context.fillText(line, SIDE, by);
+            by += 34;
+          });
+          cursorY += bannerHeight;
+        }
+
+        // 滿版照片（零遮擋）
         const imageX = FRAME;
-        const imageY = headerHeight + FRAME;
+        const imageY = cursorY + FRAME;
         context.drawImage(image, imageX, imageY, photoW, photoH);
 
+        // 分隔線
         const dividerY = imageY + photoH + FRAME;
         context.fillStyle = "#d9e1e8";
         context.fillRect(0, dividerY, canvas.width, DIVIDER);
 
+        // 底部明細區
         const detailY = dividerY + DIVIDER;
         context.fillStyle = "#17202a";
         context.font = FONT_DETAIL;
-        let textY = detailY + 18;
-        detailLines.forEach(line => {
+        let textY = detailY + 46;
+        defectLines.forEach(line => {
           context.fillText(line, SIDE, textY);
-          textY += 42;
+          textY += 40;
         });
-        // 蓋章表格（對齊網頁版 .stamp-boxes：巡視 / 改修）
-        const stampY = detailY;
-        const stampX = SIDE + textWidth + 32;
-        context.strokeStyle = "#333333";
-        context.lineWidth = STAMP_BORDER;
-        context.strokeRect(stampX, stampY, stampsWidth, STAMP_LABEL_H + STAMP_AREA_H);
-        context.beginPath();
-        context.moveTo(stampX + STAMP_W, stampY);
-        context.lineTo(stampX + STAMP_W, stampY + STAMP_LABEL_H + STAMP_AREA_H);
-        context.moveTo(stampX, stampY + STAMP_LABEL_H);
-        context.lineTo(stampX + STAMP_W, stampY + STAMP_LABEL_H);
-        context.moveTo(stampX + STAMP_W, stampY + STAMP_LABEL_H);
-        context.lineTo(stampX + stampsWidth, stampY + STAMP_LABEL_H);
-        context.stroke();
-        context.fillStyle = "#333333";
-        context.font = FONT_STAMP;
-        context.textAlign = "center";
-        context.fillText("巡視", stampX + STAMP_W / 2, stampY + 36);
-        context.fillText("改修", stampX + STAMP_W + STAMP_W / 2, stampY + 36);
-        context.textAlign = "left";
+        context.fillStyle = "#475569";
+        context.font = FONT_META;
+        textY += 2;
+        footMetaLines.forEach(line => {
+          context.fillText(line, SIDE, textY);
+          textY += 32;
+        });
+
+        // 選配「巡視｜改修」蓋章格
+        if (includeStamp) {
+          const totalStampH = STAMP_LABEL_H + STAMP_AREA_H;
+          const stampY = detailY + Math.max(18, Math.round((detailHeight - totalStampH) / 2));
+          const stampX = width - SIDE - stampsWidth;
+          context.strokeStyle = "#333333";
+          context.lineWidth = STAMP_BORDER;
+          context.strokeRect(stampX, stampY, stampsWidth, totalStampH);
+          context.beginPath();
+          context.moveTo(stampX + STAMP_W, stampY);
+          context.lineTo(stampX + STAMP_W, stampY + totalStampH);
+          context.moveTo(stampX, stampY + STAMP_LABEL_H);
+          context.lineTo(stampX + stampsWidth, stampY + STAMP_LABEL_H);
+          context.stroke();
+          context.fillStyle = "#333333";
+          context.font = FONT_STAMP;
+          context.textAlign = "center";
+          context.textBaseline = "middle";
+          context.fillText("巡視", stampX + STAMP_W / 2, stampY + STAMP_LABEL_H / 2 + 1);
+          context.fillText("改修", stampX + STAMP_W + STAMP_W / 2, stampY + STAMP_LABEL_H / 2 + 1);
+          context.textAlign = "left";
+          context.textBaseline = "alphabetic";
+        }
         return canvasToBlob(canvas, "image/png");
       }
 
@@ -1701,6 +1919,7 @@ window.__appBooted = true;
         document.getElementById("photoViewerShare").hidden = !canShareFiles;
         document.getElementById("photoViewerShareOriginal").hidden = !canShareFiles;
         document.getElementById("photoViewerDownloadCard").hidden = canShareFiles;
+        setInspectionCardShowStamp(getInspectionCardShowStamp());
       }
 
       async function downloadInspectionCardFromViewer() {
@@ -1738,6 +1957,13 @@ window.__appBooted = true;
       document.getElementById("photoViewerShare").addEventListener("click", shareInspectionCardFromViewer);
       document.getElementById("photoViewerShareOriginal").addEventListener("click", sharePhotoFromViewer);
       document.getElementById("photoViewerDownloadCard").addEventListener("click", downloadInspectionCardFromViewer);
+      const photoViewerStampToggle = document.getElementById("photoViewerStampToggle");
+      if (photoViewerStampToggle) {
+        setInspectionCardShowStamp(getInspectionCardShowStamp());
+        photoViewerStampToggle.addEventListener("change", (event) => {
+          setInspectionCardShowStamp(event.target.checked);
+        });
+      }
       document.getElementById("photoViewerZoomOut").addEventListener("click", () => changePhotoViewerZoom(-0.5));
       document.getElementById("photoViewerZoomReset").addEventListener("click", resetPhotoViewerZoom);
       document.getElementById("photoViewerZoomIn").addEventListener("click", () => changePhotoViewerZoom(0.5));
@@ -2160,6 +2386,7 @@ window.__appBooted = true;
         });
 
         updateSidebarIconPreview();
+        syncEditAdvancedFold({ autoOpen: true, point });
         beginEditPhotos(existingRecord);
 
         switchTab('edit');
@@ -2175,7 +2402,20 @@ window.__appBooted = true;
           if (typeof state !== "undefined") {
             const lat = Number(point.lat), lng = Number(point.lng);
             const candidatePoints = state.usePMTiles ? (state.visiblePoints || []) : (state.points || []);
-            const others = candidatePoints.filter(p => (p.id !== point.id || p.name !== point.name) && Math.abs(p.lat - lat) < 0.0000005 && Math.abs(p.lng - lng) < 0.0000005);
+            const curName = String(point.name || "").trim();
+            const curCode = String(point.code || "").trim();
+            const seenKeys = new Set();
+            const others = candidatePoints.filter(p => {
+              if (Math.abs(p.lat - lat) >= 0.0000005 || Math.abs(p.lng - lng) >= 0.0000005) return false;
+              if (p.id === point.id) return false;
+              const pName = String(p.name || "").trim();
+              const pCode = String(p.code || "").trim();
+              if (pName === curName && pCode === curCode) return false;
+              const key = `${pName}\0${pCode}`;
+              if (seenKeys.has(key)) return false;
+              seenKeys.add(key);
+              return true;
+            });
             if (others.length > 0) {
               coLocatedHtml = `
                 <div style="margin-top:6px; padding-top:6px; border-top:1px dashed #cbd5e1; font-size:11px; text-align:left;">
@@ -2272,7 +2512,7 @@ window.__appBooted = true;
           const verLink = document.createElement("a");
           verLink.id = "systemVersionLink";
           verLink.href = "javascript:void(0)";
-          verLink.textContent = "系統版本：v2.8.34-tw";
+          verLink.textContent = "系統版本：v2.8.80-tw";
           verLink.style.cssText = "color:#0f766e; font-size:11px; font-weight:700; text-decoration:none; cursor:pointer;";
           verLink.title = "點擊切換至【臺南區處專用地圖】";
           verLink.addEventListener("click", (e) => {
@@ -2912,6 +3152,53 @@ window.__appBooted = true;
       let routeLayer   = L.layerGroup().addTo(map);
       let labelsLayer  = L.layerGroup().addTo(map);
       let recordsLayer = L.featureGroup().addTo(map);
+      let inspectionLayerMasterVisible = true;
+
+      function getInspectionRecordsBounds(includeHidden = false) {
+        const coords = [];
+        for (const record of state.records || []) {
+          if (!includeHidden && state.hiddenRecordFolders.has(record.folderId)) continue;
+          const lat = Number(record.lat), lng = Number(record.lng);
+          if (Number.isFinite(lat) && Number.isFinite(lng)) coords.push([lat, lng]);
+        }
+        return coords.length ? L.latLngBounds(coords) : null;
+      }
+
+      function setInspectionMasterVisible(visible, { forceShowIfAllHidden = false } = {}) {
+        inspectionLayerMasterVisible = Boolean(visible);
+        if (!inspectionLayerMasterVisible) {
+          if (map.hasLayer(recordsLayer)) map.removeLayer(recordsLayer);
+        } else {
+          if (forceShowIfAllHidden && state.records.length > 0 && state.records.every(r => state.hiddenRecordFolders.has(r.folderId))) {
+            state.hiddenRecordFolders.clear();
+            renderFolders();
+            updateRecordMarkers();
+          } else if (!map.hasLayer(recordsLayer)) {
+            recordsLayer.addTo(map);
+          }
+        }
+        window.__notifyMapMarkersChanged?.();
+      }
+
+      window.__markerLayerAdapters = window.__markerLayerAdapters || {};
+      window.__markerLayerAdapters.inspection = {
+        key: "inspection",
+        label: "巡檢標記",
+        icon: "🛠️",
+        hasData: () => Array.isArray(state.records) && state.records.length > 0,
+        count: () => (state.records || []).length,
+        visibleCount: () => inspectionLayerMasterVisible
+          ? (state.records || []).filter(r => !state.hiddenRecordFolders.has(r.folderId)).length
+          : 0,
+        isVisible: () => inspectionLayerMasterVisible && (state.records || []).some(r => !state.hiddenRecordFolders.has(r.folderId)),
+        setVisible: (v) => setInspectionMasterVisible(v, { forceShowIfAllHidden: Boolean(v) }),
+        getBounds: (includeHidden = false) => getInspectionRecordsBounds(includeHidden),
+        fitOnly: () => {
+          setInspectionMasterVisible(true, { forceShowIfAllHidden: true });
+          const bounds = getInspectionRecordsBounds(false);
+          if (bounds && bounds.isValid()) map.fitBounds(bounds, { padding: [50, 50], maxZoom: 18 });
+        },
+      };
       window.__routeLayer = routeLayer;
       window.__labelsLayer = labelsLayer;
 
@@ -3214,12 +3501,16 @@ window.__appBooted = true;
           confirmBeforeLeavingEdit(() => setPanelCollapsed(true, { skipEditGuard: true }));
           return false;
         }
-        if (!collapsed) disableRouteLayerForTools();
+        if (collapsed) {
+          closeDefectEditPanel();
+        } else {
+          disableRouteLayerForTools();
+        }
         inspectionPanel.classList.toggle("is-collapsed", collapsed);
         document.querySelector(".app").classList.toggle("is-panel-collapsed", collapsed);
         document.body.classList.toggle("is-panel-open", !collapsed);
         if (!collapsed) {
-          if (window.__closeAllPanelsExcept) {
+          if (typeof window.__closeAllPanelsExcept === "function") {
             window.__closeAllPanelsExcept("inspection");
           } else {
             closeMapSearchPanel();
@@ -3231,71 +3522,89 @@ window.__appBooted = true;
         window.setTimeout(() => map.invalidateSize(), 220);
         return true;
       }
+      window.__collapseInspectionPanel = (opts = {}) => setPanelCollapsed(true, opts);
 
-      // The inspection sidebar and the V2 cadastre window occupy the same
-      // mobile workspace.  Opening one must close the other.
-      document.addEventListener("v2-cadastre-open", event => {
-        if (!inspectionPanel || inspectionPanel.classList.contains("is-collapsed")) return;
-        if (!setPanelCollapsed(true)) event.preventDefault();
-      });
-      document.addEventListener("v2-batch-open", event => {
-        if (!inspectionPanel || inspectionPanel.classList.contains("is-collapsed")) return;
-        if (!setPanelCollapsed(true)) event.preventDefault();
-      });
-      document.addEventListener("v2-address-open", event => {
-        if (!inspectionPanel || inspectionPanel.classList.contains("is-collapsed")) return;
-        if (!setPanelCollapsed(true)) event.preventDefault();
+      // The inspection sidebar and floating tool panels/popovers are strictly
+      // mutually exclusive; respect unsaved inspection edits before switching.
+      ["v2-cadastre-open", "v2-address-open", "v2-batch-open", "v2-sync-open", "v2-markers-open"].forEach(evtName => {
+        document.addEventListener(evtName, event => {
+          if (!inspectionPanel || inspectionPanel.classList.contains("is-collapsed")) return;
+          if (!setPanelCollapsed(true)) event.preventDefault();
+        });
       });
 
       panelToggle.addEventListener("click", () => {
         const collapsed = !inspectionPanel.classList.contains("is-collapsed");
+        if (!collapsed) map.closePopup();
         setPanelCollapsed(collapsed);
       });
       panelCloseButton?.addEventListener("click", () => setPanelCollapsed(true));
 
-      // 手機版：面板頂部往下拖曳收合（跟手；桌面滑鼠不觸發；僅 touch 裝置）
+      // 手機直向：面板頂部拖曳條或標題列往下拖曳收合（跟手；桌面與橫向不觸發；保留未儲存編輯防呆）
       (function initPanelDragHandle() {
-        const handle = document.getElementById("panelDragHandle");
-        if (!handle) return;
         const panel = document.getElementById("panel");
+        if (!panel) return;
+        const targets = [
+          document.getElementById("panelDragHandle"),
+          panel.querySelector(".panel-head"),
+        ].filter(Boolean);
+        if (!targets.length) return;
         let startY = 0;
         let panelHeight = 1;
         let lastDelta = 0;
         let dragging = false;
-        handle.addEventListener("touchstart", (event) => {
+        const isMobilePortrait = () => !!(
+          window.matchMedia &&
+          window.matchMedia("(max-width: 768px)").matches &&
+          !window.matchMedia("(max-height: 520px) and (orientation: landscape)").matches
+        );
+        const onStart = (event) => {
+          if (!isMobilePortrait()) return;
           if (event.touches.length !== 1) return;
+          if (panel.classList.contains("is-collapsed")) return;
+          const t = event.target;
+          if (t && typeof t.closest === "function" && t.closest("button, a, input, select, textarea")) return;
           startY = event.touches[0].clientY;
           lastDelta = 0;
           panelHeight = panel.getBoundingClientRect().height || 1;
           dragging = true;
           panel.style.transition = "none";
-        }, { passive: true });
-        handle.addEventListener("touchmove", (event) => {
+        };
+        const onMove = (event) => {
           if (!dragging) return;
           lastDelta = event.touches[0].clientY - startY;
           if (lastDelta > 0) {
-            panel.style.transform = "translateY(" + Math.min(lastDelta, Math.round(panelHeight * 0.7)) + "px)";
+            if (event.cancelable) event.preventDefault();
+            panel.style.transform = "translateY(" + Math.min(lastDelta, Math.round(panelHeight * 0.75)) + "px)";
+          } else {
+            panel.style.transform = "translateY(0)";
           }
-        }, { passive: true });
-        handle.addEventListener("touchend", () => {
+        };
+        const onEnd = () => {
           if (!dragging) return;
           dragging = false;
           const delta = lastDelta;
-          if (delta > 100) {
+          const threshold = Math.min(90, Math.round(panelHeight * 0.16));
+          panel.style.transition = "";
+          if (delta > threshold) {
             setPanelCollapsed(true);
             requestAnimationFrame(() => {
-              panel.style.transition = "";
               panel.style.transform = "";
             });
           } else {
-            panel.style.transition = "";
             panel.style.transform = "";
           }
-        });
-        handle.addEventListener("touchcancel", () => {
+        };
+        const onCancel = () => {
           dragging = false;
           panel.style.transition = "";
           panel.style.transform = "";
+        };
+        targets.forEach((el) => {
+          el.addEventListener("touchstart", onStart, { passive: true });
+          el.addEventListener("touchmove", onMove, { passive: false });
+          el.addEventListener("touchend", onEnd);
+          el.addEventListener("touchcancel", onCancel);
         });
       })();
 
@@ -3547,19 +3856,45 @@ window.__appBooted = true;
           }
         }
 
+        const recordsQuery = (document.getElementById("recordsSearchInput")?.value || "").trim().toLowerCase();
+        const recordsUrgency = document.getElementById("recordsUrgencyFilter")?.value || "";
+        const isFilteringRecords = Boolean(recordsQuery || recordsUrgency);
+        const clearFilterBtn = document.getElementById("recordsFilterClearBtn");
+        if (clearFilterBtn) clearFilterBtn.hidden = !isFilteringRecords;
+
+        function recordMatchesFilter(r, folderName = "") {
+          if (!isFilteringRecords) return true;
+          if (recordsUrgency === "CORR") {
+            if (!r.needCorrection) return false;
+          } else if (recordsUrgency) {
+            if ((r.urgency || "C") !== recordsUrgency) return false;
+          }
+          if (!recordsQuery) return true;
+          const hay = [r.name, r.code, r.defect, r.correctCode, folderName].map(v => String(v || "").toLowerCase()).join(" ");
+          return hay.includes(recordsQuery);
+        }
+
         function buildFoldersHtml(parentId, depth) {
           let html = "";
           const children = state.folders.filter(f => f.parentId === parentId);
           children.forEach(folder => {
-            const directRecords = state.records.filter(r => r.folderId === folder.id);
+            const allDirectRecords = state.records.filter(r => r.folderId === folder.id);
+            const directRecords = isFilteringRecords
+              ? allDirectRecords.filter(r => recordMatchesFilter(r, folder.name))
+              : allDirectRecords.slice();
             directRecords.sort((a, b) => {
               const cmp = compareNatural(a.name || "", b.name || "");
               return cmp !== 0 ? cmp : compareNatural(a.code || "", b.code || "");
             });
+            const folderNameMatches = isFilteringRecords && !recordsUrgency && String(folder.name || "").toLowerCase().includes(recordsQuery);
+            const childrenHtmlFiltered = isFilteringRecords ? buildFoldersHtml(folder.id, depth + 1) : "";
+            if (isFilteringRecords && directRecords.length === 0 && !childrenHtmlFiltered && !folderNameMatches) {
+              return;
+            }
             const totalCountVal = getAllRecordsInFolder(folder.id).length;
             const directCount   = directRecords.length;
             const isHidden    = state.hiddenRecordFolders.has(folder.id);
-            const isExpanded  = state.expandedFolders.has(folder.id);
+            const isExpanded  = isFilteringRecords ? true : state.expandedFolders.has(folder.id);
             const isChecked   = state.selectedFolders.has(folder.id) ? "checked" : "";
             const allDirectSelected = directCount > 0 && directRecords.every(r => state.selectedRecords.has(r.id));
 
@@ -3593,7 +3928,8 @@ window.__appBooted = true;
             }
 
             let childrenHTML = "";
-            if (isExpanded) childrenHTML = buildFoldersHtml(folder.id, depth + 1);
+            if (isFilteringRecords) childrenHTML = childrenHtmlFiltered;
+            else if (isExpanded) childrenHTML = buildFoldersHtml(folder.id, depth + 1);
 
             const borderLeft  = depth > 0 ? "border-left:2px solid #cbd5e1;" : "";
             const marginLeft  = depth > 0 ? "10px" : "0px";
@@ -3632,7 +3968,7 @@ window.__appBooted = true;
 
         // ★ 收集孤兒記錄
         const validFolderIds = new Set(state.folders.map(f => f.id));
-        const orphanRecords = state.records.filter(r => !r.folderId || !validFolderIds.has(r.folderId));
+        const orphanRecords = state.records.filter(r => (!r.folderId || !validFolderIds.has(r.folderId)) && recordMatchesFilter(r, "未歸類"));
         let orphanHtml = "";
         if (orphanRecords.length > 0) {
           orphanHtml += `
@@ -3659,7 +3995,10 @@ window.__appBooted = true;
           orphanHtml += `</div>`;
         }
 
-        folderList.innerHTML = buildFoldersHtml(null, 0) + orphanHtml;
+        const renderedHtml = buildFoldersHtml(null, 0) + orphanHtml;
+        folderList.innerHTML = isFilteringRecords && !renderedHtml
+          ? `<div class="records-filter-empty">找不到符合條件的巡視紀錄</div>`
+          : renderedHtml;
       }
 
       // ==========================================
@@ -4033,6 +4372,7 @@ window.__appBooted = true;
       });
 
       document.getElementById("showAllStarsBtn").addEventListener("click", () => {
+        inspectionLayerMasterVisible = true;
         state.hiddenRecordFolders.clear(); renderFolders(); updateRecordMarkers();
       });
       document.getElementById("hideAllStarsBtn").addEventListener("click", () => {
@@ -4110,6 +4450,11 @@ window.__appBooted = true;
           }
 
           if (point) {
+            if (!inspectionLayerMasterVisible) {
+              inspectionLayerMasterVisible = true;
+              if (!map.hasLayer(recordsLayer)) recordsLayer.addTo(map);
+              window.__notifyMapMarkersChanged?.();
+            }
             map.flyTo([point.lat, point.lng], map.getMaxZoom(), { duration: 0.45 });
             L.popup({ autoPanPadding: [10, 10] }).setLatLng([point.lat, point.lng]).setContent(miniPopupHtml(point)).openOn(map);
             openEditPanel(point);
@@ -4156,8 +4501,12 @@ window.__appBooted = true;
             const ids = [id]; state.folders.filter(f => f.parentId === id).forEach(child => getAllDescIds(child.id).forEach(cid => ids.push(cid))); return ids;
           }
           const affectedIds = getAllDescIds(fId);
-          if (nowHidden) affectedIds.forEach(id => state.hiddenRecordFolders.delete(id));
-          else affectedIds.forEach(id => state.hiddenRecordFolders.add(id));
+          if (nowHidden) {
+            affectedIds.forEach(id => state.hiddenRecordFolders.delete(id));
+            inspectionLayerMasterVisible = true;
+          } else {
+            affectedIds.forEach(id => state.hiddenRecordFolders.add(id));
+          }
           renderFolders(); updateRecordMarkers();
         } else if (target.dataset.export) {
           const fId = target.dataset.export, folder = state.folders.find(f => f.id === fId);
@@ -4396,528 +4745,12 @@ window.__appBooted = true;
         return String(path).split("/").map(part => encodeURIComponent(part)).join("/");
       }
 
-      const INSPECTION_CARD_FILE = "inspection-card.html";
-
       function inspectionCardDetailPath(photoId) {
         return `cards/${zipPathPart(photoId)}.html`;
       }
 
       function inspectionCardLinkTarget(photoId) {
         return excelPhotoLinkTarget(inspectionCardDetailPath(photoId));
-      }
-
-      function createInspectionCardDetailHtml(card) {
-        const cardData = JSON.stringify({
-          name: card.name || "",
-          code: card.code || "",
-          defect: card.defect || "",
-          photoPath: `../${card.photoPath || ""}`,
-          listPath: `../${INSPECTION_CARD_FILE}?return=${encodeURIComponent(card.id || "")}`,
-        })
-          .replace(/</g, "\\u003c")
-          .replace(/>/g, "\\u003e")
-          .replace(/&/g, "\\u0026")
-          .replace(/\u2028/g, "\\u2028")
-          .replace(/\u2029/g, "\\u2029");
-        return `<!doctype html>
-<html lang="zh-Hant">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>巡檢卡</title>
-  <style>
-    :root { color-scheme: light; --accent: #087f8c; --bg: #eef2f5; --text: #17202a; --line: #d9e1e8; }
-    * { box-sizing: border-box; }
-    body { background: var(--bg); color: var(--text); font-family: "Microsoft JhengHei", "Noto Sans TC", system-ui, sans-serif; margin: 0; }
-    main { margin: 0 auto; max-width: 980px; padding: 24px 16px 40px; }
-    .card { background: #fff; border: 1px solid var(--line); box-shadow: 0 8px 28px rgba(22, 36, 52, 0.13); overflow: hidden; }
-    .card-head { background: var(--accent); color: #fff; padding: 14px 20px; }
-    .card-head h1 { font-size: 22px; line-height: 1.3; margin: 0; overflow-wrap: anywhere; }
-    .photo-frame { background: #fff; padding: 8px; text-align: center; flex: 1 1 0; min-height: 0; display: flex; align-items: center; justify-content: center; overflow: hidden; }
-    .photo-frame img { display: block; height: 100%; max-height: 100%; width: auto; max-width: 100%; object-fit: contain; }
-    .details { border-top: 1px solid var(--line); display: flex; flex-wrap: wrap; align-items: center; gap: 8px 20px; padding: 10px 20px 12px; }
-    .detail { font-size: 15px; line-height: 1.4; overflow-wrap: anywhere; flex: 1 1 160px; }
-    .stamp-boxes { display: flex; gap: 0; flex: 0 0 auto; border: 2px solid #333; }
-    .stamp-box { width: 80px; display: flex; flex-direction: column; }
-    .stamp-box + .stamp-box { border-left: 2px solid #333; }
-    .stamp-label { text-align: center; font-size: 13px; font-weight: 700; color: #333; border-bottom: 2px solid #333; padding: 4px 0; flex: 0 0 auto; }
-    .stamp-area { flex: 0 0 auto; height: 44px; }
-    .screen-actions { display: flex; gap: 8px; margin-bottom: 14px; }
-    .back, .print-card { background: #fff; border: 1px solid var(--line); color: #075d67; display: inline-block; font-weight: 800; padding: 8px 12px; text-decoration: none; }
-    .print-card { background: var(--accent); border-color: var(--accent); color: #fff; cursor: pointer; }
-    @media print {
-      :root { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
-      body { background: #fff; margin: 0; }
-      main { max-width: none; padding: 0; }
-      .screen-actions { display: none !important; }
-      .card { border: 0; box-shadow: none; display: flex; flex-direction: column; height: 100vh; height: 100dvh; page-break-after: always; page-break-inside: avoid; break-after: page; break-inside: avoid; }
-      .card-head { background: #087f8c !important; color: #fff !important; flex: 0 0 auto; }
-      .photo-frame { flex: 1 1 0; min-height: 0; }
-      .photo-frame img { max-height: 100%; }
-      .details { flex: 0 0 auto; }
-    }
-    @media (max-width: 600px) { main { padding: 12px 10px 28px; } .card-head { padding: 12px 14px; } .card-head h1 { font-size: 18px; } .photo-frame { padding: 6px; } .details { padding: 8px 14px; } .detail { font-size: 14px; } .stamp-box { width: 64px; } .stamp-area { height: 36px; } .stamp-label { font-size: 12px; } .screen-actions { flex-wrap: wrap; } }
-  </style>
-</head>
-<body>
-  <main id="app"></main>
-  <script>
-    (() => {
-      const card = ${cardData};
-      const app = document.getElementById("app");
-      const text = (tag, value, className = "") => {
-        const element = document.createElement(tag);
-        if (className) element.className = className;
-        element.textContent = value;
-        return element;
-      };
-      const actions = document.createElement("div");
-      actions.className = "screen-actions";
-      const back = document.createElement("a");
-      back.className = "back";
-      back.href = card.listPath;
-      back.textContent = "返回巡檢卡列表";
-      const print = document.createElement("button");
-      print.className = "print-card";
-      print.type = "button";
-      print.textContent = "列印巡檢卡";
-      print.addEventListener("click", () => window.print());
-      actions.append(back, print);
-      const section = document.createElement("article");
-      section.className = "card";
-      const head = document.createElement("header");
-      head.className = "card-head";
-      head.append(text("h1", card.name || card.code || "巡檢紀錄"));
-      const photoFrame = document.createElement("div");
-      photoFrame.className = "photo-frame";
-      const image = document.createElement("img");
-      image.src = card.photoPath;
-      image.alt = card.name || card.code || "巡檢照片";
-      photoFrame.append(image);
-      const details = document.createElement("section");
-      details.className = "details";
-      details.append(text("div", "圖號：" + (card.code || "未填寫"), "detail"));
-      details.append(text("div", "改善事項：" + (card.defect || "未填寫"), "detail"));
-      const stampBoxes = document.createElement("div");
-      stampBoxes.className = "stamp-boxes";
-      stampBoxes.innerHTML = '<div class="stamp-box"><div class="stamp-label">巡視</div><div class="stamp-area"></div></div><div class="stamp-box"><div class="stamp-label">改修</div><div class="stamp-area"></div></div>';
-      details.append(stampBoxes);
-      section.append(head, photoFrame, details);
-      app.append(actions, section);
-      document.title = (card.name || card.code || "巡檢卡") + " | 巡檢卡";
-    })();
-  <\/script>
-</body>
-</html>`;
-      }
-
-      function createInspectionCardHtml(cards, folders = []) {
-        const cardData = JSON.stringify({ cards, folders })
-          .replace(/</g, "\\u003c")
-          .replace(/>/g, "\\u003e")
-          .replace(/&/g, "\\u0026")
-          .replace(/\u2028/g, "\\u2028")
-          .replace(/\u2029/g, "\\u2029");
-        return `<!doctype html>
-<html lang="zh-Hant">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>巡檢卡</title>
-  <style>
-    :root { color-scheme: light; --accent: #087f8c; --bg: #eef2f5; --text: #17202a; --line: #d9e1e8; }
-    * { box-sizing: border-box; }
-    body { background: var(--bg); color: var(--text); font-family: "Microsoft JhengHei", "Noto Sans TC", system-ui, sans-serif; margin: 0; }
-    main { margin: 0 auto; max-width: 980px; padding: 24px 16px 40px; }
-    .card { background: #fff; border: 1px solid var(--line); box-shadow: 0 8px 28px rgba(22, 36, 52, 0.13); overflow: hidden; }
-    .card-head { background: var(--accent); color: #fff; padding: 18px 22px; }
-    .card-head h1 { font-size: 24px; line-height: 1.35; margin: 0; overflow-wrap: anywhere; }
-    .photo-frame { background: #fff; padding: 20px; text-align: center; }
-    .photo-frame img { display: block; height: auto; margin: 0 auto; max-height: 72vh; max-width: 100%; object-fit: contain; }
-    .details { border-top: 1px solid var(--line); display: grid; gap: 10px; padding: 18px 22px 22px; }
-    .detail { font-size: 18px; line-height: 1.55; overflow-wrap: anywhere; }
-    .screen-toolbar { align-items: center; background: #fff; border: 1px solid var(--line); border-radius: 12px; box-shadow: 0 2px 10px rgba(22, 36, 52, 0.06); display: flex; flex-wrap: wrap; gap: 8px; justify-content: space-between; margin-bottom: 12px; padding: 12px 14px; }
-    .screen-toolbar h1 { font-size: 22px; margin: 0; }
-    .screen-toolbar-actions, .screen-actions { display: flex; flex-wrap: wrap; gap: 8px; }
-    .screen-toolbar button, .screen-actions button, .screen-actions a { background: #fff; border: 1px solid var(--line); border-radius: 8px; color: #075d67; cursor: pointer; display: inline-block; font-weight: 800; min-height: 36px; padding: 8px 12px; text-decoration: none; }
-    .screen-toolbar button:hover, .screen-actions button:hover { background: #eef8f9; }
-    .screen-toolbar button.primary, .screen-actions button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
-    .screen-toolbar button.primary:hover, .screen-actions button.primary:hover { background: #075d67; }
-    .selection-summary { color: #687584; font-size: 13px; margin-right: auto; }
-    .folder-group { background: #fff; border: 1px solid var(--line); border-radius: 10px; margin-bottom: 10px; overflow: hidden; }
-    .folder-group.depth-1 { margin-left: 18px; }
-    .folder-group.depth-2 { margin-left: 36px; }
-    .folder-group-head { align-items: center; background: #f8fafc; border-bottom: 1px solid var(--line); display: flex; gap: 8px; min-height: 46px; padding: 8px 12px; }
-    .folder-group-head.is-clickable { cursor: pointer; user-select: none; }
-    .folder-group-head.is-clickable:hover { background: #e9f4f6; }
-    .folder-group-head.is-clickable:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
-    .folder-group-head strong { flex: 1; overflow-wrap: anywhere; }
-    .folder-group-count { color: #687584; font-size: 12px; }
-    .folder-toggle { background: #fff; border: 1px solid var(--line); border-radius: 8px; color: #075d67; cursor: pointer; flex: 0 0 auto; font-size: 13px; font-weight: 800; min-height: 32px; padding: 5px 9px; }
-    .folder-records { display: grid; gap: 8px; padding: 10px; }
-    .folder-records[hidden] { display: none; }
-    .folder-record { align-items: flex-start; border: 1px solid var(--line); border-radius: 8px; display: flex; gap: 8px; padding: 10px; }
-    .folder-record:hover { background: #f6fbfc; }
-    .folder-record a { color: #075d67; display: grid; gap: 4px; min-width: 0; text-decoration: none; }
-    .folder-record a:hover { background: #eef8f9; }
-    .record-title { font-weight: 800; overflow-wrap: anywhere; }
-    .record-defect { color: #5f4a16; font-size: 14px; overflow-wrap: anywhere; }
-    .folder-record input, .folder-group-head input { flex: 0 0 auto; height: 20px; margin: 2px 0 0; width: 20px; }
-    .empty { background: #fff; border: 1px solid var(--line); color: #687584; padding: 22px; }
-    .print-view-title { margin: 0 0 12px; }
-    .inspection-card { background: #fff; border: 1px solid var(--line); box-shadow: 0 8px 28px rgba(22, 36, 52, 0.13); margin-bottom: 18px; overflow: hidden; }
-    .card-head { background: var(--accent); color: #fff; padding: 14px 20px; }
-    .card-head h2 { font-size: 22px; line-height: 1.3; margin: 0; overflow-wrap: anywhere; }
-    .photo-frame { background: #fff; padding: 8px; text-align: center; flex: 1 1 0; min-height: 0; display: flex; align-items: center; justify-content: center; overflow: hidden; }
-    .photo-frame img { display: block; height: 100%; max-height: 100%; width: auto; max-width: 100%; object-fit: contain; }
-    .details { border-top: 1px solid var(--line); display: flex; flex-wrap: wrap; align-items: center; gap: 8px 20px; padding: 10px 20px 12px; }
-    .detail { font-size: 15px; line-height: 1.4; overflow-wrap: anywhere; flex: 1 1 160px; }
-    .stamp-boxes { display: flex; gap: 0; flex: 0 0 auto; border: 2px solid #333; }
-    .stamp-box { width: 80px; display: flex; flex-direction: column; }
-    .stamp-box + .stamp-box { border-left: 2px solid #333; }
-    .stamp-label { text-align: center; font-size: 13px; font-weight: 700; color: #333; border-bottom: 2px solid #333; padding: 4px 0; flex: 0 0 auto; }
-    .stamp-area { flex: 0 0 auto; height: 44px; }
-    .back { background: #fff; border: 1px solid var(--line); color: #075d67; display: inline-block; font-weight: 800; padding: 8px 12px; text-decoration: none; }
-    @media print {
-      :root { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
-      body { background: #fff; margin: 0; }
-      main { max-width: none; padding: 0; }
-      .screen-toolbar, .screen-actions, .folder-group, .print-view-title { display: none !important; }
-      .inspection-card { border: 0; box-shadow: none; display: flex; flex-direction: column; height: 100vh; height: 100dvh; margin: 0; page-break-after: always; page-break-inside: avoid; break-after: page; break-inside: avoid; }
-      .inspection-card:last-child { page-break-after: auto; break-after: auto; }
-      .card-head { background: #087f8c !important; color: #fff !important; flex: 0 0 auto; }
-      .photo-frame { flex: 1 1 0; min-height: 0; }
-      .photo-frame img { max-height: 100%; }
-      .details { flex: 0 0 auto; }
-    }
-    @media (max-width: 600px) { main { padding: 12px 10px 28px; } .screen-toolbar { align-items: stretch; } .screen-toolbar h1 { font-size: 20px; } .screen-toolbar-actions { width: 100%; } .screen-toolbar button { flex: 1 1 140px; } .folder-group.depth-1 { margin-left: 10px; } .folder-group.depth-2 { margin-left: 20px; } .folder-record { padding: 9px; } .card-head { padding: 12px 14px; } .card-head h2 { font-size: 18px; } .photo-frame { padding: 6px; } .details { padding: 8px 14px; } .detail { font-size: 14px; } .stamp-box { width: 64px; } .stamp-area { height: 36px; } .stamp-label { font-size: 12px; } }
-  </style>
-</head>
-<body>
-  <main id="app"></main>
-  <script>
-    (() => {
-      const payload = ${cardData};
-      const cards = Array.isArray(payload.cards) ? payload.cards : [];
-      const folders = Array.isArray(payload.folders) ? payload.folders : [];
-      const app = document.getElementById("app");
-      const selectedIds = new Set();
-      const text = (tag, value, className = "") => {
-        const element = document.createElement(tag);
-        if (className) element.className = className;
-        element.textContent = value;
-        return element;
-      };
-      const createButton = (label, className = "") => {
-        const button = document.createElement("button");
-        button.type = "button";
-        button.textContent = label;
-        if (className) button.className = className;
-        return button;
-      };
-      const childrenByParent = new Map();
-      folders.forEach(folder => {
-        const parentId = folder.parentId || null;
-        if (!childrenByParent.has(parentId)) childrenByParent.set(parentId, []);
-        childrenByParent.get(parentId).push(folder);
-      });
-      const cardsByFolder = new Map();
-      cards.forEach(card => {
-        const folderId = card.folderId || null;
-        if (!cardsByFolder.has(folderId)) cardsByFolder.set(folderId, []);
-        cardsByFolder.get(folderId).push(card);
-      });
-      const folderChildren = folderId => childrenByParent.get(folderId || null) || [];
-      const cardIdsInFolderTree = folderId => {
-        const result = [];
-        (cardsByFolder.get(folderId) || []).forEach(card => result.push(card.id));
-        folderChildren(folderId).forEach(child => result.push(...cardIdsInFolderTree(child.id)));
-        return result;
-      };
-      const hasCardsInFolderTree = folderId => cardIdsInFolderTree(folderId).length > 0;
-      const createCardArticle = card => {
-        const article = document.createElement("article");
-        article.className = "inspection-card";
-        const head = document.createElement("header");
-        head.className = "card-head";
-        head.append(text("h2", card.name || card.code || "巡檢紀錄"));
-        const photoFrame = document.createElement("div");
-        photoFrame.className = "photo-frame";
-        const image = document.createElement("img");
-        image.src = card.photoPath || "";
-        image.alt = card.name || card.code || "巡檢照片";
-        photoFrame.append(image);
-        const details = document.createElement("section");
-        details.className = "details";
-        details.append(text("div", "圖號：" + (card.code || "未填寫"), "detail"));
-        details.append(text("div", "改善事項：" + (card.defect || "未填寫"), "detail"));
-        const stampBoxes = document.createElement("div");
-        stampBoxes.className = "stamp-boxes";
-        stampBoxes.innerHTML = '<div class="stamp-box"><div class="stamp-label">巡視</div><div class="stamp-area"></div></div><div class="stamp-box"><div class="stamp-label">改修</div><div class="stamp-area"></div></div>';
-        details.append(stampBoxes);
-        article.append(head, photoFrame, details);
-        return article;
-      };
-      const updateSelectionUi = () => {
-        app.querySelectorAll("[data-card-select]").forEach(input => {
-          input.checked = selectedIds.has(input.dataset.cardSelect);
-        });
-        app.querySelectorAll("[data-folder-select]").forEach(input => {
-          const ids = cardIdsInFolderTree(input.dataset.folderSelect);
-          const selectedCount = ids.filter(id => selectedIds.has(id)).length;
-          input.checked = ids.length > 0 && selectedCount === ids.length;
-          input.indeterminate = selectedCount > 0 && selectedCount < ids.length;
-        });
-        const summary = app.querySelector("[data-selection-summary]");
-        if (summary) summary.textContent = "已選 " + selectedIds.size + " 張巡檢卡";
-        const selectToggle = app.querySelector("[data-select-toggle]");
-        if (selectToggle) {
-          const allSelected = cards.length > 0 && selectedIds.size === cards.length;
-          selectToggle.textContent = allSelected ? "取消全選" : "全選";
-        }
-      };
-      const waitForImages = () => Promise.all([...app.querySelectorAll("img")].map(image => {
-        if (image.complete) return Promise.resolve();
-        return new Promise(resolve => {
-          image.addEventListener("load", resolve, { once: true });
-          image.addEventListener("error", resolve, { once: true });
-        });
-      }));
-      const printCurrentCards = () => waitForImages().then(() => window.print());
-      const showSelectedCards = (autoPrint = false) => {
-        const selectedCards = cards.filter(card => selectedIds.has(card.id));
-        if (!selectedCards.length) {
-          window.alert("請先勾選資料夾或巡檢卡。");
-          return;
-        }
-        app.replaceChildren();
-        const actions = document.createElement("div");
-        actions.className = "screen-actions";
-        const back = createButton("返回巡檢卡列表");
-        back.addEventListener("click", showList);
-        const print = createButton("列印所選巡檢卡", "primary");
-        print.addEventListener("click", printCurrentCards);
-        actions.append(back, print);
-        app.append(actions, text("h1", "已選巡檢卡（" + selectedCards.length + " 張）", "print-view-title"));
-        selectedCards.forEach(card => app.append(createCardArticle(card)));
-        document.title = "已選巡檢卡 | 巡檢卡";
-        if (autoPrint) window.setTimeout(printCurrentCards, 80);
-      };
-      const bindListActions = () => {
-        app.querySelectorAll("[data-card-select]").forEach(input => {
-          input.addEventListener("change", event => {
-            const id = event.target.dataset.cardSelect;
-            if (event.target.checked) selectedIds.add(id); else selectedIds.delete(id);
-            updateSelectionUi();
-          });
-        });
-        app.querySelectorAll("[data-folder-select]").forEach(input => {
-          input.addEventListener("change", event => {
-            const ids = cardIdsInFolderTree(event.target.dataset.folderSelect);
-            ids.forEach(id => event.target.checked ? selectedIds.add(id) : selectedIds.delete(id));
-            updateSelectionUi();
-          });
-        });
-      };
-      const saveListScroll = cardId => {
-        try {
-          sessionStorage.setItem("inspection-card-scroll", JSON.stringify({
-            id: cardId || "",
-            top: window.scrollY || document.documentElement.scrollTop || 0,
-          }));
-        } catch (error) { /* Storage may be unavailable in a restricted browser context. */ }
-      };
-      const createCardLink = card => {
-        const link = document.createElement("a");
-        link.href = card.cardPath || ("?photo=" + encodeURIComponent(card.id));
-        link.addEventListener("click", () => saveListScroll(card.id));
-        return link;
-      };
-      const setFolderExpanded = (records, expanded) => {
-        records.hidden = !expanded;
-        const toggle = records.previousElementSibling?.querySelector(".folder-toggle");
-        if (toggle) {
-          toggle.setAttribute("aria-expanded", String(expanded));
-          toggle.textContent = expanded ? "收合" : "展開";
-        }
-      };
-      // 整列可點：點 head 空白處即展開/收合，點到勾選框/連結/按鈕則不觸發
-      const makeFolderHeadClickable = (head, records) => {
-        head.classList.add("is-clickable");
-        head.title = "點擊展開 / 收合";
-        head.tabIndex = 0;
-        head.addEventListener("click", event => {
-          if (event.target.closest("input, a, button")) return;
-          setFolderExpanded(records, records.hidden);
-        });
-        head.addEventListener("keydown", event => {
-          if (event.target !== head) return;
-          if (event.key !== "Enter" && event.key !== " ") return;
-          event.preventDefault();
-          setFolderExpanded(records, records.hidden);
-        });
-      };
-      const buildFolderGroup = (folder, depth = 0) => {
-        if (!hasCardsInFolderTree(folder.id)) return null;
-        const section = document.createElement("section");
-        section.className = "folder-group depth-" + Math.min(depth, 2);
-        const head = document.createElement("div");
-        head.className = "folder-group-head";
-        const checkbox = document.createElement("input");
-        checkbox.type = "checkbox";
-        checkbox.dataset.folderSelect = folder.id;
-        const directCount = (cardsByFolder.get(folder.id) || []).length;
-        const totalCount = cardIdsInFolderTree(folder.id).length;
-        const toggle = createButton("展開", "folder-toggle");
-        toggle.setAttribute("aria-expanded", "false");
-        const records = document.createElement("div");
-        records.className = "folder-records";
-        setFolderExpanded(records, false);
-        toggle.addEventListener("click", () => setFolderExpanded(records, records.hidden));
-        makeFolderHeadClickable(head, records);
-        head.append(checkbox, text("strong", folder.name || "未命名資料夾"), text("span", totalCount + " 張卡" + (directCount ? "" : "（子層）"), "folder-group-count"), toggle);
-        section.append(head);
-        (cardsByFolder.get(folder.id) || []).forEach(card => {
-          const row = document.createElement("div");
-          row.className = "folder-record";
-          const cardCheckbox = document.createElement("input");
-          cardCheckbox.type = "checkbox";
-          cardCheckbox.dataset.cardSelect = card.id;
-          const link = createCardLink(card);
-          link.append(text("span", (card.name || card.code || "巡檢紀錄") + " | " + (card.code || "未填圖號"), "record-title"), text("span", "改善事項：" + (card.defect || "未填寫"), "record-defect"));
-          row.append(cardCheckbox, link);
-          records.append(row);
-        });
-        folderChildren(folder.id).forEach(child => {
-          const childSection = buildFolderGroup(child, depth + 1);
-          if (childSection) records.append(childSection);
-        });
-        section.append(records);
-        return section;
-      };
-      const selectedId = () => {
-        const queryId = new URLSearchParams(location.search).get("photo");
-        if (queryId) return queryId;
-        try { return decodeURIComponent(location.hash.slice(1)); } catch { return ""; }
-      };
-      const readReturnState = () => {
-        const queryId = new URLSearchParams(location.search).get("return") || "";
-        let stored = null;
-        try {
-          const raw = sessionStorage.getItem("inspection-card-scroll");
-          if (raw) stored = JSON.parse(raw);
-          sessionStorage.removeItem("inspection-card-scroll");
-        } catch (error) { /* Storage may be unavailable in a restricted browser context. */ }
-        const id = queryId || (stored && stored.id) || "";
-        const top = stored && Number.isFinite(Number(stored.top)) ? Math.max(0, Number(stored.top)) : null;
-        return id || top !== null ? { id, top } : null;
-      };
-      const restoreListPosition = returnState => {
-        if (!returnState) return;
-        window.requestAnimationFrame(() => {
-          const target = [...app.querySelectorAll("[data-card-select]")].find(input => input.dataset.cardSelect === returnState.id);
-          if (target) {
-            let records = target.closest(".folder-records");
-            while (records) {
-              setFolderExpanded(records, true);
-              const group = records.closest(".folder-group");
-              records = group?.parentElement?.closest(".folder-records") || null;
-            }
-          }
-          if (returnState.top !== null) window.scrollTo(0, returnState.top);
-          else if (target) target.closest(".folder-record")?.scrollIntoView({ block: "center" });
-        });
-      };
-      const showList = () => {
-        const returnState = readReturnState();
-        app.replaceChildren();
-        if (!cards.length) {
-          app.append(text("div", "這份備份沒有照片巡檢卡。", "empty"));
-          return;
-        }
-        const toolbar = document.createElement("section");
-        toolbar.className = "screen-toolbar";
-        toolbar.append(text("h1", "巡檢卡"));
-        const summary = text("span", "已選 0 張巡檢卡", "selection-summary");
-        summary.dataset.selectionSummary = "true";
-        const toolbarActions = document.createElement("div");
-        toolbarActions.className = "screen-toolbar-actions";
-        const selectToggle = createButton("全選");
-        selectToggle.dataset.selectToggle = "true";
-        selectToggle.addEventListener("click", () => {
-          if (cards.length > 0 && selectedIds.size === cards.length) selectedIds.clear();
-          else cards.forEach(card => selectedIds.add(card.id));
-          updateSelectionUi();
-        });
-        const generate = createButton("產生所選巡檢卡", "primary");
-        generate.addEventListener("click", () => showSelectedCards(false));
-        const print = createButton("列印所選巡檢卡", "primary");
-        print.addEventListener("click", () => showSelectedCards(true));
-        toolbarActions.append(selectToggle, generate, print);
-        toolbar.append(summary, toolbarActions);
-        app.append(toolbar);
-        folderChildren(null).forEach(folder => {
-          const group = buildFolderGroup(folder);
-          if (group) app.append(group);
-        });
-        const uncategorized = cardsByFolder.get(null) || [];
-        if (uncategorized.length) {
-          const group = document.createElement("section");
-          group.className = "folder-group";
-          const head = document.createElement("div");
-          head.className = "folder-group-head";
-          const toggle = createButton("展開", "folder-toggle");
-          toggle.setAttribute("aria-expanded", "false");
-          const records = document.createElement("div");
-          records.className = "folder-records";
-          setFolderExpanded(records, false);
-          toggle.addEventListener("click", () => setFolderExpanded(records, records.hidden));
-          makeFolderHeadClickable(head, records);
-          head.append(text("strong", "未歸類"), text("span", uncategorized.length + " 張卡", "folder-group-count"), toggle);
-          group.append(head);
-          uncategorized.forEach(card => {
-            const row = document.createElement("div");
-            row.className = "folder-record";
-            const checkbox = document.createElement("input");
-            checkbox.type = "checkbox";
-            checkbox.dataset.cardSelect = card.id;
-            const link = createCardLink(card);
-            link.append(text("span", (card.name || card.code || "巡檢紀錄") + " | " + (card.code || "未填圖號"), "record-title"), text("span", "改善事項：" + (card.defect || "未填寫"), "record-defect"));
-            row.append(checkbox, link);
-            records.append(row);
-          });
-          group.append(records);
-          app.append(group);
-        }
-        bindListActions();
-        updateSelectionUi();
-        document.title = "巡檢卡 | 巡檢卡";
-        restoreListPosition(returnState);
-      };
-      const showCard = card => {
-        app.replaceChildren();
-        const actions = document.createElement("div");
-        actions.className = "screen-actions";
-        const back = document.createElement("a");
-        back.className = "back";
-        back.href = "${INSPECTION_CARD_FILE}?return=" + encodeURIComponent(card.id || "");
-        back.textContent = "返回巡檢卡列表";
-        const print = createButton("列印巡檢卡", "primary");
-        print.addEventListener("click", printCurrentCards);
-        actions.append(back, print);
-        app.append(actions, createCardArticle(card));
-        document.title = (card.name || card.code || "巡檢卡") + " | 巡檢卡";
-      };
-      const render = () => {
-        const card = cards.find(item => item.id === selectedId());
-        if (card) showCard(card); else showList();
-      };
-      window.addEventListener("hashchange", render);
-      render();
-    })();
-  <\/script>
-      </body>
-</html>`;
       }
 
       async function archiveDataToBlob(data, type = "application/octet-stream") {
@@ -5080,8 +4913,12 @@ window.__appBooted = true;
         let exportedPhotoBytes = 0;
         const exportedPhotoLinks = new Map();
         const inspectionCards = [];
+        const reportRecords = [];
         const cardFiles = [];
-        for (const record of archiveRecords) {
+        for (let recIdx = 0; recIdx < archiveRecords.length; recIdx++) {
+          const record = archiveRecords[recIdx];
+          const recordFolderPath = folderPathFromList(record.folderId, folders);
+          const exportedRecPhotos = [];
           for (const photo of record.photos || []) {
             const sourcePhoto = { ...photo };
             const sourceBlob = await getPhotoBlob(photo.id, sourcePhoto);
@@ -5112,20 +4949,50 @@ window.__appBooted = true;
               card: inspectionCardLinkTarget(photo.id),
               original: originalTarget,
             });
+            exportedRecPhotos.push({
+              id: photo.id,
+              src: originalTarget,
+              cardPath,
+              fileName: photo.fileName || "",
+              capturedAt: photo.capturedAt || null,
+            });
             inspectionCards.push({
               id: photo.id,
+              recordId: record.id,
               name: record.name || "",
               code: record.code || "",
               defect: record.defect || "",
+              urgency: record.urgency || "C",
+              needCorrection: Boolean(record.needCorrection),
+              correctCode: record.correctCode || "",
+              capturedAt: photo.capturedAt || null,
+              lat: record.lat,
+              lng: record.lng,
               photoPath: originalTarget,
               cardPath,
               folderId: record.folderId || null,
-              folderPath: folderPathFromList(record.folderId, folders),
+              folderPath: recordFolderPath,
             });
             photoCount++;
             if (onProgress) onProgress(photoCount, Math.max(1, totalPhotos));
             if (photoCount % 10 === 0) await new Promise(r => setTimeout(r, 0));
           }
+          reportRecords.push({
+            id: record.id || ("rec_" + recIdx),
+            origIdx: recIdx,
+            seqNo: recIdx + 1,
+            name: record.name || "",
+            code: record.code || "",
+            defect: record.defect || "",
+            urgency: record.urgency || "C",
+            needCorrection: Boolean(record.needCorrection),
+            correctCode: record.correctCode || "",
+            folderId: record.folderId || null,
+            folderPath: recordFolderPath,
+            lat: record.lat,
+            lng: record.lng,
+            photos: exportedRecPhotos,
+          });
         }
 
         const recordsJson = JSON.stringify({
@@ -5151,7 +5018,7 @@ window.__appBooted = true;
           await addArchiveFile(manifestFiles, archiveFiles, "address-bookmarks.json", JSON.stringify(addressBM, null, 2), "application/json");
         } catch {}
 
-        await addArchiveFile(manifestFiles, archiveFiles, INSPECTION_CARD_FILE, createInspectionCardHtml(inspectionCards, folders), "text/html");
+        await addArchiveFile(manifestFiles, archiveFiles, INSPECTION_CARD_FILE, createInspectionCardHtml({ records: reportRecords, folders, archiveTitle, exportedAt }), "text/html");
         inspectionCards.forEach(card => {
           cardFiles.push({ path: card.cardPath, data: createInspectionCardDetailHtml(card) });
         });
@@ -5173,7 +5040,7 @@ window.__appBooted = true;
           `照片版本：${photoProfile === "compressed" ? "高畫質版（已最佳化並避免跨裝置重複壓縮）" : "原圖（可完整還原）"}`,
           "請先解壓縮 ZIP，再開啟 records.xlsx。",
           `Excel 的「巡視紀錄」與「照片連結」工作表提供「巡檢卡連結」與「${photoProfile === "compressed" ? "照片連結" : "原始照片連結"}」。`,
-          `${INSPECTION_CARD_FILE} 是依資料夾分類的巡檢卡列表；cards 資料夾存放各照片的巡檢卡，使用同包 photos 資料夾內的圖片，不會額外複製照片檔案。`,
+          `${INSPECTION_CARD_FILE} 是離線互動式巡檢報告工作台（支援資料夾樹狀目錄與縮圖、緩急/不良篩選、A4 排版列印、彙整總表封面、燈箱縮放、補註與另存已排版 HTML）；cards 資料夾存放各照片的獨立巡檢卡，皆共用同包 photos 資料夾內的圖片，不會額外複製照片檔案。`,
           "manifest.json 會列出每個檔案的大小與 SHA-256，可在資料還原前重新檢查。",
           "records.json 可用於資料還原。還原前請先確認不會覆蓋現有資料。",
         ].join("\r\n");
@@ -5368,8 +5235,17 @@ window.__appBooted = true;
             manifestHash,
           });
           const lsKeys = window.__BOOKMARK_LS_KEYS || { cadastre: "tp_cadastre_bookmarks_v1", address: "tp_address_bookmarks_v1" };
-          const cadastreBM = JSON.parse(localStorage.getItem(lsKeys.cadastre) || "[]");
-          const addressBM = JSON.parse(localStorage.getItem(lsKeys.address) || "[]");
+          let cadastreBM = [], addressBM = [];
+          if (window.__bookmarkDB) {
+            try { cadastreBM = await window.__bookmarkDB.loadBookmarks("cadastre") || []; } catch {}
+            try { addressBM = await window.__bookmarkDB.loadBookmarks("address") || []; } catch {}
+          }
+          if (!cadastreBM.length) {
+            try { cadastreBM = JSON.parse(localStorage.getItem(lsKeys.cadastre) || "[]"); } catch {}
+          }
+          if (!addressBM.length) {
+            try { addressBM = JSON.parse(localStorage.getItem(lsKeys.address) || "[]"); } catch {}
+          }
           const bookmarkInfo = (cadastreBM.length + addressBM.length > 0) ? `、收藏 ${cadastreBM.length} 筆地籍 + ${addressBM.length} 筆門牌` : "";
           GlobalModal.alert(`ZIP 匯出完成：${records.length} 筆紀錄、${photoCount} 張照片${bookmarkInfo}（${photoProfile === "compressed" ? "高畫質版" : "原圖"}）。解壓縮後可開啟 records.xlsx、巡檢卡或使用資料還原。${toCloud ? "並已上傳到雲端硬碟（" + cloudName + "）。" : ""}`);
         } catch (error) {
@@ -5523,6 +5399,9 @@ window.__appBooted = true;
             bookmarkDrive.share(resume.subType, {
               shareTitle: resume.shareTitle || "",
               resetInspected: resume.resetInspected !== false,
+              presetFilter: resume.presetFilter || null,
+              recordUids: Array.isArray(resume.recordUids) ? resume.recordUids : null,
+              scopeLabel: resume.scopeLabel || "",
             });
           } else if (resume.type === "batch_share_result_upload") {
             if (window.__resumeBatchShareResultUpload) {
@@ -6172,6 +6051,26 @@ window.__appBooted = true;
         };
       }
 
+      function getBookmarkDedupKey(type, b) {
+        if (!b || typeof b !== "object") return String(b ?? "");
+        if (type === "cadastre") {
+          if ((b.town || b.townCode) && b.section && b.number) {
+            return `cad:${b.cityCode || "D"}|${b.townCode || b.town || ""}|${b.section}|${b.number}`;
+          }
+          return b.id || JSON.stringify(b);
+        }
+        if (type === "address") {
+          const addr = String(b.addr || b.address || "").trim();
+          const la = Number(b.la ?? b.lat);
+          const ln = Number(b.ln ?? b.lng);
+          if (addr && Number.isFinite(la) && Number.isFinite(ln)) {
+            return `addr:${addr}|${la.toFixed(5)}|${ln.toFixed(5)}`;
+          }
+          return b.id || addr || JSON.stringify(b);
+        }
+        return b.uid || b.id || b.custNo || b.number || b.address || b.addr || JSON.stringify(b);
+      }
+
       function getBookmarkModuleButton(type, action) {
         if (type === "cadastre") {
           if (action === "upload") return document.getElementById("v2CadastreDriveUpload");
@@ -6562,7 +6461,7 @@ window.__appBooted = true;
               bookmarkDriveProgressHide(type);
               GlobalModal.show({
                 title: `☁️ 選擇雲端「${cfg.label}」備份`,
-                content: `<div style="font-size:13px; color:#334155; margin-bottom:8px;">本機目前已有 <strong>${currentBookmarks.length}</strong> 筆「${cfg.label}」。請選擇要操作的檔案（已自動隱藏無照片的分享派工檔）：</div>` +
+                content: `<div style="font-size:13px; color:#334155; margin-bottom:8px;">本機目前已有 <strong>${currentBookmarks.length}</strong> 筆「${cfg.label}」。請選擇要操作的檔案${type === "batch" ? "（已自動隱藏無照片的分享派工檔）" : ""}：</div>` +
                   fileRows +
                   directReportBtnHtml +
                   '<button type="button" style="margin-top:8px; width:100%; padding:6px 8px; border:1px solid #86efac; border-radius:5px; background:#f0fdf4; color:#166534; font-size:12px; font-weight:700; cursor:pointer;" onclick="window.__v2BmDriveOpenTrash()">♻️ 查看雲端垃圾桶</button>',
@@ -6774,10 +6673,12 @@ window.__appBooted = true;
                     }
                   });
                 }
-                const existKeys = new Set(currentBookmarks.map(b => b.id || b.custNo || b.number || b.address || b.addr || JSON.stringify(b)));
+                const existKeys = new Set(currentBookmarks.map(b => getBookmarkDedupKey(type, b)));
                 const newItems = downloaded.filter(b => {
-                  const k = b.id || b.custNo || b.number || b.address || b.addr || JSON.stringify(b);
-                  return !existKeys.has(k);
+                  const k = getBookmarkDedupKey(type, b);
+                  if (existKeys.has(k)) return false;
+                  existKeys.add(k);
+                  return true;
                 });
                 bookmarkAdded = newItems.length;
                 mergedBookmarks = [...currentBookmarks, ...newItems];
@@ -6787,12 +6688,12 @@ window.__appBooted = true;
               bookmarkAdded = downloaded.length;
             }
 
-            // 僅寫入對應模組專屬 localStorage 鍵值，避免污染其他模組資料
-            if (cfg.lsKey) {
-              localStorage.setItem(cfg.lsKey, JSON.stringify(mergedBookmarks));
-            }
+            // IndexedDB 為主存放區（無 5MB 上限），localStorage 作為快速快取並容忍容量上限
             if (cfg.dbType && window.__bookmarkDB) {
               try { await window.__bookmarkDB.saveBookmarks(cfg.dbType, mergedBookmarks); } catch {}
+            }
+            if (cfg.lsKey) {
+              try { localStorage.setItem(cfg.lsKey, JSON.stringify(mergedBookmarks)); } catch {}
             }
             if (type === "batch" && window.BatchPhotoDB) {
               bookmarkDriveProgressUpdate("batch", 94, `寫入 ${pendingPhotoEntries.length} 張相片至本機…`);
@@ -7067,17 +6968,33 @@ window.__appBooted = true;
           const originalText = button ? button.textContent : "";
           const shareTitle = String(options?.shareTitle || "").trim();
           const resetInspected = options?.resetInspected !== false;
+          const presetFilter = (options?.presetFilter && typeof options.presetFilter === "object" && options.presetFilter.filters)
+            ? options.presetFilter
+            : null;
+          const recordUids = (Array.isArray(options?.recordUids) && options.recordUids.length)
+            ? options.recordUids.map(String)
+            : null;
+          const scopeLabel = String(options?.scopeLabel || "").trim();
           if (button) { button.disabled = true; button.textContent = "☁️ 登入 Google 中…"; }
 
-          window.__v2DriveResume = { type: "bookmark_share", subType: type, shareTitle, resetInspected };
+          window.__v2DriveResume = { type: "bookmark_share", subType: type, shareTitle, resetInspected, presetFilter, recordUids, scopeLabel };
 
           let bookmarks = [];
           if (type === "batch") {
-            if (window.__getBatchRecords) {
-              try { bookmarks = window.__getBatchRecords() || []; } catch {}
-            }
-            if (!bookmarks.length) {
-              try { bookmarks = JSON.parse(localStorage.getItem(cfg.lsKey) || "[]"); } catch {}
+            if (Array.isArray(options?.records) && options.records.length) {
+              bookmarks = options.records.slice();
+            } else {
+              if (window.__getBatchRecords) {
+                try { bookmarks = window.__getBatchRecords() || []; } catch {}
+              }
+              if (!bookmarks.length) {
+                try { bookmarks = JSON.parse(localStorage.getItem(cfg.lsKey) || "[]"); } catch {}
+              }
+              if (recordUids && bookmarks.length) {
+                const uidSet = new Set(recordUids);
+                const subset = bookmarks.filter(r => uidSet.has(String(r.uid)));
+                if (subset.length) bookmarks = subset;
+              }
             }
           }
 
@@ -7105,6 +7022,8 @@ window.__appBooted = true;
               delete copy._marker;
               if (resetInspected) {
                 copy.inspected = false;
+                copy.notFound = false;
+                copy.notFoundNote = "";
                 delete copy.inspectDate;
               }
               return copy;
@@ -7115,11 +7034,16 @@ window.__appBooted = true;
               createdAt: now.toLocaleString("zh-TW"),
               resetInspected,
               records: cleanBookmarks,
+              ...(presetFilter ? { presetFilter } : {}),
             };
             const blob = new Blob([JSON.stringify(sharePayload, null, 2)], { type: "application/json" });
             const titleDesc = shareTitle ? `【${shareTitle}】` : "";
             const statusDesc = resetInspected ? "已重置全待跑" : "保留原進度";
-            const description = `🔗 現場巡查專用分享檔${titleDesc} (${bookmarks.length} 只電表 · ${statusDesc}) · 刪除此檔即作廢分享網址 · 建立於 ${now.toLocaleString("zh-TW")}`;
+            const presetDesc = presetFilter
+              ? ` · 含預設篩選(${presetFilter.mode === "highlight" ? "高亮全部" : "只看符合"})`
+              : "";
+            const scopeDesc = scopeLabel ? ` · ${scopeLabel}` : "";
+            const description = `🔗 現場巡查專用分享檔${titleDesc} (${bookmarks.length} 只電表 · ${statusDesc}${scopeDesc}${presetDesc}) · 刪除此檔即作廢分享網址 · 建立於 ${now.toLocaleString("zh-TW")}`;
 
             bookmarkDriveProgressUpdate(type, 30, "上傳分享檔 0%…");
             const uploaded = await uploadZipToDrive(blob, fileName, (pct) => {
@@ -7226,12 +7150,16 @@ window.__appBooted = true;
         try {
           const lsKeys = window.__BOOKMARK_LS_KEYS || { cadastre: "tp_cadastre_bookmarks_v1", address: "tp_address_bookmarks_v1", batch: "tp_batch_meter_bookmarks_v1" };
           if (Array.isArray(extra.cadastreBookmarks)) {
-            localStorage.setItem(lsKeys.cadastre, JSON.stringify(extra.cadastreBookmarks));
-            if (window.__bookmarkDB) await window.__bookmarkDB.saveBookmarks("cadastre", extra.cadastreBookmarks);
+            if (window.__bookmarkDB) {
+              try { await window.__bookmarkDB.saveBookmarks("cadastre", extra.cadastreBookmarks); } catch {}
+            }
+            try { localStorage.setItem(lsKeys.cadastre, JSON.stringify(extra.cadastreBookmarks)); } catch {}
           }
           if (Array.isArray(extra.addressBookmarks)) {
-            localStorage.setItem(lsKeys.address, JSON.stringify(extra.addressBookmarks));
-            if (window.__bookmarkDB) await window.__bookmarkDB.saveBookmarks("address", extra.addressBookmarks);
+            if (window.__bookmarkDB) {
+              try { await window.__bookmarkDB.saveBookmarks("address", extra.addressBookmarks); } catch {}
+            }
+            try { localStorage.setItem(lsKeys.address, JSON.stringify(extra.addressBookmarks)); } catch {}
           }
           try { window.dispatchEvent(new CustomEvent("bookmarksRestored")); } catch {}
         } catch {}
@@ -7323,16 +7251,31 @@ window.__appBooted = true;
         for (const [bmType, bmKey] of [["cadastreBookmarks", lsKeys.cadastre], ["addressBookmarks", lsKeys.address]]) {
           const remoteBm = imported[bmType];
           if (!Array.isArray(remoteBm) || !remoteBm.length) continue;
+          const bmTypeShort = bmKey.includes("cadastre") ? "cadastre" : "address";
           let localBm = [];
-          try { localBm = JSON.parse(localStorage.getItem(bmKey) || "[]"); } catch {}
-          const localIds = new Set(localBm.map(b => b.id || b.address || JSON.stringify(b)));
-          const newBm = remoteBm.filter(b => !localIds.has(b.id || b.address || JSON.stringify(b)));
+          if (window.__bookmarkDB) {
+            try {
+              const loaded = await window.__bookmarkDB.loadBookmarks(bmTypeShort);
+              if (Array.isArray(loaded)) localBm = loaded;
+            } catch {}
+          }
+          if (!localBm.length) {
+            try { localBm = JSON.parse(localStorage.getItem(bmKey) || "[]"); } catch {}
+          }
+          const localIds = new Set(localBm.map(b => getBookmarkDedupKey(bmTypeShort, b)));
+          const newBm = remoteBm.filter(b => {
+            const k = getBookmarkDedupKey(bmTypeShort, b);
+            if (localIds.has(k)) return false;
+            localIds.add(k);
+            return true;
+          });
           if (newBm.length) {
             localBm.push(...newBm);
             bookmarksAdded += newBm.length;
-            localStorage.setItem(bmKey, JSON.stringify(localBm));
-            const bmTypeShort = bmKey.includes("cadastre") ? "cadastre" : "address";
-            if (window.__bookmarkDB) await window.__bookmarkDB.saveBookmarks(bmTypeShort, localBm);
+            if (window.__bookmarkDB) {
+              try { await window.__bookmarkDB.saveBookmarks(bmTypeShort, localBm); } catch {}
+            }
+            try { localStorage.setItem(bmKey, JSON.stringify(localBm)); } catch {}
           }
         }
         if (bookmarksAdded) window.dispatchEvent(new CustomEvent("bookmarksRestored"));
@@ -7619,7 +7562,7 @@ window.__appBooted = true;
         const editToggleEl = document.getElementById("defectEditToggle");
         const isInsideEdit = e.target.closest?.("#defectEditPanel, #defectEditToggle");
         if (!isInsideEdit && editPanelEl && !editPanelEl.hasAttribute("hidden")) {
-          const openAnother = e.target.closest?.("#v2AddressToggle, #mapSearchToggle, #layerMenuToggle, #v2CadastreToggle, #v2SyncToggle, #v2AddressPanel, #mapSearchPanel, #layerMenuPanel, #v2CadastrePanel, #v2SyncPanel");
+          const openAnother = e.target.closest?.("#v2AddressToggle, #mapSearchToggle, #layerMenuToggle, #v2CadastreToggle, #v2BatchMeterToggle, #v2SyncToggle, #v2AddressPanel, #mapSearchPanel, #layerMenuPanel, #v2CadastrePanel, #v2BatchMeterPanel, #v2SyncPanel, #batchLabelModeFab, #markerOverlayPopover, #batchFitBoundsBtn, #locateButton");
           if (openAnother) closeDefectEditPanel();
         }
         const statHeader = e.target.closest('.defect-stat-header');
@@ -7650,6 +7593,7 @@ window.__appBooted = true;
             container.style.display = "none";
             input.value = "";
           }
+          syncEditAdvancedFold();
         }
 
         const gpsCodeButton = e.target.closest("#btn-fill-gps-code");
@@ -7717,6 +7661,7 @@ window.__appBooted = true;
           });
 
           updateSidebarIconPreview();
+          syncEditAdvancedFold();
           scheduleEditDraftSave();
           return;
         }
@@ -7725,6 +7670,7 @@ window.__appBooted = true;
           document.getElementById("sidebar-icon-input").value = "";
           document.querySelectorAll("#tabEdit .icon-chip-btn").forEach(btn => btn.classList.remove("is-selected"));
           updateSidebarIconPreview();
+          syncEditAdvancedFold();
           scheduleEditDraftSave();
           return;
         }
@@ -7946,6 +7892,9 @@ window.__appBooted = true;
             openEditPanel(record);
           }).addTo(recordsLayer);
         }
+        if (inspectionLayerMasterVisible && !map.hasLayer(recordsLayer)) recordsLayer.addTo(map);
+        else if (!inspectionLayerMasterVisible && map.hasLayer(recordsLayer)) map.removeLayer(recordsLayer);
+        window.__notifyMapMarkersChanged?.();
       }
 
       // ==========================================
@@ -9338,12 +9287,21 @@ function renderDefectStats() {
         el.innerHTML = html;
       }
 
-      document.getElementById('scrollTopBtn').addEventListener('click', () => { document.querySelector('.folders-section').scrollTo({ top: 0, behavior: 'smooth' }); });
-      document.getElementById('scrollBotBtn').addEventListener('click', () => { const el = document.querySelector('.folders-section'); el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' }); });
-      document.getElementById('statsScrollTopBtn').addEventListener('click', () => { document.getElementById('defectStatsContent').scrollTo({ top: 0, behavior: 'smooth' }); });
-      document.getElementById('statsScrollBotBtn').addEventListener('click', () => { const el = document.getElementById('defectStatsContent'); el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' }); });
-      document.getElementById('photoScrollTopBtn').addEventListener('click', () => { document.querySelector('.photo-browser')?.scrollTo({ top: 0, behavior: 'smooth' }); });
-      document.getElementById('photoScrollBotBtn').addEventListener('click', () => { const el = document.querySelector('.photo-browser'); el?.scrollTo({ top: el.scrollHeight, behavior: 'smooth' }); });
+      document.getElementById('scrollTopBtn')?.addEventListener('click', () => { document.querySelector('.folders-section').scrollTo({ top: 0, behavior: 'smooth' }); });
+      document.getElementById('scrollBotBtn')?.addEventListener('click', () => { const el = document.querySelector('.folders-section'); el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' }); });
+      document.getElementById('statsScrollTopBtn')?.addEventListener('click', () => { document.getElementById('defectStatsContent').scrollTo({ top: 0, behavior: 'smooth' }); });
+      document.getElementById('statsScrollBotBtn')?.addEventListener('click', () => { const el = document.getElementById('defectStatsContent'); el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' }); });
+      document.getElementById('photoScrollTopBtn')?.addEventListener('click', () => { document.querySelector('.photo-browser')?.scrollTo({ top: 0, behavior: 'smooth' }); });
+      document.getElementById('photoScrollBotBtn')?.addEventListener('click', () => { const el = document.querySelector('.photo-browser'); el?.scrollTo({ top: el.scrollHeight, behavior: 'smooth' }); });
+      document.getElementById('recordsSearchInput')?.addEventListener('input', () => renderFolders());
+      document.getElementById('recordsUrgencyFilter')?.addEventListener('change', () => renderFolders());
+      document.getElementById('recordsFilterClearBtn')?.addEventListener('click', () => {
+        const s = document.getElementById('recordsSearchInput');
+        const u = document.getElementById('recordsUrgencyFilter');
+        if (s) s.value = '';
+        if (u) u.value = '';
+        renderFolders();
+      });
 
       let currentAllResults = [];
       let activeCityPill = "all";
@@ -9834,11 +9792,14 @@ function renderDefectStats() {
       }
 
       locationElements.locateButton.addEventListener("click", () => {
+        window.__closeMarkerOverlayPopover?.();
         disableRouteLayerForTools();
         if (locationWatchId !== null) {
           stopLocationTracking(locationElements.locateButton);
           return;
         }
+        if (!collapsePanelControl()) return;
+        window.__closeAllPanelsExcept?.(null);
         startLocationTracking(locationElements.locateButton);
       });
 

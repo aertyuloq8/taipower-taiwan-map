@@ -4,7 +4,7 @@
   border: 1px solid var(--line, #cbd5e1);
   border-radius: 12px;
   box-shadow: var(--shadow);
-  display: none;
+  display: flex;
   flex-direction: column;
   left: calc(10px + env(safe-area-inset-left, 0px));
   max-height: calc(100vh - 80px);
@@ -14,26 +14,78 @@
   top: calc(60px + env(safe-area-inset-top, 0px));
   width: min(420px, calc(100vw - 20px));
   z-index: calc(var(--control-z, 1000) + 20);
+  visibility: hidden;
+  opacity: 0;
+  pointer-events: none;
+  transform: translateY(-6px);
+  contain: layout style;
+  transition: opacity 0.15s ease, transform 0.15s ease, visibility 0s linear 0.15s;
 }
-.v2-batch-panel.is-open { display: flex; }
+.v2-batch-panel.is-open {
+  visibility: visible;
+  opacity: 1;
+  pointer-events: auto;
+  transform: translateY(0);
+  transition: opacity 0.15s ease, transform 0.15s ease, visibility 0s linear 0s;
+}
 
 @media (max-width: 768px) {
   .v2-batch-panel {
-    border-radius: 14px;
-    max-height: calc(100dvh - 74px);
-    top: calc(64px + env(safe-area-inset-top, 0px));
-    width: min(420px, calc(100vw - 20px));
+    border-left: 0;
+    border-right: 0;
+    border-bottom: 0;
+    border-radius: 18px 18px 0 0;
+    top: auto;
+    bottom: 0;
+    left: 0;
+    right: 0;
+    width: 100vw;
+    max-width: none;
+    height: calc(100dvh - 64px - env(safe-area-inset-top, 0px));
+    max-height: calc(100dvh - 64px - env(safe-area-inset-top, 0px));
+    box-shadow: 0 -14px 36px rgba(22, 36, 52, 0.22);
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+    z-index: calc(var(--control-z, 1000) + 40);
+    transform: translateY(100%);
+    opacity: 1;
+    visibility: hidden;
+    pointer-events: none;
+    transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1), visibility 0s linear 0.22s;
+  }
+  .v2-batch-panel.is-open {
+    transform: translateY(0);
+    opacity: 1;
+    visibility: visible;
+    pointer-events: auto;
+    transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1), visibility 0s linear 0s;
   }
 }
 
 @media (max-height: 520px) and (orientation: landscape) {
   .v2-batch-panel {
+    border: 1px solid var(--line, #cbd5e1);
+    border-radius: 12px;
     bottom: calc(10px + env(safe-area-inset-bottom, 0px));
+    height: auto;
     left: auto;
     max-height: none;
+    padding-bottom: 0;
     right: calc(10px + env(safe-area-inset-right, 0px));
     top: calc(62px + env(safe-area-inset-top, 0px));
     width: min(420px, calc(100vw - 20px));
+    box-shadow: var(--shadow);
+    transform: translateY(-6px);
+    opacity: 0;
+    visibility: hidden;
+    pointer-events: none;
+    transition: opacity 0.15s ease, transform 0.15s ease, visibility 0s linear 0.15s;
+  }
+  .v2-batch-panel.is-open {
+    transform: translateY(0);
+    opacity: 1;
+    visibility: visible;
+    pointer-events: auto;
+    transition: opacity 0.15s ease, transform 0.15s ease, visibility 0s linear 0s;
   }
 }
 
@@ -55,9 +107,9 @@
   padding-bottom: 8px;
 }
 .v2-batch-title {
-  font-size: 15px;
+  font-size: 14px;
   font-weight: 800;
-  color: #0f766e;
+  color: var(--accent-dark, #0f766e);
 }
 .v2-batch-close {
   background: transparent;
@@ -98,9 +150,11 @@
   font-size: 13px;
   font-weight: 700;
   cursor: pointer;
-  transition: background 0.15s ease;
+  transition: background 0.15s ease, transform 0.12s ease;
 }
-.v2-batch-btn-primary:hover { background: #115e59; }
+@media (hover: hover) and (pointer: fine) {
+  .v2-batch-btn-primary:hover { background: #115e59; }
+}
 
 .v2-batch-btn-secondary {
   background: #f1f5f9;
@@ -112,7 +166,9 @@
   font-weight: 700;
   cursor: pointer;
 }
-.v2-batch-btn-secondary:hover { background: #e2e8f0; }
+@media (hover: hover) and (pointer: fine) {
+  .v2-batch-btn-secondary:hover { background: #e2e8f0; }
+}
 
 .v2-batch-progress {
   margin-top: 6px;
@@ -176,11 +232,15 @@
   display: flex;
   flex-direction: column;
   gap: 4px;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 56px;
 }
-.v2-batch-item:hover {
-  background: #f0fdf4;
-  border-color: #86efac;
-  transform: translateY(-1px);
+@media (hover: hover) and (pointer: fine) {
+  .v2-batch-item:hover {
+    background: #f0fdf4;
+    border-color: #86efac;
+    transform: translateY(-1px);
+  }
 }
 .v2-batch-item-title {
   font-weight: 700;
@@ -365,6 +425,11 @@
 .batch-marker-pin.is-fallback {
   background: #d97706; /* 橘色：門牌查無，轉用圖號 */
 }
+.batch-marker-pin.is-not-found {
+  background: #be185d !important; /* 玫紅：現場找不到 */
+  border-color: #fde047 !important;
+  box-shadow: 0 0 0 2.5px rgba(225, 29, 72, 0.45), 0 3px 8px rgba(0,0,0,0.4);
+}
 /* 同變壓器/桿位多戶 Marker 聚合角標 */
 .batch-marker-pin.is-cluster {
   box-shadow: 0 0 0 2px rgba(15, 118, 110, 0.5), 0 3px 8px rgba(0,0,0,0.4);
@@ -507,11 +572,18 @@
   margin-bottom: 0;
 }
 .batch-popup-item-actions {
-  display: flex;
-  gap: 6px;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 5px;
   margin-top: 6px;
   padding-top: 4px;
   border-top: 1px dashed #e2e8f0;
+}
+.batch-popup-item-actions .batch-popup-act-btn {
+  white-space: nowrap;
+}
+.batch-popup-item-actions .batch-popup-act-btn.is-del:nth-child(odd):last-child {
+  grid-column: 1 / -1;
 }
 .batch-popup-act-btn {
   flex: 1;
@@ -538,6 +610,97 @@
 .batch-popup-act-btn.is-nav:hover {
   background: var(--accent, #14b8a6);
   border-color: var(--accent-dark, #0f766e);
+  color: #fff;
+}
+.batch-popup-act-btn.is-cadastre,
+.batch-item-act-btn.is-cadastre {
+  background: #fffbeb;
+  color: #b45309;
+  border: 1px solid #fcd34d;
+}
+@media (hover: hover) and (pointer: fine) {
+  .batch-popup-act-btn.is-cadastre:hover,
+  .batch-item-act-btn.is-cadastre:hover {
+    background: #f59e0b;
+    border-color: #d97706;
+    color: #fff;
+  }
+}
+.batch-popup-act-btn.is-not-found,
+.batch-item-act-btn.is-not-found {
+  background: #fff1f2;
+  color: #be185d;
+  border: 1px solid #fda4af;
+}
+.batch-popup-act-btn.is-not-found.is-active,
+.batch-item-act-btn.is-not-found.is-active {
+  background: #be185d;
+  color: #fff;
+  border-color: #9d174d;
+}
+@media (hover: hover) and (pointer: fine) {
+  .batch-popup-act-btn.is-not-found:hover:not(.is-active),
+  .batch-item-act-btn.is-not-found:hover:not(.is-active) {
+    background: #ffe4e6;
+    border-color: #f43f5e;
+  }
+}
+.v2-batch-item.is-not-found {
+  border-color: #fda4af;
+  background: #fffafb;
+}
+.v2-batch-badge-not-found {
+  display: inline-flex;
+  align-items: center;
+  background: #ffe4e6;
+  color: #be185d;
+  border: 1px solid #fda4af;
+  border-radius: 4px;
+  padding: 1px 5px;
+  font-size: 10px;
+  font-weight: 800;
+  margin-right: 4px;
+  white-space: nowrap;
+}
+.v2-batch-not-found-note {
+  margin-top: 4px;
+  padding: 4px 8px;
+  background: #fff1f2;
+  border: 1px solid #fecdd3;
+  border-left: 3px solid #be185d;
+  border-radius: 5px;
+  color: #9f1239;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1.4;
+}
+.batch-map-label.is-not-found {
+  border-color: #be185d !important;
+  background: #fff1f2 !important;
+}
+.batch-label-not-found-badge {
+  background: #be185d;
+  color: #fff;
+  font-size: 10px;
+  font-weight: 800;
+  padding: 1px 5px;
+  border-radius: 4px;
+  margin-left: 3px;
+  white-space: nowrap;
+}
+.bm-nf-preset-chip {
+  padding: 6px 12px;
+  border-radius: 999px;
+  border: 1px solid #fda4af;
+  background: #fff1f2;
+  color: #9f1239;
+  font-size: 13px;
+  font-weight: 800;
+  cursor: pointer;
+}
+.bm-nf-preset-chip.is-selected {
+  background: #be185d;
+  border-color: #9d174d;
   color: #fff;
 }
 .batch-popup-act-btn.is-del {
@@ -590,9 +753,11 @@
   transition: all 0.15s ease;
   box-sizing: border-box;
 }
-.v2-batch-trio-btn:hover {
-  background: #f8fafc;
-  border-color: #94a3b8;
+@media (hover: hover) and (pointer: fine) {
+  .v2-batch-trio-btn:hover {
+    background: #f8fafc;
+    border-color: #94a3b8;
+  }
 }
 .v2-batch-trio-btn.is-active {
   background: #f0fdf4;
@@ -611,9 +776,11 @@
   border-color: #cbd5e1;
   color: #0f766e;
 }
-.v2-batch-filter-trio-btn:hover {
-  background: #ecfdf5;
-  border-color: #86efac;
+@media (hover: hover) and (pointer: fine) {
+  .v2-batch-filter-trio-btn:hover {
+    background: #ecfdf5;
+    border-color: #86efac;
+  }
 }
 .v2-batch-filter-trio-btn.has-filter {
   background: #0f766e;
@@ -705,33 +872,32 @@
   box-sizing: border-box;
   transition: all 0.15s ease;
 }
-.v2-batch-fold .btn-action:hover {
-  filter: brightness(0.96);
-}
 #batchShareBtn,
 .btn-share-link {
   background: #ecfeff !important;
   color: #0f766e !important;
   border: 1px dashed #0f766e !important;
 }
-#batchShareBtn:hover,
-.btn-share-link:hover {
-  background: #cffafe !important;
-  color: #0d9488 !important;
-}
-
-#batchFitBoundsBtn,
 .v2-batch-btn-view,
 .v2-batch-action-btn.btn-sync {
   background: #f0f9ff !important;
   color: #0369a1 !important;
   border: 1px dashed #0284c7 !important;
 }
-#batchFitBoundsBtn:hover,
-.v2-batch-btn-view:hover,
-.v2-batch-action-btn.btn-sync:hover {
-  background: #e0f2fe !important;
-  color: #0284c7 !important;
+@media (hover: hover) and (pointer: fine) {
+  .v2-batch-fold .btn-action:hover {
+    filter: brightness(0.96);
+  }
+  #batchShareBtn:hover,
+  .btn-share-link:hover {
+    background: #cffafe !important;
+    color: #0d9488 !important;
+  }
+  .v2-batch-btn-view:hover,
+  .v2-batch-action-btn.btn-sync:hover {
+    background: #e0f2fe !important;
+    color: #0284c7 !important;
+  }
 }
 
 /* 舊樣式相容 */
@@ -897,6 +1063,114 @@
   flex-direction: column;
   gap: 12px;
 }
+.v2-filter-mode-box {
+  background: #fffbeb;
+  border: 1px solid #fde68a;
+  border-radius: 10px;
+  padding: 9px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.v2-filter-mode-title {
+  font-size: 12px;
+  font-weight: 800;
+  color: #92400e;
+}
+.v2-filter-mode-tabs {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+.v2-filter-mode-btn {
+  min-height: 36px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  border: 1px solid #fcd34d;
+  background: #fff;
+  color: #78350f;
+  font-size: 12px;
+  font-weight: 800;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: all 0.14s ease;
+}
+.v2-filter-mode-btn.is-active {
+  background: #0f766e;
+  border-color: #0f766e;
+  color: #fff;
+  box-shadow: 0 1px 3px rgba(15, 118, 110, 0.25);
+}
+.v2-filter-mode-btn[data-filter-mode="highlight"].is-active {
+  background: #d97706;
+  border-color: #b45309;
+  color: #fff;
+  box-shadow: 0 1px 4px rgba(217, 119, 6, 0.32);
+}
+.v2-filter-mode-hint {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.4;
+  color: #92400e;
+}
+.v2-filter-year-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  margin-bottom: 8px;
+  padding: 6px 8px;
+  background: #fff;
+  border: 1px dashed #cbd5e1;
+  border-radius: 8px;
+}
+.v2-filter-year-label {
+  font-size: 11px;
+  font-weight: 800;
+  color: #475569;
+  margin-right: 2px;
+  white-space: nowrap;
+}
+.v2-filter-year-pill {
+  min-height: 28px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid #cbd5e1;
+  background: #f8fafc;
+  color: #334155;
+  font-size: 11.5px;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: all 0.12s ease;
+}
+.v2-filter-year-pill.is-active {
+  background: #0f766e;
+  border-color: #0f766e;
+  color: #fff;
+}
+.v2-filter-year-pill.is-partial {
+  background: #ccfbf1;
+  border-color: #14b8a6;
+  color: #0f766e;
+}
+.v2-filter-active-mode-btn {
+  border: 1px solid #0f766e;
+  background: #fff;
+  color: #0f766e;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 800;
+  padding: 2px 7px;
+  cursor: pointer;
+  white-space: nowrap;
+  flex: 0 0 auto;
+}
+.v2-filter-active-mode-btn.is-highlight {
+  background: #fef3c7;
+  border-color: #d97706;
+  color: #92400e;
+}
 .v2-filter-group {
   background: #f8fafc;
   border: 1px solid #e2e8f0;
@@ -1038,10 +1312,12 @@
   transition: all 0.15s ease;
   box-sizing: border-box;
 }
-.v2-batch-patrol-clear-btn:hover {
-  background: #ffe4e6;
-  border-color: #fda4af;
-  color: #be123c;
+@media (hover: hover) and (pointer: fine) {
+  .v2-batch-patrol-clear-btn:hover {
+    background: #ffe4e6;
+    border-color: #fda4af;
+    color: #be123c;
+  }
 }
 /* 二次確認高亮醒目警告紅狀態 */
 .v2-batch-patrol-clear-btn.is-confirming {
@@ -1057,11 +1333,21 @@
 .v2-batch-patrol-pill {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 3px;
+  min-height: 28px;
+  height: 28px;
   padding: 2px 6px;
-  border-radius: 4px;
+  border-radius: 5px;
+  font-family: inherit;
+  font-size: 11px;
   font-weight: 700;
+  line-height: 1.2;
   white-space: nowrap;
+  cursor: pointer;
+  user-select: none;
+  box-sizing: border-box;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
 }
 .v2-batch-patrol-pill.is-pending {
   background: #ecfeff;
@@ -1072,6 +1358,29 @@
   background: #f0fdf4;
   color: #15803d;
   border: 1px solid #bbf7d0;
+}
+.v2-batch-patrol-pill.is-pending.is-active {
+  background: #0284c7;
+  border-color: #0369a1;
+  color: #fff;
+}
+.v2-batch-patrol-pill.is-done.is-active {
+  background: #15803d;
+  border-color: #166534;
+  color: #fff;
+}
+.v2-batch-patrol-pill.is-active strong {
+  color: #fff;
+}
+@media (hover: hover) and (pointer: fine) {
+  .v2-batch-patrol-pill.is-pending:hover:not(.is-active) {
+    background: #cffafe;
+    border-color: #22d3ee;
+  }
+  .v2-batch-patrol-pill.is-done:hover:not(.is-active) {
+    background: #dcfce7;
+    border-color: #4ade80;
+  }
 }
 .v2-batch-patrol-toggle-btn {
   display: inline-flex;
@@ -1091,14 +1400,16 @@
   transition: all 0.15s ease;
   box-sizing: border-box;
 }
-.v2-batch-patrol-toggle-btn:hover {
-  background: #f1f5f9;
-  border-color: #94a3b8;
-}
 .v2-batch-patrol-toggle-btn.is-active {
   background: #ecfdf5;
   color: #065f46;
   border-color: #86efac;
+}
+@media (hover: hover) and (pointer: fine) {
+  .v2-batch-patrol-toggle-btn:hover:not(.is-active) {
+    background: #f1f5f9;
+    border-color: #94a3b8;
+  }
 }
 
 /* 卡片與彈窗內已巡檢樣式 */
@@ -1117,12 +1428,36 @@
   font-weight: 700;
   white-space: nowrap;
 }
+/* 篩選「✨ 高亮顯示全部」模式：左側清單顯示全部（原順序），符合條件加金黃左邊框與徽章 */
+.v2-batch-item.is-filter-highlight {
+  background: linear-gradient(180deg, #fffbeb 0%, #fef9c3 100%);
+  border-color: #f59e0b;
+  border-left: 4px solid #f59e0b;
+  box-shadow: 0 2px 6px rgba(245, 158, 11, 0.16);
+}
+.v2-batch-item.is-filter-dim {
+  background: #f8fafc;
+  opacity: 0.86;
+}
+.v2-batch-badge-filter-match {
+  display: inline-block;
+  background: linear-gradient(135deg, #f59e0b 0%, #d97706 100%);
+  color: #ffffff;
+  border-radius: 4px;
+  padding: 1px 5px;
+  font-size: 10px;
+  font-weight: 800;
+  white-space: nowrap;
+  margin-right: 4px;
+  vertical-align: middle;
+}
 .v2-batch-item-footer {
   margin-top: 6px;
   display: flex;
   justify-content: space-between;
   align-items: center;
-  gap: 6px;
+  flex-wrap: wrap;
+  gap: 4px;
   padding-top: 4px;
   border-top: 1px dashed #e2e8f0;
   box-sizing: border-box;
@@ -1148,10 +1483,6 @@
   color: #334155;
   border: 1px solid #cbd5e1;
 }
-.batch-item-act-btn.is-inspect:hover {
-  background: #f1f5f9;
-  border-color: #94a3b8;
-}
 .batch-item-act-btn.is-inspect.is-done {
   background: #ecfdf5;
   color: #065f46;
@@ -1163,11 +1494,6 @@
   border: 1px solid #e2e8f0;
   padding: 3px 7px;
 }
-.batch-item-act-btn.is-del:hover {
-  background: #fef2f2;
-  color: #dc2626;
-  border-color: #fecdd3;
-}
 
 /* 彈窗按鈕 */
 .batch-popup-act-btn.is-inspect {
@@ -1175,14 +1501,22 @@
   color: #334155;
   border: 1px solid #cbd5e1;
 }
-.batch-popup-act-btn.is-inspect:hover {
-  background: #f1f5f9;
-  border-color: #94a3b8;
-}
 .batch-popup-act-btn.is-inspect.is-done {
   background: #ecfdf5;
   color: #065f46;
   border-color: #86efac;
+}
+@media (hover: hover) and (pointer: fine) {
+  .batch-item-act-btn.is-inspect:hover:not(.is-done),
+  .batch-popup-act-btn.is-inspect:hover:not(.is-done) {
+    background: #f1f5f9;
+    border-color: #94a3b8;
+  }
+  .batch-item-act-btn.is-del:hover {
+    background: #fef2f2;
+    color: #dc2626;
+    border-color: #fecdd3;
+  }
 }
 
 /* 地圖圖標已跑樣式 (顯示全部時) */
@@ -1193,6 +1527,256 @@
 }
 .batch-marker-pin.is-all-done .batch-marker-pin-main {
   text-decoration: line-through;
+}
+
+/* 篩選「✨ 高亮顯示全部」模式：符合條件放大＋金黃/橘紅呼吸發光環，不符合條件淡化保留 */
+@keyframes batch-filter-pulse {
+  0%, 100% {
+    box-shadow:
+      0 0 0 3px #facc15,
+      0 0 0 6px rgba(249, 115, 22, 0.55),
+      0 4px 12px rgba(0, 0, 0, 0.45);
+  }
+  50% {
+    box-shadow:
+      0 0 0 4px #fde047,
+      0 0 0 10px rgba(249, 115, 22, 0.22),
+      0 4px 14px rgba(0, 0, 0, 0.5);
+  }
+}
+.batch-marker-pin.is-filter-highlight {
+  transform: scale(1.30);
+  border: 2.5px solid #fef08a !important;
+  animation: batch-filter-pulse 1.8s ease-in-out infinite;
+  z-index: 10;
+}
+.batch-marker-pin.is-filter-dim {
+  transform: scale(0.92);
+  opacity: 0.78;
+  filter: saturate(0.85);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.55);
+}
+.leaflet-tooltip.batch-meter-map-tooltip.is-filter-highlight {
+  opacity: 1 !important;
+  z-index: 900 !important;
+}
+.leaflet-tooltip.batch-meter-map-tooltip.is-filter-highlight .batch-map-label {
+  border: 2px solid #f59e0b !important;
+  box-shadow: 0 0 0 2px rgba(250, 204, 21, 0.45), 0 3px 10px rgba(0, 0, 0, 0.35) !important;
+  font-weight: 800;
+}
+.leaflet-tooltip.batch-meter-map-tooltip.is-filter-dim {
+  opacity: 0.76 !important;
+  filter: saturate(0.85);
+  z-index: 400 !important;
+}
+
+/* --- 分批派工：地圖框選／連點選取樣式 (方案 B) --- */
+.leaflet-container.is-batch-dispatch-box {
+  cursor: crosshair !important;
+  touch-action: none !important;
+}
+.batch-marker-pin.is-dispatch-selected {
+  transform: scale(1.24);
+  border: 2.5px solid #34d399 !important;
+  box-shadow: 0 0 0 3px #059669, 0 0 0 6px rgba(16, 185, 129, 0.35), 0 4px 12px rgba(0, 0, 0, 0.45) !important;
+}
+.leaflet-tooltip.batch-meter-map-tooltip.is-dispatch-selected {
+  opacity: 1 !important;
+  z-index: 1100 !important;
+}
+.leaflet-tooltip.batch-meter-map-tooltip.is-dispatch-selected .batch-map-label {
+  border: 2px solid #059669 !important;
+  box-shadow: 0 0 0 2px rgba(16, 185, 129, 0.35), 0 3px 10px rgba(0, 0, 0, 0.28) !important;
+  font-weight: 800;
+}
+
+.v2-batch-dispatch-bar {
+  position: fixed;
+  bottom: 18px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 1055;
+  background: rgba(255, 255, 255, 0.97);
+  border: 1.5px solid #059669;
+  border-radius: 12px;
+  box-shadow: 0 8px 24px rgba(15, 23, 42, 0.2);
+  padding: 8px 12px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  max-width: calc(100vw - 140px);
+  backdrop-filter: blur(6px);
+}
+.v2-batch-dispatch-bar[hidden] {
+  display: none !important;
+}
+.v2-batch-dispatch-info {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: #065f46;
+  white-space: nowrap;
+}
+.v2-batch-dispatch-info strong {
+  color: #047857;
+  font-size: 13.5px;
+  font-weight: 900;
+}
+.v2-batch-dispatch-sub {
+  margin-left: 6px;
+  color: #64748b;
+  font-size: 11px;
+  font-weight: 600;
+}
+.v2-batch-dispatch-btns {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+.v2-batch-dispatch-btn {
+  min-height: 34px;
+  padding: 5px 9px;
+  border: 1px solid #cbd5e1;
+  border-radius: 8px;
+  background: #fff;
+  color: #334155;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.v2-batch-dispatch-btn.is-mode-active {
+  background: #ecfdf5;
+  border-color: #059669;
+  color: #065f46;
+}
+.v2-batch-dispatch-btn.is-primary {
+  background: #059669;
+  border-color: #047857;
+  color: #fff;
+}
+.v2-batch-dispatch-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+/* 分享彈窗內之分批派工範圍選擇卡片 (方案 A) */
+.bm-share-scope-box {
+  margin-bottom: 8px;
+  padding: 8px 10px;
+  background: #f8fafc;
+  border: 1px solid #cbd5e1;
+  border-radius: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.bm-share-scope-title {
+  font-size: 12px;
+  font-weight: 800;
+  color: #0f172a;
+  margin-bottom: 2px;
+}
+.bm-share-scope-title small {
+  font-weight: 500;
+  color: #64748b;
+}
+.bm-share-scope-opt {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 8px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  font-size: 12px;
+  color: #334155;
+  cursor: pointer;
+}
+.bm-share-scope-opt.is-checked {
+  background: #ecfdf5;
+  border-color: #6ee7b7;
+  color: #065f46;
+}
+.bm-share-scope-opt.is-disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.bm-share-scope-opt input[type="radio"] {
+  margin: 0;
+  flex-shrink: 0;
+}
+.bm-share-range-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.bm-share-range-row input[type="number"] {
+  width: 62px;
+  padding: 3px 5px;
+  border: 1px solid #cbd5e1;
+  border-radius: 5px;
+  font-size: 12px;
+  text-align: center;
+}
+.bm-share-range-count {
+  font-weight: 700;
+  color: #0f766e;
+  margin-left: 2px;
+}
+.bm-share-inline-btn {
+  margin-left: auto;
+  padding: 2px 7px;
+  border: 1px solid #059669;
+  border-radius: 5px;
+  background: #fff;
+  color: #047857;
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+}
+.bm-share-map-btn {
+  margin-top: 4px;
+  width: 100%;
+  min-height: 32px;
+  padding: 5px 10px;
+  border: 1px dashed #059669;
+  border-radius: 6px;
+  background: #ecfdf5;
+  color: #065f46;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+@media (max-width: 768px) {
+  .v2-batch-dispatch-bar {
+    left: 10px;
+    right: 64px;
+    bottom: 14px;
+    transform: none;
+    max-width: none;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 6px;
+    padding: 8px 10px;
+  }
+  .v2-batch-dispatch-sub {
+    display: none;
+  }
+  .v2-batch-dispatch-btns {
+    display: flex;
+    flex-wrap: nowrap;
+    gap: 4px;
+  }
+  .v2-batch-dispatch-btn {
+    padding: 4px 5px;
+    font-size: 11px;
+    min-height: 32px;
+  }
+  .v2-batch-dispatch-btn.is-primary {
+    flex: 1 1 auto;
+  }
 }
 
 /* 地圖地址標籤已跑樣式 (顯示全部時) */
@@ -1351,10 +1935,12 @@
   transition: all 0.15s ease;
   user-select: none;
 }
-.batch-photo-btn:hover {
-  background: #f8fafc;
-  border-color: #0f766e;
-  color: #0f766e;
+@media (hover: hover) and (pointer: fine) {
+  .batch-photo-btn:hover {
+    background: #f8fafc;
+    border-color: #0f766e;
+    color: #0f766e;
+  }
 }
 .batch-photo-btn.has-photo {
   background: #f0fdf4;
@@ -1616,17 +2202,19 @@
   cursor: pointer;
   text-align: center;
   white-space: nowrap;
-  transition: background 0.15s, border-color 0.15s, color 0.15s, box-shadow 0.15s;
-}
-.batch-wm-mode-btn:hover {
-  background: #f1f5f9;
-  border-color: #94a3b8;
+  transition: background 0.15s, border-color 0.15s, color 0.15s, box-shadow 0.15s, transform 0.12s ease;
 }
 .batch-wm-mode-btn.is-active {
   background: #f0fdfa;
   border-color: #0f766e;
   color: #0f766e;
   box-shadow: inset 0 0 0 1px #0f766e;
+}
+@media (hover: hover) and (pointer: fine) {
+  .batch-wm-mode-btn:hover:not(.is-active) {
+    background: #f1f5f9;
+    border-color: #94a3b8;
+  }
 }
 @media (max-width: 480px) {
   .batch-wm-mode-wrap {
@@ -2185,14 +2773,16 @@
   cursor: pointer;
   white-space: nowrap;
 }
-.batch-photo-filter-pill:hover {
-  background: #f1f5f9;
-  border-color: #94a3b8;
-}
 .batch-photo-filter-pill.is-active {
   background: #0f766e;
   border-color: #0f766e;
   color: #ffffff;
+}
+@media (hover: hover) and (pointer: fine) {
+  .batch-photo-filter-pill:hover:not(.is-active) {
+    background: #f1f5f9;
+    border-color: #94a3b8;
+  }
 }
 .batch-pf-cnt {
   background: rgba(15, 23, 42, 0.09);
@@ -2384,6 +2974,8 @@
   gap: 4px;
 }
 #v2BatchMeterPanel .v2-batch-patrol-pill {
+  min-height: 28px;
+  height: 28px;
   padding: 2px 5px;
   font-size: 10.5px;
 }
@@ -2404,22 +2996,28 @@
 
 #v2BatchMeterPanel .batch-photo-filter-row {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 4px;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 3px;
   margin: 0;
 }
 #v2BatchMeterPanel .batch-photo-filter-pill {
   flex: none;
   min-width: 0;
   width: 100%;
-  padding: 4px 3px;
-  font-size: 11px;
+  padding: 4px 2px;
+  font-size: 10.5px;
   min-height: 28px;
-  gap: 3px;
+  gap: 2px;
+  white-space: nowrap;
+}
+#v2BatchMeterPanel .batch-photo-filter-pill.is-not-found-pill.is-active {
+  background: #be185d;
+  border-color: #9d174d;
+  color: #fff;
 }
 #v2BatchMeterPanel .batch-pf-cnt {
-  padding: 0 4px;
-  font-size: 10px;
+  padding: 0 3px;
+  font-size: 9.5px;
 }
 
 @media (max-width: 390px) {
@@ -2481,8 +3079,10 @@
   height: 26px;
   cursor: pointer;
 }
-.v2-batch-compact-collapse-btn:hover {
-  background: #e2e8f0;
+@media (hover: hover) and (pointer: fine) {
+  .v2-batch-compact-collapse-btn:hover {
+    background: #e2e8f0;
+  }
 }
 
 #batchMeterList.is-compact {
@@ -2492,6 +3092,7 @@
   padding: 6px 8px;
   gap: 2px;
   border-radius: 7px;
+  contain-intrinsic-size: auto 42px;
 }
 #batchMeterList.is-compact .v2-batch-item:not(.is-expanded) .v2-batch-item-title {
   gap: 6px;
@@ -2528,6 +3129,11 @@
 #batchMeterList.is-compact .v2-batch-item:not(.is-expanded) .v2-batch-badge-inspected {
   margin-right: 4px;
   vertical-align: middle;
+}
+#batchMeterList.is-compact .v2-batch-item:not(.is-expanded) .v2-batch-badge-filter-match {
+  font-size: 9.5px;
+  padding: 0 4px;
+  margin-right: 3px;
 }
 #batchMeterList.is-compact .v2-batch-item.is-expanded .v2-batch-compact-collapse-btn {
   display: inline-flex;
@@ -2580,10 +3186,12 @@
   font-weight: 700;
   cursor: pointer;
 }
-.batch-share-exit-safe-btn:hover {
-  background: #fee2e2;
-  border-color: #fca5a5;
-  color: #991b1b;
+@media (hover: hover) and (pointer: fine) {
+  .batch-share-exit-safe-btn:hover {
+    background: #fee2e2;
+    border-color: #fca5a5;
+    color: #991b1b;
+  }
 }
 
 .batch-inapp-warn {
@@ -2697,9 +3305,11 @@
   margin: 0;
   box-shadow: none;
 }
-#v2BatchMeterPanel button.batch-quick-search-clear:hover {
-  background: #cbd5e1;
-  color: #0f172a;
+@media (hover: hover) and (pointer: fine) {
+  #v2BatchMeterPanel button.batch-quick-search-clear:hover {
+    background: #cbd5e1;
+    color: #0f172a;
+  }
 }
 #v2BatchMeterPanel .batch-quick-search-count[hidden],
 #v2BatchMeterPanel button.batch-quick-search-clear[hidden] {
@@ -2744,8 +3354,10 @@
   line-height: 1.3;
   cursor: pointer;
 }
-#v2BatchMeterPanel button.batch-orphan-clean-btn:hover {
-  background: #fde68a;
+@media (hover: hover) and (pointer: fine) {
+  #v2BatchMeterPanel button.batch-orphan-clean-btn:hover {
+    background: #fde68a;
+  }
 }
 
 .v2-filter-common-box {
@@ -2848,6 +3460,350 @@
   font-size: 11.5px;
   color: #475569;
   padding: 6px 8px;
+}
+/* 地圖右下角批次浮動按鈕群（標籤模式 + 全體視野）：使用 --fab-y 保留縮放回彈位移不跳動 */
+.map-locate-button.batch-label-mode-fab {
+  --fab-y: -56px;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 17px;
+}
+.map-locate-button.batch-fit-bounds-fab {
+  --fab-y: -112px;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 17px;
+  background: rgba(240, 249, 255, 0.96);
+  border-color: #7dd3fc;
+  color: #0369a1;
+}
+.map-locate-button.batch-label-mode-fab[hidden],
+.map-locate-button.batch-fit-bounds-fab[hidden] {
+  display: none !important;
+}
+#batchFitBoundsBtn:active:not(:disabled) {
+  background: #bae6fd;
+  border-color: #0284c7;
+}
+.batch-label-mode-fab-icon {
+  line-height: 1;
+}
+.batch-label-mode-fab-text {
+  font-size: 10px;
+  font-weight: 800;
+  line-height: 1;
+  white-space: nowrap;
+}
+.map-locate-button.batch-label-mode-fab.is-mode-pins {
+  background: #eff6ff;
+  border-color: #93c5fd;
+  color: #1d4ed8;
+}
+.map-locate-button.batch-label-mode-fab.is-mode-hidden {
+  background: #f1f5f9;
+  border-color: #cbd5e1;
+  color: #64748b;
+}
+@media (hover: hover) and (pointer: fine) {
+  #batchFitBoundsBtn:hover {
+    background: #e0f2fe;
+    border-color: #38bdf8;
+  }
+  #batchLabelModeFab.is-mode-pins:hover {
+    background: #dbeafe;
+  }
+  #batchLabelModeFab.is-mode-hidden:hover {
+    background: #e2e8f0;
+  }
+}
+/* 觸控點擊回彈回饋（純縮放/按壓變色，不殘留觸控 Hover 底色） */
+#v2BatchMeterPanel button,
+#v2BatchMeterPanel .batch-photo-filter-pill,
+#v2BatchMeterPanel .batch-wm-mode-btn,
+#v2BatchMeterPanel .batch-compact-act-btn,
+#v2BatchMeterPanel .batch-item-act-btn {
+  -webkit-tap-highlight-color: transparent;
+  touch-action: manipulation;
+  transition: transform 0.12s cubic-bezier(0.22, 1, 0.36, 1), background-color 0.14s ease, border-color 0.14s ease;
+}
+#v2BatchMeterPanel button:active:not(:disabled),
+#v2BatchMeterPanel .batch-photo-filter-pill:active:not(:disabled),
+#v2BatchMeterPanel .batch-wm-mode-btn:active:not(:disabled),
+#v2BatchMeterPanel .batch-compact-act-btn:active:not(:disabled),
+#v2BatchMeterPanel .batch-item-act-btn:active:not(:disabled) {
+  transform: scale(0.95);
+}
+.v2-batch-load-more-wrap {
+  padding: 6px 0 4px;
+  display: flex;
+  justify-content: center;
+}
+#v2BatchMeterPanel .v2-batch-load-more-btn {
+  width: 100%;
+  min-height: 34px;
+  height: auto;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px dashed #0f766e;
+  background: #f0fdfa;
+  color: #0f766e;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+}
+@media (hover: hover) and (pointer: fine) {
+  #v2BatchMeterPanel .v2-batch-load-more-btn:hover {
+    background: #ccfbf1;
+  }
+}
+/* 定位資訊卡改往左側避讓（與定位鈕同高貼齊，不再隨上方按鈕愈避愈高） */
+#batchLabelModeFab:not([hidden]) ~ #locationInfoPanel {
+  transform: translate(-58px, 56px);
+}
+@media (max-width: 768px) {
+  #batchLabelModeFab:not([hidden]) ~ #locationInfoPanel {
+    max-width: min(280px, calc(100vw - 82px));
+  }
+}
+
+/* 右下角「圖面標記快控」按鈕指示點與往左展開卡 */
+.map-locate-button.batch-label-mode-fab.is-popover-open {
+  background: #0f766e;
+  border-color: #115e59;
+  color: #ffffff;
+}
+.map-locate-button.batch-label-mode-fab.has-partial-hidden::after {
+  content: "";
+  position: absolute;
+  top: 5px;
+  right: 5px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #f59e0b;
+  border: 1.5px solid #ffffff;
+  pointer-events: none;
+}
+.marker-overlay-popover {
+  position: fixed;
+  right: 70px;
+  bottom: 72px;
+  z-index: 1002;
+  width: min(296px, calc(100vw - 82px));
+  max-height: calc(100vh - 140px);
+  display: flex;
+  flex-direction: column;
+  background: rgba(255, 255, 255, 0.98);
+  border: 1px solid #cbd5e1;
+  border-radius: 12px;
+  box-shadow: 0 12px 30px rgba(15, 23, 42, 0.22);
+  overflow: hidden;
+  backdrop-filter: blur(8px);
+}
+.marker-overlay-popover[hidden] {
+  display: none !important;
+}
+.mh-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 10px 8px 12px;
+  background: #f8fafc;
+  border-bottom: 1px solid #e2e8f0;
+}
+.mh-title {
+  font-size: 13px;
+  font-weight: 800;
+  color: #0f766e;
+}
+.mh-close {
+  width: 28px;
+  height: 28px;
+  min-height: 28px;
+  padding: 0;
+  border: 1px solid #cbd5e1;
+  border-radius: 7px;
+  background: #ffffff;
+  color: #475569;
+  font-size: 18px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+.mh-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  overflow-y: auto;
+}
+.mh-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 7px 8px;
+  border: 1px solid #e2e8f0;
+  border-radius: 9px;
+  background: #ffffff;
+}
+.mh-row.is-off {
+  background: #f8fafc;
+  border-style: dashed;
+}
+.mh-row.is-off .mh-row-title {
+  color: #64748b;
+}
+.mh-row-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+.mh-row-title {
+  font-size: 12px;
+  font-weight: 800;
+  color: #0f172a;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+.mh-count {
+  font-weight: 700;
+  color: #64748b;
+  font-size: 11px;
+}
+.mh-row-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+.mh-mini-btn,
+.mh-toggle-btn {
+  min-height: 28px;
+  height: 28px;
+  padding: 0 7px;
+  border-radius: 6px;
+  border: 1px solid #cbd5e1;
+  background: #f8fafc;
+  color: #334155;
+  font-size: 11px;
+  font-weight: 800;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.mh-fit-btn {
+  width: 28px;
+  padding: 0;
+  font-size: 12px;
+}
+.mh-toggle-btn.is-on {
+  background: #e6fffa;
+  border-color: #0f766e;
+  color: #0f766e;
+}
+.mh-seg {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 4px;
+}
+.mh-seg-btn {
+  min-height: 28px;
+  height: 28px;
+  padding: 0 4px;
+  border-radius: 6px;
+  border: 1px solid #cbd5e1;
+  background: #f8fafc;
+  color: #475569;
+  font-size: 11.5px;
+  font-weight: 800;
+  line-height: 1;
+  cursor: pointer;
+}
+.mh-seg-btn.is-active {
+  background: #0f766e;
+  border-color: #0f766e;
+  color: #ffffff;
+}
+.mh-seg-btn.is-active.is-off {
+  background: #475569;
+  border-color: #475569;
+  color: #ffffff;
+}
+.mh-foot {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+  padding: 8px 10px;
+  background: #f8fafc;
+  border-top: 1px solid #e2e8f0;
+}
+.mh-foot-btn {
+  min-height: 32px;
+  height: 32px;
+  padding: 0 8px;
+  border-radius: 8px;
+  border: 1px solid #0f766e;
+  background: #ffffff;
+  color: #0f766e;
+  font-size: 11.5px;
+  font-weight: 800;
+  line-height: 1;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.mh-foot-btn.is-muted {
+  border-color: #cbd5e1;
+  color: #475569;
+}
+@media (max-width: 768px) {
+  .marker-overlay-popover {
+    right: 68px;
+    bottom: calc(68px + env(safe-area-inset-bottom, 0px));
+    width: min(290px, calc(100vw - 78px));
+  }
+  .mh-mini-btn,
+  .mh-toggle-btn,
+  .mh-seg-btn {
+    min-height: 32px;
+    height: 32px;
+  }
+  .mh-fit-btn {
+    width: 32px;
+  }
+}
+@media (hover: hover) and (pointer: fine) {
+  .mh-mini-btn:hover,
+  .mh-toggle-btn:hover,
+  .mh-seg-btn:not(.is-active):hover,
+  .mh-foot-btn:hover,
+  .mh-close:hover {
+    background: #e2e8f0;
+  }
+  .mh-toggle-btn.is-on:hover {
+    background: #ccfbf1;
+  }
+}
+.v2-batch-clear-footer {
+  margin-top: 4px;
+  padding-top: 6px;
+  border-top: 1px dashed #cbd5e1;
+}
+#v2BatchMeterPanel .v2-batch-clear-footer > #batchClearAllBtn {
+  width: 100%;
+  height: 32px;
+  min-height: 32px;
+  padding: 4px 10px;
+  font-size: 12px;
+  justify-content: center;
 }
 .v2-batch-adv-local-row {
   margin-top: 8px;
