@@ -402,6 +402,11 @@
 }
 
 /* Custom numbered map markers */
+.batch-marker-divicon {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
 .batch-marker-pin {
   position: relative;
   display: flex;
@@ -415,6 +420,17 @@
   border: 2px solid #fff;
   width: 26px;
   height: 26px;
+  flex-shrink: 0;
+}
+.batch-marker-pin.is-wide-seq {
+  width: auto;
+  min-width: 34px;
+  height: 24px;
+  padding: 0 6px;
+  border-radius: 12px;
+  font-size: 10px;
+  letter-spacing: -0.3px;
+  white-space: nowrap;
 }
 .batch-marker-pin.is-doorplate {
   background: #059669; /* 綠色：電子門牌定位 */

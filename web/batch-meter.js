@@ -2110,6 +2110,19 @@
     return res.geo;
   }
 
+  function parseOriginalSeqNo(val) {
+    const s = String(val ?? "").trim().replace(/^#\s*/, "").replace(/,/g, "");
+    if (!/^\d{1,7}$/.test(s)) return null;
+    const n = Number(s);
+    return Number.isFinite(n) && n > 0 ? n : null;
+  }
+
+  function extractOriginalSeqFromExtra(extra) {
+    if (!extra || typeof extra !== "object") return null;
+    const raw = extra["序號"] ?? extra["原序號"] ?? extra["編號"] ?? extra["項次"] ?? extra["流水號"] ?? extra["No"] ?? extra["NO"] ?? extra["no"] ?? extra["Seq"] ?? extra["seq"];
+    return parseOriginalSeqNo(raw);
+  }
+
   // 自動解析 Excel 複製出來的文字 (TSV/CSV/Tab 分隔)
   function parseBatchInputText(text) {
     if (!text || typeof text !== "string") return [];
@@ -2129,6 +2142,7 @@
     });
 
     let headerIdx = -1;
+    let seqCol = -1;
     let custNoCol = -1;
     let addrCol = -1;
     let poleCol = -1;
@@ -2139,11 +2153,12 @@
     for (let i = 0; i < Math.min(3, rows.length); i++) {
       const row = rows[i];
       const joined = row.join(" ");
-      if (/(?:電號|地址|圖號|座標|表號|土木|桿|設備)/.test(joined)) {
+      if (/(?:序號|編號|項次|電號|地址|圖號|座標|表號|土木|桿|設備)/.test(joined)) {
         headerIdx = i;
         row.forEach((col, cIdx) => {
           const c = col.replace(/\s+/g, "");
-          if (c.includes("電號")) custNoCol = cIdx;
+          if (/^(?:序號|原序號|編號|項次|流水號|no\.?|seq|seqno)$/i.test(c)) seqCol = cIdx;
+          else if (c.includes("電號")) custNoCol = cIdx;
           else if (c.includes("地址")) addrCol = cIdx;
           else if (c.includes("桿") || c.includes("土木") || c.includes("設備") || c.includes("變壓器") || c.includes("亭置") || c.includes("開關") || c.includes("箱體") || c.includes("支號")) poleCol = cIdx;
           else if (c.includes("圖號") || c.includes("座標")) codeCol = cIdx;
@@ -2156,6 +2171,8 @@
 
     const dataRows = headerIdx !== -1 ? rows.slice(headerIdx + 1) : rows;
     const records = [];
+    let autoSeq = 0;
+    const usedSeqs = new Set();
 
     for (const r of dataRows) {
       if (!r || !r.length) continue;
@@ -2206,7 +2223,7 @@
       // 智慧備援推斷桿名 (土木設備)
       if (poleCol === -1 || !pole) {
         for (let colIdx = 0; colIdx < r.length; colIdx++) {
-          if (colIdx === custNoCol || colIdx === addrCol || colIdx === codeCol || colIdx === meterNoCol || colIdx === termCol) continue;
+          if (colIdx === seqCol || colIdx === custNoCol || colIdx === addrCol || colIdx === codeCol || colIdx === meterNoCol || colIdx === termCol) continue;
           const col = r[colIdx];
           if (!col || typeof col !== "string") continue;
           const s = col.trim();
@@ -2243,7 +2260,15 @@
       if (inspectTerm && !extra["檢定期限"]) extra["檢定期限"] = inspectTerm;
 
       if (custNo || addr || code) {
-        const seq = records.length + 1;
+        const origSeq = (seqCol !== -1 && r[seqCol] !== undefined) ? parseOriginalSeqNo(r[seqCol]) : null;
+        let seq = null;
+        if (origSeq !== null && !usedSeqs.has(origSeq)) {
+          seq = origSeq;
+        } else {
+          do { autoSeq += 1; } while (usedSeqs.has(autoSeq));
+          seq = autoSeq;
+        }
+        usedSeqs.add(seq);
         records.push({
           seqNo: seq,
           uid: "bm_" + Date.now() + "_" + Math.random().toString(36).slice(2, 8) + "_" + seq,
@@ -3339,6 +3364,7 @@
     if (!pin) return;
     const mainEl = pin.querySelector(".batch-marker-pin-main");
     if (mainEl && primaryRec) mainEl.textContent = String(primaryRec.seqNo);
+    if (primaryRec) pin.classList.toggle("is-wide-seq", String(primaryRec.seqNo).length >= 4);
     if (activeList.length > 1) {
       let badgeEl = pin.querySelector(".batch-marker-pin-badge");
       if (!badgeEl) {
@@ -5684,15 +5710,22 @@
         const normCust = String(r.custNo || "").replace(/[^0-9A-Za-z]/g, "");
         return normCust || `${r.addr || ""}|${r.code || ""}`;
       }));
-      let maxSeq = state.records.reduce((m, r) => Math.max(m, Number(r.seqNo) || 0), 0);
+      const usedSeqs = new Set(state.records.map(r => Number(r.seqNo)).filter(n => Number.isFinite(n) && n > 0));
+      let maxSeq = Math.max(0, ...usedSeqs);
       const toAppend = [];
       geocodedRecords.forEach((r) => {
         const key = String(r.custNo || "").replace(/[^0-9A-Za-z]/g, "") || `${r.addr || ""}|${r.code || ""}`;
         if (existingKeys.has(key)) return;
         existingKeys.add(key);
-        maxSeq += 1;
-        r.seqNo = maxSeq;
-        r.uid = "bm_" + Date.now() + "_" + Math.random().toString(36).slice(2, 8) + "_" + maxSeq;
+        const origSeq = extractOriginalSeqFromExtra(r.extra);
+        if (origSeq !== null && !usedSeqs.has(origSeq)) {
+          r.seqNo = origSeq;
+        } else {
+          do { maxSeq += 1; } while (usedSeqs.has(maxSeq));
+          r.seqNo = maxSeq;
+        }
+        usedSeqs.add(r.seqNo);
+        r.uid = "bm_" + Date.now() + "_" + Math.random().toString(36).slice(2, 8) + "_" + r.seqNo;
         toAppend.push(r);
       });
       addedCount = toAppend.length;
@@ -6008,9 +6041,10 @@
         ? `⚡ ${clusterTypeName}: 共 ${group.length} 只電表 (#${group.map(g => g.r.seqNo).join(",")})`
         : `#${primaryRec.seqNo} ${escapeHtml(primaryRec.addr || primaryRec.code)}`;
 
+      const wideSeqClass = String(primaryRec.seqNo).length >= 4 ? "is-wide-seq" : "";
       const icon = L.divIcon({
         className: "batch-marker-divicon",
-        html: `<div class="batch-marker-pin ${badgeClass} ${isCluster ? 'is-cluster' : ''} ${doneClass}" title="${clusterTitle}">
+        html: `<div class="batch-marker-pin ${badgeClass} ${isCluster ? 'is-cluster' : ''} ${doneClass} ${wideSeqClass}" title="${clusterTitle}">
                  <span class="batch-marker-pin-main">${pinMainText}</span>
                  ${pinBadge}
                </div>`,
@@ -10681,7 +10715,7 @@
         if (r.extra && typeof r.extra === "object") {
           Object.keys(r.extra).forEach(k => {
             const cleanK = String(k || "").trim();
-            if (cleanK && !["電號", "用電地址", "地址", "土木設備", "桿名", "設備", "圖號座標", "圖號", "定位型態", "電表表號", "檢定期限"].includes(cleanK)) {
+            if (cleanK && !["序號", "原序號", "編號", "電號", "用電地址", "地址", "土木設備", "桿名", "設備", "圖號座標", "圖號", "定位型態", "電表表號", "檢定期限"].includes(cleanK)) {
               allExtraKeys.add(cleanK);
             }
           });
@@ -10691,7 +10725,7 @@
 
       const includeDispatchCol = targetRecords.some(r => Boolean(r.dispatchBatch));
       const headerRow = [
-        "編號", "電號", "用電地址", "土木設備(桿名)", "圖號座標", "電表表號", "檢定期限", "定位型態", "巡檢狀態", "找不到備註",
+        "序號", "電號", "用電地址", "土木設備(桿名)", "圖號座標", "電表表號", "檢定期限", "定位型態", "巡檢狀態", "找不到備註",
         ...(includeDispatchCol ? ["派工批次"] : []),
         ...extraKeyList,
         "緯度(Lat)", "經度(Lng)", "Google導航網址"
@@ -10738,9 +10772,24 @@
 
   function normalizeImportedRecords(records) {
     if (!Array.isArray(records)) return [];
+    // 若原始匯入欄位帶有不重複的「序號／編號／項次」，自動無損升級 seqNo（不動 uid 與相片關聯）
+    const origSeqList = records.map(r => extractOriginalSeqFromExtra(r?.extra));
+    const nonNullOrigSeqs = origSeqList.filter(n => n !== null);
+    const canUpgradeFromExtra = nonNullOrigSeqs.length > 0 && new Set(nonNullOrigSeqs).size === nonNullOrigSeqs.length;
+    const upgradedUsedSeqs = new Set(canUpgradeFromExtra ? nonNullOrigSeqs : []);
+    let fallbackSeq = 0;
+
     records.forEach((r, idx) => {
-      if (!r.seqNo || typeof r.seqNo !== "number") {
-        r.seqNo = idx + 1;
+      if (canUpgradeFromExtra && origSeqList[idx] !== null) {
+        r.seqNo = origSeqList[idx];
+      } else if (!r.seqNo || typeof r.seqNo !== "number") {
+        if (canUpgradeFromExtra) {
+          do { fallbackSeq += 1; } while (upgradedUsedSeqs.has(fallbackSeq));
+          r.seqNo = fallbackSeq;
+          upgradedUsedSeqs.add(fallbackSeq);
+        } else {
+          r.seqNo = idx + 1;
+        }
       }
       if (!r.uid) {
         r.uid = "bm_" + Date.now() + "_" + Math.random().toString(36).slice(2, 8) + "_" + r.seqNo;

@@ -1,4 +1,4 @@
-const CACHE_NAME = "equipment-map-photo-edition-r140-tw";
+const CACHE_NAME = "equipment-map-photo-edition-r141-tw";
 const TILE_CACHE_NAME = "equipment-map-tiles-v1";
 const TILE_CACHE_MAX = 5000;
 const TILE_CACHE_TRIM = 4000;
