@@ -3497,9 +3497,8 @@
     });
     wrap.querySelector("#bmDispatchModalCloseBtn")?.addEventListener("click", closeDispatchSelectedListModal);
 
-    wrap.querySelector("#bmDispatchCopyTsvBtn")?.addEventListener("click", async () => {
-      const recs = getDispatchSelectedRecords();
-      if (!recs.length) return;
+    async function copyRecordsTsvWithFeedback(recs, btnEl, defaultLabel = "📋 複製貼 Excel") {
+      if (!Array.isArray(recs) || !recs.length) return false;
       const tsv = buildSelectedTsvText(recs);
       let ok = false;
       try {
@@ -3519,18 +3518,28 @@
           ta.remove();
         } catch {}
       }
-      const btn = wrap.querySelector("#bmDispatchCopyTsvBtn");
       if (ok) {
-        if (btn) {
-          const orig = "📋 複製貼 Excel";
-          btn.textContent = `✓ 已複製 ${recs.length} 筆！可直接 Ctrl+V`;
-          btn.classList.add("is-copied");
-          setTimeout(() => { btn.textContent = orig; btn.classList.remove("is-copied"); }, 2400);
+        if (btnEl) {
+          const orig = btnEl.dataset.origLabel || defaultLabel;
+          btnEl.dataset.origLabel = orig;
+          btnEl.textContent = `✓ 已複製 ${recs.length} 筆！可直接 Ctrl+V`;
+          btnEl.classList.add("is-copied");
+          setTimeout(() => {
+            btnEl.textContent = btnEl.dataset.origLabel || defaultLabel;
+            btnEl.classList.remove("is-copied");
+          }, 2400);
         }
         showToast(`📋 已複製 ${recs.length} 筆（原欄位 TSV），請至 Excel 按 Ctrl+V 貼上！`);
       } else {
         showToast("複製失敗，請改用「匯出 Excel」下載檔案", "error");
       }
+      return ok;
+    }
+
+    wrap.querySelector("#bmDispatchCopyTsvBtn")?.addEventListener("click", async () => {
+      const recs = getDispatchSelectedRecords();
+      if (!recs.length) return;
+      await copyRecordsTsvWithFeedback(recs, wrap.querySelector("#bmDispatchCopyTsvBtn"), "📋 複製貼 Excel");
     });
 
     wrap.querySelector("#bmDispatchExportXlsxBtn")?.addEventListener("click", () => {
@@ -3681,6 +3690,23 @@
   }
 
   let _dispatchManagerModalEl = null;
+  let _mgrExpandedBatch = null;
+  const _mgrSelectedUidsByBatch = new Map();
+
+  function getMgrBatchSelectedSet(batchName, batchRecords = null) {
+    let set = _mgrSelectedUidsByBatch.get(batchName);
+    if (!set) {
+      set = new Set();
+      _mgrSelectedUidsByBatch.set(batchName, set);
+    }
+    if (Array.isArray(batchRecords)) {
+      const valid = new Set(batchRecords.map(r => r.uid));
+      for (const uid of Array.from(set)) {
+        if (!valid.has(uid)) set.delete(uid);
+      }
+    }
+    return set;
+  }
 
   function closeDispatchBatchManagerModal() {
     if (_dispatchManagerModalEl) {
@@ -3698,14 +3724,18 @@
       if (!name) return;
       assignedCount++;
       if (!byName.has(name)) {
-        byName.set(name, { name, count: 0, inspectedCount: 0, pendingCount: 0 });
+        byName.set(name, { name, count: 0, inspectedCount: 0, pendingCount: 0, records: [] });
       }
       const g = byName.get(name);
       g.count++;
+      g.records.push(r);
       if (r.inspected) g.inspectedCount++;
       else g.pendingCount++;
     });
     const batches = Array.from(byName.values()).sort((a, b) => a.name.localeCompare(b.name, "zh-Hant", { numeric: true }));
+    batches.forEach(b => {
+      b.records.sort((a, bRec) => (Number(a.seqNo) || 0) - (Number(bRec.seqNo) || 0));
+    });
     return {
       total,
       assignedCount,
@@ -3764,7 +3794,118 @@
     });
     wrap.querySelector("#bmMgrCloseBtn")?.addEventListener("click", closeDispatchBatchManagerModal);
 
-    wrap.querySelector("#bmMgrListBody")?.addEventListener("click", (e) => {
+    wrap.querySelector("#bmMgrListBody")?.addEventListener("click", async (e) => {
+      if (e.target.closest("input[type='checkbox']")) return;
+      const toggleEl = e.target.closest("[data-mgr-toggle-batch]");
+      if (toggleEl) {
+        const name = toggleEl.dataset.mgrToggleBatch;
+        _mgrExpandedBatch = (_mgrExpandedBatch === name) ? null : name;
+        renderDispatchBatchManagerModal();
+        return;
+      }
+      const copyBtn = e.target.closest("[data-mgr-copy-batch]");
+      if (copyBtn) {
+        const name = copyBtn.dataset.mgrCopyBatch;
+        const batch = getDispatchBatchSummaries().batches.find(x => x.name === name);
+        if (!batch || !batch.records.length) return;
+        const sel = getMgrBatchSelectedSet(name, batch.records);
+        const targetRecs = sel.size > 0 ? batch.records.filter(r => sel.has(r.uid)) : batch.records;
+        const tsv = buildSelectedTsvText(targetRecs);
+        let ok = false;
+        try {
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            await navigator.clipboard.writeText(tsv);
+            ok = true;
+          }
+        } catch {}
+        if (!ok) {
+          try {
+            const ta = document.createElement("textarea");
+            ta.value = tsv;
+            ta.style.cssText = "position:fixed;top:-9999px;left:-9999px;";
+            document.body.appendChild(ta);
+            ta.select();
+            ok = document.execCommand("copy");
+            ta.remove();
+          } catch {}
+        }
+        if (ok) {
+          const orig = copyBtn.dataset.origLabel || copyBtn.textContent;
+          copyBtn.dataset.origLabel = orig;
+          copyBtn.textContent = `✓ 已複製 ${targetRecs.length} 筆`;
+          copyBtn.classList.add("is-copied");
+          setTimeout(() => {
+            if (copyBtn.isConnected) {
+              copyBtn.textContent = copyBtn.dataset.origLabel || orig;
+              copyBtn.classList.remove("is-copied");
+            }
+          }, 2200);
+          showToast(`📋 已複製「${name}」${targetRecs.length} 筆（原欄位 TSV），請至 Excel 按 Ctrl+V 貼上！`);
+        } else {
+          showToast("複製失敗，請改用「匯出 Excel」下載檔案", "error");
+        }
+        return;
+      }
+      const exportBtn = e.target.closest("[data-mgr-export-batch]");
+      if (exportBtn) {
+        const name = exportBtn.dataset.mgrExportBatch;
+        const batch = getDispatchBatchSummaries().batches.find(x => x.name === name);
+        if (!batch || !batch.records.length) return;
+        const sel = getMgrBatchSelectedSet(name, batch.records);
+        const targetRecs = sel.size > 0 ? batch.records.filter(r => sel.has(r.uid)) : batch.records;
+        const safeName = String(name).replace(/[\\/:*?"<>|]/g, "_").trim() || "批次";
+        exportToExcel(targetRecs, { filenamePrefix: `派工_${safeName}` });
+        return;
+      }
+      const shareBtn = e.target.closest("[data-mgr-share-batch]");
+      if (shareBtn) {
+        const name = shareBtn.dataset.mgrShareBatch;
+        const batch = getDispatchBatchSummaries().batches.find(x => x.name === name);
+        if (!batch || !batch.records.length) return;
+        const sel = getMgrBatchSelectedSet(name, batch.records);
+        const targetRecs = sel.size > 0 ? batch.records.filter(r => sel.has(r.uid)) : batch.records;
+        const picked = new Set(targetRecs.map(r => r.uid));
+        closeDispatchBatchManagerModal();
+        if (_dispatchSelectActive) exitBatchDispatchSelectMode({ clearSelection: true });
+        handleShareLinkClick({ preselectedUids: picked });
+        return;
+      }
+      const undoOneBtn = e.target.closest("[data-mgr-unassign-uid]");
+      if (undoOneBtn) {
+        const uid = undoOneBtn.dataset.mgrUnassignUid;
+        const name = undoOneBtn.dataset.mgrUnassignBatch;
+        const rec = (state.records || []).find(r => r.uid === uid);
+        if (!rec) return;
+        unassignDispatchBatchFromRecords([rec]);
+        _mgrSelectedUidsByBatch.get(name)?.delete(uid);
+        showToast(`↩️ 已將 #${rec.seqNo} 回復為「未派工」（不影響已跑與相片）`);
+        if (!hasAnyDispatchedRecords()) closeDispatchBatchManagerModal();
+        else renderDispatchBatchManagerModal();
+        return;
+      }
+      const undoSelBtn = e.target.closest("[data-mgr-unassign-selected]");
+      if (undoSelBtn) {
+        const name = undoSelBtn.dataset.mgrUnassignSelected;
+        const batch = getDispatchBatchSummaries().batches.find(x => x.name === name);
+        if (!batch) return;
+        const sel = getMgrBatchSelectedSet(name, batch.records);
+        const selectedRecs = batch.records.filter(r => sel.has(r.uid));
+        if (!selectedRecs.length) return;
+        const msg = `確定將所選 <strong>${selectedRecs.length}</strong> 只（${escapeHtml(name)}）回復為「未派工」？（不會影響現場已跑、相片或已傳出的分享連結）`;
+        const doUndoSelected = () => {
+          unassignDispatchBatchFromRecords(selectedRecs);
+          sel.clear();
+          showToast(`↩️ 已將 ${selectedRecs.length} 只回復為「未派工」`);
+          if (!hasAnyDispatchedRecords()) closeDispatchBatchManagerModal();
+          else renderDispatchBatchManagerModal();
+        };
+        if (window.GlobalModal && window.GlobalModal.confirm) {
+          window.GlobalModal.confirm(msg, doUndoSelected);
+        } else if (window.confirm(msg.replace(/<[^>]+>/g, ""))) {
+          doUndoSelected();
+        }
+        return;
+      }
       const viewBtn = e.target.closest("[data-mgr-view-batch]");
       if (viewBtn) {
         applyQuickDispatchFilter(viewBtn.dataset.mgrViewBatch);
@@ -3777,6 +3918,8 @@
         const msg = `確定將「${name}」（${cnt} 只）回復為「未派工」？（不會影響現場已跑、相片或已傳出的分享連結）`;
         const doClearOne = () => {
           clearDispatchBatchTags(name);
+          _mgrSelectedUidsByBatch.delete(name);
+          if (_mgrExpandedBatch === name) _mgrExpandedBatch = null;
           showToast(`↩️ 已將「${name}」回復為未派工`);
           if (!hasAnyDispatchedRecords()) closeDispatchBatchManagerModal();
           else renderDispatchBatchManagerModal();
@@ -3786,6 +3929,31 @@
         } else if (window.confirm(msg)) {
           doClearOne();
         }
+      }
+    });
+
+    wrap.querySelector("#bmMgrListBody")?.addEventListener("change", (e) => {
+      const selAllEl = e.target.closest("[data-mgr-select-all]");
+      if (selAllEl) {
+        const name = selAllEl.dataset.mgrSelectAll;
+        const batch = getDispatchBatchSummaries().batches.find(x => x.name === name);
+        if (!batch) return;
+        const sel = getMgrBatchSelectedSet(name, batch.records);
+        if (selAllEl.checked) batch.records.forEach(r => sel.add(r.uid));
+        else sel.clear();
+        renderDispatchBatchManagerModal();
+        return;
+      }
+      const chkEl = e.target.closest("[data-mgr-check-uid]");
+      if (chkEl) {
+        const uid = chkEl.dataset.mgrCheckUid;
+        const name = chkEl.dataset.mgrCheckBatch;
+        const batch = getDispatchBatchSummaries().batches.find(x => x.name === name);
+        if (!batch) return;
+        const sel = getMgrBatchSelectedSet(name, batch.records);
+        if (chkEl.checked) sel.add(uid);
+        else sel.delete(uid);
+        renderDispatchBatchManagerModal();
       }
     });
 
@@ -3831,25 +3999,104 @@
     if (uBtn) uBtn.hidden = unassignedCount === 0;
     if (!listBody) return;
     if (!batches.length) {
+      _mgrExpandedBatch = null;
+      _mgrSelectedUidsByBatch.clear();
       listBody.innerHTML = `<div class="bm-mgr-empty">目前沒有任何已標記派工的批號。</div>`;
       return;
     }
-    listBody.innerHTML = batches.map(b => `
-      <div class="bm-mgr-row">
-        <div class="bm-mgr-info">
-          <div class="bm-mgr-name">🏷️ ${escapeHtml(b.name)}</div>
-          <div class="bm-mgr-stats">共 <strong>${b.count}</strong> 只（待跑 ${b.pendingCount} · 已跑 ${b.inspectedCount}）</div>
+    if (_mgrExpandedBatch && !batches.some(b => b.name === _mgrExpandedBatch)) {
+      _mgrExpandedBatch = null;
+    }
+    listBody.innerHTML = batches.map(b => {
+      const isExpanded = _mgrExpandedBatch === b.name;
+      const sel = getMgrBatchSelectedSet(b.name, b.records);
+      const checkedCnt = sel.size;
+      const allChecked = b.count > 0 && checkedCnt === b.count;
+      let detailHtml = "";
+      if (isExpanded) {
+        const showType = b.records.some(r => Boolean(r.extra?.["型式"]));
+        const showTerm = b.records.some(r => Boolean(r.inspectTerm || r.extra?.["檢定期限"]));
+        const rowsHtml = b.records.map(r => {
+          const statusHtml = r.inspected
+            ? `<span class="bm-mgr-status-pill is-done">✓ 已跑</span>`
+            : (r.notFound
+              ? `<span class="bm-mgr-status-pill is-nf">❓ 找不到</span>`
+              : `<span class="bm-mgr-status-pill is-pending">待跑</span>`);
+          return `
+            <tr>
+              <td class="col-chk"><input type="checkbox" data-mgr-check-uid="${escapeHtml(r.uid)}" data-mgr-check-batch="${escapeHtml(b.name)}" ${sel.has(r.uid) ? "checked" : ""} aria-label="選取 #${r.seqNo ?? ""}" /></td>
+              <td class="col-seq">#${r.seqNo ?? ""}</td>
+              <td class="col-cust">${escapeHtml(formatCustNo(r.custNo) || r.custNo || "")}</td>
+              ${showType ? `<td class="col-mini">${escapeHtml(r.extra?.["型式"] || "")}</td>` : ""}
+              ${showTerm ? `<td class="col-mini">${escapeHtml(r.inspectTerm || r.extra?.["檢定期限"] || "")}</td>` : ""}
+              <td class="col-addr">${escapeHtml(r.addr || "")}</td>
+              <td class="col-pole">${escapeHtml(r.pole || "")}</td>
+              <td class="col-code">${escapeHtml(r.code || "")}</td>
+              <td class="col-status">${statusHtml}</td>
+              <td class="col-undo"><button type="button" class="bm-mgr-row-undo" data-mgr-unassign-uid="${escapeHtml(r.uid)}" data-mgr-unassign-batch="${escapeHtml(b.name)}" title="將 #${r.seqNo ?? ""} 單獨回復為未派工" aria-label="回復 #${r.seqNo ?? ""} 為未派工">↩️</button></td>
+            </tr>
+          `;
+        }).join("");
+        detailHtml = `
+          <div class="bm-mgr-detail">
+            <div class="bm-mgr-detail-toolbar">
+              <label class="bm-mgr-select-all"><input type="checkbox" data-mgr-select-all="${escapeHtml(b.name)}" ${allChecked ? "checked" : ""} /> 全選 (${checkedCnt}/${b.count})</label>
+              <div class="bm-mgr-detail-btns">
+                <button type="button" class="bm-mgr-btn is-copy" data-mgr-copy-batch="${escapeHtml(b.name)}">${checkedCnt > 0 ? `📋 複製所選 (${checkedCnt})` : "📋 複製貼 Excel"}</button>
+                <button type="button" class="bm-mgr-btn is-xlsx" data-mgr-export-batch="${escapeHtml(b.name)}">${checkedCnt > 0 ? `📥 匯出所選 (${checkedCnt})` : "📥 匯出 Excel"}</button>
+                <button type="button" class="bm-mgr-btn is-share" data-mgr-share-batch="${escapeHtml(b.name)}">${checkedCnt > 0 ? `🔗 分享所選 (${checkedCnt})` : "🔗 分享這批"}</button>
+                <button type="button" class="bm-mgr-btn is-undo" data-mgr-unassign-selected="${escapeHtml(b.name)}" ${checkedCnt === 0 ? "disabled" : ""}>↩️ 回復所選 (${checkedCnt})</button>
+              </div>
+            </div>
+            <div class="bm-mgr-table-wrap">
+              <table class="bm-dispatch-table">
+                <thead>
+                  <tr>
+                    <th class="col-chk"></th>
+                    <th>序號</th>
+                    <th>電號</th>
+                    ${showType ? "<th>型式</th>" : ""}
+                    ${showTerm ? "<th>檢定期限</th>" : ""}
+                    <th>用電地址</th>
+                    <th>土木設備</th>
+                    <th>圖號座標</th>
+                    <th>狀態</th>
+                    <th></th>
+                  </tr>
+                </thead>
+                <tbody>${rowsHtml}</tbody>
+              </table>
+            </div>
+          </div>
+        `;
+      }
+      return `
+        <div class="bm-mgr-card ${isExpanded ? "is-expanded" : ""}">
+          <div class="bm-mgr-row">
+            <div class="bm-mgr-info is-clickable" data-mgr-toggle-batch="${escapeHtml(b.name)}" title="點擊${isExpanded ? "收合" : "展開"}電表明細清單">
+              <div class="bm-mgr-name"><span class="bm-mgr-chevron">${isExpanded ? "▾" : "▸"}</span> 🏷️ ${escapeHtml(b.name)}</div>
+              <div class="bm-mgr-stats">共 <strong>${b.count}</strong> 只（待跑 ${b.pendingCount} · 已跑 ${b.inspectedCount}）</div>
+            </div>
+            <div class="bm-mgr-actions">
+              <button type="button" class="bm-mgr-btn is-detail ${isExpanded ? "is-active" : ""}" data-mgr-toggle-batch="${escapeHtml(b.name)}">${isExpanded ? "▴ 收合" : "📋 明細"}</button>
+              <button type="button" class="bm-mgr-btn is-view" data-mgr-view-batch="${escapeHtml(b.name)}">👁️ 看這批</button>
+              <button type="button" class="bm-mgr-btn is-undo" data-mgr-clear-batch="${escapeHtml(b.name)}" data-mgr-clear-count="${b.count}">↩️ 整批回復</button>
+            </div>
+          </div>
+          ${detailHtml}
         </div>
-        <div class="bm-mgr-actions">
-          <button type="button" class="bm-mgr-btn is-view" data-mgr-view-batch="${escapeHtml(b.name)}">👁️ 看這批</button>
-          <button type="button" class="bm-mgr-btn is-undo" data-mgr-clear-batch="${escapeHtml(b.name)}" data-mgr-clear-count="${b.count}">↩️ 回復未派工</button>
-        </div>
-      </div>
-    `).join("");
+      `;
+    }).join("");
   }
 
   function openDispatchBatchManagerModal() {
     closeFilterDrawer();
+    const { batches } = getDispatchBatchSummaries();
+    if (batches.length === 1) {
+      _mgrExpandedBatch = batches[0].name;
+    } else if (_mgrExpandedBatch && !batches.some(b => b.name === _mgrExpandedBatch)) {
+      _mgrExpandedBatch = null;
+    }
     const modal = ensureDispatchManagerModalEl();
     renderDispatchBatchManagerModal();
     modal.hidden = false;
@@ -3866,6 +4113,7 @@
         <span>🟩 地圖圈選｜已選 <strong id="bmDispatchCount">0</strong> 只</span>
         <span id="bmDispatchFilterPill" class="v2-batch-dispatch-filter-pill" hidden></span>
         <button type="button" id="bmDispatchHideAssignedBtn" class="v2-batch-dispatch-hide-btn" hidden title="隱藏已標記派工的電表，只看尚未派工的點位">🙈 藏已派</button>
+        <button type="button" id="bmDispatchMgrBtn" class="v2-batch-dispatch-mgr-btn" hidden title="開啟派工批次管理：檢視明細、重複製貼 Excel、匯出或回復未派工">🏷️ 批號</button>
         <span class="v2-batch-dispatch-sub" id="bmDispatchHint">拖曳拉框累加，點圖標微調</span>
       </div>
       <div class="v2-batch-dispatch-btns">
@@ -3918,6 +4166,10 @@
       updateBatchViewportCulling();
       showToast(_dispatchHideAssigned ? "🙈 已隱藏已派工電表，目前僅顯示尚未派工點位" : "👁️ 已顯示全部電表（含已派工）");
     });
+    el.querySelector("#bmDispatchMgrBtn")?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      openDispatchBatchManagerModal();
+    });
     el.querySelector("#bmDispatchExitBtn")?.addEventListener("click", (e) => {
       e.stopPropagation();
       exitBatchDispatchSelectMode({ clearSelection: true });
@@ -3940,9 +4192,10 @@
     const hintEl = bar.querySelector("#bmDispatchHint");
     const filterPillEl = bar.querySelector("#bmDispatchFilterPill");
     const hideAssignedBtn = bar.querySelector("#bmDispatchHideAssignedBtn");
+    const mgrBtn = bar.querySelector("#bmDispatchMgrBtn");
     if (countEl) countEl.textContent = String(count);
+    const hasAssigned = hasAnyDispatchedRecords();
     if (hideAssignedBtn) {
-      const hasAssigned = hasAnyDispatchedRecords();
       if (!hasAssigned) {
         _dispatchHideAssigned = false;
         hideAssignedBtn.hidden = true;
@@ -3950,6 +4203,16 @@
         hideAssignedBtn.hidden = false;
         hideAssignedBtn.classList.toggle("is-active", _dispatchHideAssigned);
         hideAssignedBtn.textContent = _dispatchHideAssigned ? "👁️ 僅未派" : "🙈 藏已派";
+      }
+    }
+    if (mgrBtn) {
+      if (!hasAssigned) {
+        mgrBtn.hidden = true;
+      } else {
+        const { batches, assignedCount } = getDispatchBatchSummaries();
+        mgrBtn.hidden = false;
+        mgrBtn.textContent = `🏷️ 批號 (${batches.length})`;
+        mgrBtn.title = `共 ${batches.length} 批 / ${assignedCount} 只：查看明細、重複製貼 Excel、匯出或回復未派工`;
       }
     }
     if (filterPillEl) {
