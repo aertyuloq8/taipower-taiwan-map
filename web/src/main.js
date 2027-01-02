@@ -1691,6 +1691,7 @@ window.__appBooted = true;
           A: { label: "A:緊急", bg: "#dc2626" },
           B: { label: "B:一般", bg: "#d97706" },
           C: { label: "C:較輕", bg: "#059669" },
+          D: { label: "D:當場處理", bg: "#0284c7" },
         };
         const urgencyInfo = urgencyMap[urgencyRaw.charAt(0)] || urgencyMap.C;
         const folderPath = typeof getFullFolderPath === "function" && record.folderId
@@ -2512,7 +2513,7 @@ window.__appBooted = true;
           const verLink = document.createElement("a");
           verLink.id = "systemVersionLink";
           verLink.href = "javascript:void(0)";
-          verLink.textContent = "系統版本：v2.8.80-tw";
+          verLink.textContent = "系統版本：v2.8.89-tw";
           verLink.style.cssText = "color:#0f766e; font-size:11px; font-weight:700; text-decoration:none; cursor:pointer;";
           verLink.title = "點擊切換至【臺南區處專用地圖】";
           verLink.addEventListener("click", (e) => {
@@ -3464,9 +3465,9 @@ window.__appBooted = true;
               try { localStorage.setItem(LAST_SAVE_DATE_KEY, today); } catch {}
             },
             onDiscard: () => {
-              const optionsHtml = getFolderOptionsHtml(state.lastFolderId);
+              const optionsHtml = getFolderOptionsHtml(state.lastFolderId, null, false, false);
               GlobalModal.select("選擇資料夾", "請選擇要使用的資料夾：", optionsHtml, (selectedValue) => {
-                if (selectedValue) {
+                if (selectedValue && selectedValue !== "__CREATE_NEW__") {
                   state.lastFolderId = selectedValue;
                   saveToLocalStorage();
                   const sel = document.getElementById("sidebar-folder");
@@ -3497,6 +3498,9 @@ window.__appBooted = true;
       }
 
       function setPanelCollapsed(collapsed, options = {}) {
+        if (collapsed && inspectionPanel.classList.contains("is-collapsed")) {
+          return true;
+        }
         if (collapsed && !options.skipEditGuard && document.getElementById("panel")?.dataset.activeTab === "edit" && hasUnsavedEditChanges()) {
           confirmBeforeLeavingEdit(() => setPanelCollapsed(true, { skipEditGuard: true }));
           return false;
@@ -3645,7 +3649,7 @@ window.__appBooted = true;
         let saveOk = false;
         try {
           normalizeInspectionState();
-          const data = { folders: state.folders, records: state.records, lastFolderId: state.lastFolderId };
+          const data = { folders: state.folders, records: state.records, lastFolderId: state.lastFolderId, updatedAt: Date.now() };
           localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
           saveOk = true;
           // Dual-write to IndexedDB (async, non-blocking)
@@ -3699,25 +3703,47 @@ window.__appBooted = true;
       async function migrateInspectionToIdb() {
         if (!window.__inspectionDB) return;
         try {
+          let localUpdatedAt = 0;
+          try {
+            const rawLocal = localStorage.getItem(STORAGE_KEY);
+            if (rawLocal) localUpdatedAt = Number(JSON.parse(rawLocal)?.updatedAt || 0);
+          } catch {}
+          const localHasData = (state.folders.length > 0 || state.records.length > 0);
           const idbData = await window.__inspectionDB.loadInspectionRecords(STORAGE_KEY, LEGACY_STORAGE_KEYS);
           if (idbData && Array.isArray(idbData.folders) && Array.isArray(idbData.records)) {
-            // IDB has data — check if it's newer or different
+            const idbUpdatedAt = Number(idbData.updatedAt || 0);
             const currentJson = JSON.stringify({ folders: state.folders, records: state.records, lastFolderId: state.lastFolderId });
-            const idbJson = JSON.stringify(idbData);
+            const idbJson = JSON.stringify({ folders: idbData.folders, records: idbData.records, lastFolderId: idbData.lastFolderId || null });
             if (currentJson !== idbJson) {
-              // IDB data is different — use it (IDB is more persistent)
-              state.folders = idbData.folders || [];
-              state.records = idbData.records || [];
-              state.lastFolderId = idbData.lastFolderId || null;
-              state.folders.forEach(f => { if (typeof f.parentId === "undefined") f.parentId = null; });
-              normalizeInspectionState();
-              saveToLocalStorage(); // sync back to localStorage
-              renderFolders(); renderDefectStats(); renderDefectGroups(); updateRecordMarkers();
+              if (!localHasData || idbUpdatedAt > localUpdatedAt) {
+                state.folders = idbData.folders || [];
+                state.records = idbData.records || [];
+                state.lastFolderId = idbData.lastFolderId || null;
+                state.folders.forEach(f => { if (typeof f.parentId === "undefined") f.parentId = null; });
+                normalizeInspectionState();
+                const mergedData = { folders: state.folders, records: state.records, lastFolderId: state.lastFolderId, updatedAt: idbUpdatedAt || Date.now() };
+                try { localStorage.setItem(STORAGE_KEY, JSON.stringify(mergedData)); } catch {}
+                if (window.__inspectionDB) window.__inspectionDB.saveInspectionRecords(STORAGE_KEY, mergedData).catch(() => {});
+                renderFolders(); renderDefectStats(); renderDefectGroups(); updateRecordMarkers();
+                if (window.__renderer) window.__renderer.redraw();
+                const folderSelect = document.getElementById("sidebar-folder");
+                if (folderSelect) {
+                  const currentVal = folderSelect.value;
+                  const folderExists = state.folders.some(f => f.id === currentVal);
+                  folderSelect.innerHTML = getFolderOptionsHtml(folderExists ? currentVal : state.lastFolderId);
+                }
+              } else {
+                await window.__inspectionDB.saveInspectionRecords(STORAGE_KEY, {
+                  folders: state.folders, records: state.records, lastFolderId: state.lastFolderId,
+                  updatedAt: localUpdatedAt || Date.now(),
+                });
+              }
             }
           } else if (localStorage.getItem(STORAGE_KEY)) {
             // No IDB data, but localStorage has data — migrate to IDB
             await window.__inspectionDB.saveInspectionRecords(STORAGE_KEY, {
               folders: state.folders, records: state.records, lastFolderId: state.lastFolderId,
+              updatedAt: localUpdatedAt || Date.now(),
             });
           }
         } catch (e) { console.error("IndexedDB 遷移失敗:", e); }
@@ -3787,7 +3813,7 @@ window.__appBooted = true;
         return path.join(" / ");
       }
 
-      function getFolderOptionsHtml(selectedId = null, excludeFolderId = null, includeRoot = false) {
+      function getFolderOptionsHtml(selectedId = null, excludeFolderId = null, includeRoot = false, includeCreateNew = true) {
         let html = includeRoot ? '<option value="">(最上層)</option>' : '<option value="">(請選擇資料夾)</option>';
         function buildOpts(pId, depth) {
           state.folders.filter(f => f.parentId === pId).forEach(f => {
@@ -3799,7 +3825,7 @@ window.__appBooted = true;
           });
         }
         buildOpts(null, 0);
-        html += '<option value="__CREATE_NEW__">＋ 新增資料夾</option>';
+        if (includeCreateNew) html += '<option value="__CREATE_NEW__">＋ 新增資料夾</option>';
         return html;
       }
       document.addEventListener("change", (e) => {
@@ -4315,8 +4341,9 @@ window.__appBooted = true;
 
       document.getElementById("batchMoveBtn").addEventListener("click", () => {
         GlobalModal.select("🚚 批次移動至...", "請選擇要將勾選項搬移到哪個資料夾：",
-          getFolderOptionsHtml(null, null, true),
+          getFolderOptionsHtml(null, null, true, false),
           (targetId) => {
+            if (targetId === "__CREATE_NEW__") return;
             const safeTarget = targetId === "" ? null : targetId;
 
             const recordsInMovingFolders = new Set();
@@ -5098,7 +5125,7 @@ window.__appBooted = true;
           };
         },
         restoreBackup: async (file) => {
-          await processBackupImport(file, "");
+          return await processBackupImport(file, "", null, { skipConfirm: true });
         },
         mergeBackup: async (file) => {
           return await mergeZipBackup(file);
@@ -5145,7 +5172,7 @@ window.__appBooted = true;
           const record = await getAppDataRecord("tpSyncPreOverwriteSnapshot");
           if (!record?.value?.blob) throw new Error("沒有可還原的快照");
           const file = new File([record.value.blob], "覆蓋前快照.zip", { type: "application/zip" });
-          await processBackupImport(file, "");
+          await processBackupImport(file, "", null, { skipConfirm: true });
           return true;
         },
         confirm: (text) => new Promise(resolve => {
@@ -5402,6 +5429,8 @@ window.__appBooted = true;
               presetFilter: resume.presetFilter || null,
               recordUids: Array.isArray(resume.recordUids) ? resume.recordUids : null,
               scopeLabel: resume.scopeLabel || "",
+              markDispatched: Boolean(resume.markDispatched),
+              dispatchBatchName: resume.dispatchBatchName || "",
             });
           } else if (resume.type === "batch_share_result_upload") {
             if (window.__resumeBatchShareResultUpload) {
@@ -6218,6 +6247,9 @@ window.__appBooted = true;
               seqNo: r.seqNo,
               uid: r.uid,
               inspected: Boolean(r.inspected),
+              notFound: r.inspected ? false : Boolean(r.notFound),
+              notFoundNote: (r.notFound && !r.inspected) ? String(r.notFoundNote || "").trim().slice(0, 60) : "",
+              dispatchBatch: String(r.dispatchBatch || "").trim().slice(0, 40),
               custNo: r.custNo || "",
               addr: r.addr || "",
               pole: r.pole || "",
@@ -6657,7 +6689,9 @@ window.__appBooted = true;
               } else {
                 bookmarkMode = "merge";
                 if (type === "batch") {
-                  // 若為批次電表，雲端同步時更新本機對應記錄的 inspected 最新狀態
+                  // 批次電表無損合併（只進不退）：
+                  // 1) inspected 採聯集（絕不被舊檔「未跑」蓋回未跑）
+                  // 2) notFound / notFoundNote 與 dispatchBatch 保留已有值（電腦派工與手機現場進度互不覆蓋）
                   const downloadedMap = new Map();
                   downloaded.forEach(b => {
                     const k = b.uid || (b.custNo ? `c_${b.custNo}` : (b.addr ? `a_${b.addr}` : null));
@@ -6667,9 +6701,16 @@ window.__appBooted = true;
                     const k = b.uid || (b.custNo ? `c_${b.custNo}` : (b.addr ? `a_${b.addr}` : null));
                     if (k && downloadedMap.has(k)) {
                       const cloudRec = downloadedMap.get(k);
-                      if (cloudRec.inspected !== undefined) {
-                        b.inspected = Boolean(cloudRec.inspected);
-                      }
+                      const nextInsp = Boolean(b.inspected) || Boolean(cloudRec.inspected);
+                      const nextNf = nextInsp ? false : (Boolean(b.notFound) || Boolean(cloudRec.notFound));
+                      const localNote = String(b.notFoundNote || "").trim().slice(0, 60);
+                      const cloudNote = String(cloudRec.notFoundNote || "").trim().slice(0, 60);
+                      const localBatch = String(b.dispatchBatch || "").trim().slice(0, 40);
+                      const cloudBatch = String(cloudRec.dispatchBatch || "").trim().slice(0, 40);
+                      b.inspected = nextInsp;
+                      b.notFound = nextNf;
+                      b.notFoundNote = nextNf ? (cloudNote || localNote) : "";
+                      b.dispatchBatch = localBatch || cloudBatch;
                     }
                   });
                 }
@@ -6680,6 +6721,18 @@ window.__appBooted = true;
                   existKeys.add(k);
                   return true;
                 });
+                if (type === "batch" && newItems.length > 0) {
+                  const usedSeqNos = new Set(currentBookmarks.map(b => Number(b.seqNo)).filter(n => Number.isFinite(n) && n > 0));
+                  let maxSeq = Math.max(0, ...usedSeqNos);
+                  newItems.forEach(item => {
+                    const n = Number(item.seqNo);
+                    if (!Number.isFinite(n) || n <= 0 || usedSeqNos.has(n)) {
+                      maxSeq += 1;
+                      item.seqNo = maxSeq;
+                    }
+                    usedSeqNos.add(Number(item.seqNo));
+                  });
+                }
                 bookmarkAdded = newItems.length;
                 mergedBookmarks = [...currentBookmarks, ...newItems];
               }
@@ -6715,9 +6768,9 @@ window.__appBooted = true;
               }));
             } else if (type === "address") {
               window.dispatchEvent(new CustomEvent("addressBookmarksRestored"));
-              window.dispatchEvent(new CustomEvent("bookmarksRestored"));
+              window.dispatchEvent(new CustomEvent("bookmarksRestored", { detail: { type: "address" } }));
             } else {
-              window.dispatchEvent(new CustomEvent("bookmarksRestored"));
+              window.dispatchEvent(new CustomEvent("bookmarksRestored", { detail: { type: type || "cadastre" } }));
             }
 
             GlobalModal.alert(`已成功還原「${cfg.label}」！<br>雲端備份共 <strong>${downloaded.length}</strong> 筆，` +
@@ -6975,9 +7028,11 @@ window.__appBooted = true;
             ? options.recordUids.map(String)
             : null;
           const scopeLabel = String(options?.scopeLabel || "").trim();
+          const markDispatched = Boolean(options?.markDispatched);
+          const dispatchBatchName = String(options?.dispatchBatchName || "").trim();
           if (button) { button.disabled = true; button.textContent = "☁️ 登入 Google 中…"; }
 
-          window.__v2DriveResume = { type: "bookmark_share", subType: type, shareTitle, resetInspected, presetFilter, recordUids, scopeLabel };
+          window.__v2DriveResume = { type: "bookmark_share", subType: type, shareTitle, resetInspected, presetFilter, recordUids, scopeLabel, markDispatched, dispatchBatchName };
 
           let bookmarks = [];
           if (type === "batch") {
@@ -7067,6 +7122,9 @@ window.__appBooted = true;
             }
 
             bookmarkDriveProgressUpdate(type, 90, "產生防斷字短網址…");
+            if (markDispatched && recordUids && recordUids.length && typeof window.__markBatchDispatchedByUids === "function") {
+              window.__markBatchDispatchedByUids(recordUids, dispatchBatchName);
+            }
             const targetUrl = `${location.origin}${location.pathname}#drive=${fileId}`;
             if (window.__showBatchShareModal) {
               await window.__showBatchShareModal(targetUrl, bookmarks.length, fileName, shareTitle);
@@ -7228,7 +7286,6 @@ window.__appBooted = true;
         }
         let photoAdded = 0, photoSkipped = 0;
         for (const entry of imported.photoEntries || []) {
-          if (localPhotoIds.has(entry.id)) { photoSkipped++; continue; }
           if (await photoDbRequest("readonly", store => store.get(entry.id))) { photoSkipped++; continue; }
           await putPhotoBlob(entry.id, entry.blob);
           photoAdded++;
@@ -7478,17 +7535,27 @@ window.__appBooted = true;
         });
       }
 
-      async function processBackupImport(file, password = "", onProgress = null) {
+      async function processBackupImport(file, password = "", onProgress = null, options = {}) {
+        const skipConfirm = Boolean(options?.skipConfirm);
         let source = file;
         const encrypted = await isEncryptedBackupFile(file);
         if (encrypted) source = await decryptBackupFile(file, password);
         if (/\.zip$/i.test(file.name) || encrypted || file.type === "application/zip") {
           const imported = await importZipBackup(source, onProgress);
+          if (skipConfirm) {
+            return await restoreBackupData(imported.parsed, imported.photoEntries || [], true, {
+              cadastreBookmarks: imported.cadastreBookmarks,
+              addressBookmarks: imported.addressBookmarks,
+            });
+          }
           await confirmBackupRestore(file.name, imported, true);
           return;
         }
         const parsed = JSON.parse(await file.text());
         if (!Array.isArray(parsed.folders) || !Array.isArray(parsed.records)) throw new Error("格式錯誤");
+        if (skipConfirm) {
+          return await restoreBackupData(parsed, [], false);
+        }
         await confirmBackupRestore(file.name, {
           parsed,
           photoEntries: [],
@@ -7712,7 +7779,7 @@ window.__appBooted = true;
 
           if (!folderId) {
             if (state.folders.length > 0) {
-              const optionsHtml = `<option value="CREATE_NEW">➕ 建立新資料夾...</option>` + getFolderOptionsHtml().replace('<option value="">(請選擇資料夾)</option>', '');
+              const optionsHtml = `<option value="CREATE_NEW">➕ 建立新資料夾...</option>` + getFolderOptionsHtml(null, null, false, false).replace('<option value="">(請選擇資料夾)</option>', '');
 
               GlobalModal.select("📂 選擇或建立資料夾", "尚未選擇儲存位置，請選擇現有資料夾或建立新的：", optionsHtml, (selectedValue) => {
                 if (selectedValue === "CREATE_NEW") {
@@ -7731,7 +7798,7 @@ window.__appBooted = true;
                       }
                     });
                   }, 150);
-                } else if (selectedValue) {
+                } else if (selectedValue && selectedValue !== "__CREATE_NEW__") {
                   const folderSelect = document.getElementById("sidebar-folder");
                   folderSelect.value = selectedValue;
                   document.getElementById("sidebarSaveBtn").click();
@@ -7808,6 +7875,8 @@ window.__appBooted = true;
             });
 
             saveToLocalStorage();
+            const editIdEl = document.getElementById("editRecordId");
+            if (editIdEl) editIdEl.value = finalRecordId;
             try { localStorage.setItem(LAST_SAVE_DATE_KEY, getTodayLocalStr()); } catch {}
             await clearEditDraft();
             refreshStorageStatus();
@@ -7865,7 +7934,17 @@ window.__appBooted = true;
         }
       });
 
+      function syncRecordZoomClass() {
+        const container = map?.getContainer?.();
+        if (container) container.classList.toggle("is-low-zoom-records", map.getZoom() < 13);
+      }
+
       function updateRecordMarkers() {
+        if (typeof map !== "undefined" && map && !window.__recordZoomBound) {
+          window.__recordZoomBound = true;
+          map.on("zoomend", syncRecordZoomClass);
+        }
+        syncRecordZoomClass();
         recordsLayer.clearLayers();
         const visibleRecords = state.records.filter(r => !state.hiddenRecordFolders.has(r.folderId));
         for (const record of visibleRecords) {
@@ -7873,11 +7952,11 @@ window.__appBooted = true;
 
           const bgColor = record.needCorrection ? "#be185d" : getBadgeBgColor(icon);
 
-          // [修改] 移除 if 判斷，讓巡視紀錄的「標籤+圖示」永遠完整顯示！
+          // 巡視紀錄：高縮放顯示「標籤+圖示」，遠景 (zoom < 13) 隱藏文字標籤避免整團重疊
           const labelColor = colorForEquipmentName(record.name);
           const htmlContent = `
             <div style="display:flex; flex-direction:column; align-items:center; transform:translate(-50%, calc(-100% + 12px)); width:max-content;">
-              <span class="point-label-chip" style="--label-color:${labelColor}; margin-bottom:2px;">${escapeHtml(record.name || record.code)}</span>
+              <span class="point-label-chip saved-record-chip" style="--label-color:${labelColor}; margin-bottom:2px;">${escapeHtml(record.name || record.code)}</span>
               <div class="saved-badge-marker" style="background-color: ${bgColor};">${icon}</div>
             </div>`;
           const iconAnchor = [0, 0];
@@ -8413,12 +8492,24 @@ window.__appBooted = true;
         }
       }
       function placePrefixLabels(items) {
+        const z = map.getZoom();
+        let gridW = 72, gridH = 30, maxLabels = 400, minDx = 0, minDy = 0;
+        if (z <= 8) {
+          gridW = 136; gridH = 40; maxLabels = 12; minDx = 126; minDy = 34;
+        } else if (z <= 10) {
+          gridW = 120; gridH = 38; maxLabels = 45; minDx = 112; minDy = 32;
+        } else if (z <= 12) {
+          gridW = 96; gridH = 34; maxLabels = 140; minDx = 88; minDy = 30;
+        }
+        const sorted = [...items].sort((a, b) => (Number(b.count) || 0) - (Number(a.count) || 0));
         const occupied = new Set(), output = [];
-        const gridW = map.getZoom() <= 10 ? 52 : 36, gridH = map.getZoom() <= 10 ? 28 : 20;
-        for (const item of items) {
+        for (const item of sorted) {
           const key = `${Math.floor(item.x / gridW)}:${Math.floor(item.y / gridH)}`;
-          if (occupied.has(key)) continue; occupied.add(key); output.push(item);
-          if (output.length >= 900) break;
+          if (occupied.has(key)) continue;
+          if (minDx > 0 && output.some(prev => Math.abs(item.x - prev.x) < minDx && Math.abs(item.y - prev.y) < minDy)) continue;
+          occupied.add(key);
+          output.push(item);
+          if (output.length >= maxLabels) break;
         }
         return output;
       }

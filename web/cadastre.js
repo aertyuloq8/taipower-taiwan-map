@@ -197,7 +197,8 @@
   let cadastreLayerMasterVisible = true;
   let currentCadastreData = null;
   let currentCadastrePayload = null;
-  window.addEventListener("bookmarksRestored", () => {
+  window.addEventListener("bookmarksRestored", (e) => {
+    if (e?.detail?.type && e.detail.type !== "cadastre") return;
     // Try IndexedDB first, fallback to localStorage
     if (window.__bookmarkDB) {
       window.__bookmarkDB.loadBookmarks("cadastre").then(data => {
@@ -889,6 +890,30 @@
     return features.length;
   }
 
+  function createTimeoutSignal(ms) {
+    if (typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function") {
+      return { signal: AbortSignal.timeout(ms), cleanup: () => {} };
+    }
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(new DOMException("timeout", "TimeoutError")), ms);
+    return { signal: ctrl.signal, cleanup: () => clearTimeout(timer) };
+  }
+
+  function translateCadastreError(err, fallbackMsg) {
+    const name = String(err?.name || "");
+    const raw = String(err?.message || "");
+    if (name === "TimeoutError" || /timeout|timed?\s*out/i.test(raw)) {
+      return fallbackMsg || "服務回應逾時，請稍後重試。";
+    }
+    if (name === "AbortError" || /aborted/i.test(raw)) {
+      return "請求已取消或連線中斷，請稍後重試。";
+    }
+    if (/failed to fetch|networkerror|load failed/i.test(raw)) {
+      return "網路連線失敗，請確認網路狀態後重試。";
+    }
+    return raw || fallbackMsg || "發生未知錯誤，請稍後重試。";
+  }
+
   async function loadViewportTainanCadastre() {
     if (state.areaBusy) return;
     const map = getMap();
@@ -938,9 +963,10 @@
       ? "視角較廣，正在載入地圖中心周邊約 350 公尺臺南地籍…"
       : "正在載入目前視野內的臺南地籍…");
 
+    const areaTimeout = createTimeoutSignal(12000);
     try {
       const resp = await fetch(`${bboxApiUrl()}?bbox=${encodeURIComponent(bboxParam)}`, {
-        signal: AbortSignal.timeout(12000),
+        signal: areaTimeout.signal,
       });
       const data = await resp.json().catch(() => null);
       if (!resp.ok || !data?.ok) {
@@ -961,12 +987,11 @@
       showToast(`${narrowNote}已載入 ${count} 筆臺南地籍（點地塊可收藏）`);
       if (window.matchMedia("(max-width: 768px)").matches) setPanelOpen(false);
     } catch (err) {
-      const msg = err?.name === "TimeoutError"
-        ? "臺南地政圖台可能維護中（區域載入逾時），單筆查詢將自動備援改用全臺地籍。"
-        : (err?.message || "區域地籍載入失敗，請稍後重試。");
+      const msg = translateCadastreError(err, "臺南地政圖台可能維護中（區域載入逾時），單筆查詢將自動備援改用全臺地籍。");
       setStatus(msg, { error: true });
       showToast(msg, "error");
     } finally {
+      areaTimeout.cleanup();
       state.areaBusy = false;
       if (controls.bboxLoadBtn) {
         controls.bboxLoadBtn.disabled = false;
@@ -1964,6 +1989,18 @@
         }
       });
     });
+    function isOverlayMatchingBookmark(bm) {
+      if (!bm || !currentCadastreData) return false;
+      const bmCity = bm.cityCode || fixedCityCode;
+      const curCity = currentCadastreData.city?.code || fixedCityCode;
+      const bmTown = bm.townCode || "";
+      const curTown = currentCadastreData.town?.code || "";
+      const bmSec = bm.section || "";
+      const curSec = currentCadastreData.section?.code || "";
+      const bmNum = String(bm.number || "");
+      const curNum = String(currentCadastreData.number || "");
+      return bmCity === curCity && bmTown === curTown && bmSec === curSec && bmNum === curNum;
+    }
     const cadastreListEl = document.getElementById("v2CadastreBookmarks");
     cadastreListEl?.addEventListener("click", (e) => {
       const btn = e.target.closest("button[data-cadastre-action]");
@@ -1983,6 +2020,7 @@
           cadastreSelectedIds.delete(id);
           saveCadastreBookmarks();
           renderCadastreBookmarks();
+          if (isOverlayMatchingBookmark(bm)) clearOverlay({ keepStatus: true });
         }
         return;
       }
@@ -2073,6 +2111,7 @@
         cadastreSelectedIds.delete(id);
         saveCadastreBookmarks();
         renderCadastreBookmarks();
+        if (isOverlayMatchingBookmark(bm)) clearOverlay({ keepStatus: true });
         showToast(`已移除收藏：${label}`);
       };
       if (window.GlobalModal?.confirm) {
@@ -2098,10 +2137,12 @@
     });
     document.getElementById("v2CadastreBookmarksDelete")?.addEventListener("click", () => {
       if (!cadastreSelectedIds.size) return;
+      const removedList = cadastreBookmarks.filter(b => cadastreSelectedIds.has(b.id));
       cadastreBookmarks = cadastreBookmarks.filter(b => !cadastreSelectedIds.has(b.id));
       cadastreSelectedIds.clear();
       saveCadastreBookmarks();
       renderCadastreBookmarks();
+      if (removedList.some(isOverlayMatchingBookmark)) clearOverlay({ keepStatus: true });
     });
     document.getElementById("v2CadastreDriveUpload")?.addEventListener("click", () => {
       window.__bookmarkDrive?.upload("cadastre");
@@ -2240,7 +2281,7 @@
       if (!clearButton) return;
       event.preventDefault();
       getMap()?.closePopup();
-      clearQuery({ focusParcel: false });
+      clearOverlay();
       setPanelOpen(false);
     });
     controls.town?.addEventListener("change", () => {
@@ -2323,6 +2364,8 @@
   let _batchAbort = false;
   let _ocrBusy = false;
   let _ocrPreviewObjectUrl = null;
+  let _ocrSeq = 0;
+  let _ocrAbortController = null;
 
   function ocrApiUrl() {
     return String(window.CADASTRE_OCR_API_URL || "https://taipower-taiwan-map.vercel.app/api/cadastre-ocr").trim();
@@ -2572,6 +2615,11 @@
       return;
     }
     _ocrBusy = true;
+    const myOcrSeq = ++_ocrSeq;
+    _ocrAbortController?.abort();
+    const ocrCtrl = new AbortController();
+    _ocrAbortController = ocrCtrl;
+    const ocrTimer = setTimeout(() => ocrCtrl.abort(new DOMException("timeout", "TimeoutError")), 55000);
     if (controls.ocrPickBtn) controls.ocrPickBtn.disabled = true;
     if (controls.ocrPasteBtn) controls.ocrPasteBtn.disabled = true;
     if (controls.ocrPreviewWrap) controls.ocrPreviewWrap.hidden = false;
@@ -2587,18 +2635,21 @@
       if (controls.ocrPreviewImg) controls.ocrPreviewImg.src = _ocrPreviewObjectUrl;
 
       const { base64, mimeType } = await compressImageForOcr(file);
+      if (myOcrSeq !== _ocrSeq || ocrCtrl.signal.aborted) return;
       const resp = await fetch(ocrApiUrl(), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ imageBase64: base64, mimeType }),
-        signal: AbortSignal.timeout(55000),
+        signal: ocrCtrl.signal,
       });
       const data = await resp.json().catch(() => null);
+      if (myOcrSeq !== _ocrSeq || ocrCtrl.signal.aborted) return;
       if (!resp.ok || !data?.ok) {
         throw new Error(data?.error || `圖片辨識失敗（HTTP ${resp.status}）`);
       }
 
       await initBatchCadastreDropdowns();
+      if (myOcrSeq !== _ocrSeq || ocrCtrl.signal.aborted) return;
       const { matched, hasTown, hasSection } = applyOcrSelectionToBatch({
         cityName: data.city,
         townName: data.town,
@@ -2606,7 +2657,7 @@
         sectionName: data.sectionName,
       });
       const parcels = Array.isArray(data.parcels) ? data.parcels : [];
-      if (controls.batchParcels) {
+      if (controls.batchParcels && parcels.length > 0) {
         controls.batchParcels.value = parcels.join(", ");
       }
       updateBatchParsedCount();
@@ -2619,16 +2670,19 @@
         showToast(parcels.length ? `已辨識出 ${parcels.length} 筆地號，確認後按「批次查詢並全部收藏」` : "未辨識到清晰地號，可手動補充", parcels.length ? "ok" : "dup");
       }
     } catch (err) {
-      const msg = err?.name === "TimeoutError"
-        ? "圖片辨識逾時，請稍後重試或縮小圖片。"
-        : (err?.message || "圖片辨識失敗");
+      if (myOcrSeq !== _ocrSeq) return;
+      const msg = translateCadastreError(err, "圖片辨識逾時，請稍後重試或縮小圖片。");
       setOcrStatus(`⚠️ ${msg}`, { error: true });
       showToast(msg, "error");
     } finally {
-      _ocrBusy = false;
-      if (controls.ocrPickBtn) controls.ocrPickBtn.disabled = false;
-      if (controls.ocrPasteBtn) controls.ocrPasteBtn.disabled = false;
-      if (controls.ocrFile) controls.ocrFile.value = "";
+      clearTimeout(ocrTimer);
+      if (myOcrSeq === _ocrSeq) {
+        _ocrAbortController = null;
+        _ocrBusy = false;
+        if (controls.ocrPickBtn) controls.ocrPickBtn.disabled = false;
+        if (controls.ocrPasteBtn) controls.ocrPasteBtn.disabled = false;
+        if (controls.ocrFile) controls.ocrFile.value = "";
+      }
     }
   }
 
@@ -2865,6 +2919,12 @@
         showToast("批次查詢進行中，請先按中止", "dup");
         return;
       }
+      _ocrSeq += 1;
+      _ocrAbortController?.abort();
+      _ocrAbortController = null;
+      _ocrBusy = false;
+      if (controls.ocrPickBtn) controls.ocrPickBtn.disabled = false;
+      if (controls.ocrPasteBtn) controls.ocrPasteBtn.disabled = false;
       if (controls.batchParcels) controls.batchParcels.value = "";
       updateBatchParsedCount();
       if (_ocrPreviewObjectUrl) {

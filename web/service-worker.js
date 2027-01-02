@@ -1,4 +1,4 @@
-const CACHE_NAME = "equipment-map-photo-edition-r130-tw";
+const CACHE_NAME = "equipment-map-photo-edition-r139-tw";
 const TILE_CACHE_NAME = "equipment-map-tiles-v1";
 const TILE_CACHE_MAX = 5000;
 const TILE_CACHE_TRIM = 4000;
@@ -18,6 +18,7 @@ const STATIC_ASSETS = [
   "./map-markers-hub.js",
   "./panel-mutex.js",
   "./archive-worker.js",
+  "./src/modules/inspection-report.js",
   // points.json 不預快取：由 Worker 以 networkFirst 載入，避免舊檔卡住
   "../data/meta.json",
   "./cadastral-dropdowns-tw.json",
@@ -42,7 +43,6 @@ self.addEventListener("install", (event) => {
           console.warn("離線資源快取失敗：", asset, error);
         }))
       ))
-      .then(() => self.skipWaiting())
   );
 });
 
@@ -73,14 +73,15 @@ self.addEventListener("fetch", (event) => {
   const isDropdownData = /\/cadastral-dropdowns-tw\.json$/.test(url.pathname);
   const isCadastreAsset = /\/cadastre(-config)?\.(js|css)$/.test(url.pathname);
   const isSyncAsset = /\/sync\.js$/.test(url.pathname);
-  const isBatchAsset = /\/(batch-meter\.(js|css)|batch-photo-db\.js)$/.test(url.pathname);
+  const isCoreHelperAsset = /\/(panel-mutex|address-search)\.js$/.test(url.pathname);
+  const isBatchAsset = /\/(batch-meter\.(js|css)|batch-photo-db\.js|map-markers-hub\.js)$/.test(url.pathname);
   const isArchiveWorker = /\/archive-worker\.js$/.test(url.pathname);
   const isRemoteAsset = REMOTE_ASSETS.some(asset => asset === request.url);
   const isTileRequest = /^(https:\/\/wmts\.nlsc\.gov\.tw\/|https:\/\/[a-z]\.tile\.openstreetmap\.org\/)/.test(url.href);
   // 本站 src 下的程式檔（main.js / modules / utils / styles）：SWR——有快取直接用、
   // 背景更新供下次載入，離線也能開 App；跨站 JSONP（GAS）不受影響（非同源）
   const isSrcAsset = url.origin === self.location.origin && /\/src\/.+\.(js|css)$/.test(url.pathname);
-  if (!isV2Navigation && !isMetaData && !isPointsData && !isDropdownData && !isCadastreAsset && !isSyncAsset && !isBatchAsset && !isArchiveWorker && !isRemoteAsset && !isTileRequest && !isSrcAsset) return;
+  if (!isV2Navigation && !isMetaData && !isPointsData && !isDropdownData && !isCadastreAsset && !isSyncAsset && !isCoreHelperAsset && !isBatchAsset && !isArchiveWorker && !isRemoteAsset && !isTileRequest && !isSrcAsset) return;
 
   // stale-while-revalidate：快取命中立刻回傳 + 背景更新；未命中則等網路並寫入快取
   const staleWhileRevalidate = (req) => caches.open(CACHE_NAME).then(cache => cache.match(req, { ignoreSearch: true }).then(cached => {
@@ -127,7 +128,7 @@ self.addEventListener("fetch", (event) => {
               return response;
             })
             .catch(() => caches.match(request, { ignoreSearch: true }))
-        : (isMetaData || isDropdownData || isCadastreAsset || isSyncAsset || isBatchAsset || isArchiveWorker)
+        : (isMetaData || isDropdownData || isCadastreAsset || isSyncAsset || isCoreHelperAsset || isBatchAsset || isArchiveWorker)
         ? fetch(request, { cache: "no-store" })
             .then((response) => {
               if (response.ok) {

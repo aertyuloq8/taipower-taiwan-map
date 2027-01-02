@@ -61,6 +61,7 @@ function normalizeUrgencyCode(value) {
   const raw = String(value || "C").trim().toUpperCase();
   if (raw.startsWith("A")) return "A";
   if (raw.startsWith("B")) return "B";
+  if (raw.startsWith("D")) return "D";
   return "C";
 }
 
@@ -127,6 +128,7 @@ export function createInspectionCardDetailHtml(card = {}) {
     .urgency-A { background: #dc2626; color: #fff; }
     .urgency-B { background: #d97706; color: #fff; }
     .urgency-C { background: #059669; color: #fff; }
+    .urgency-D { background: #0284c7; color: #fff; }
     .head-meta { color: rgba(255, 255, 255, 0.92); display: flex; flex-wrap: wrap; font-size: 13px; font-weight: 600; gap: 4px 14px; margin-top: 5px; }
     .corr-banner { align-items: center; background: #fffbeb; border-bottom: 1px solid #fcd34d; color: #92400e; display: flex; flex-wrap: wrap; font-size: 13.5px; font-weight: 700; gap: 6px 14px; padding: 8px 20px; }
     .photo-frame { align-items: center; background: #fff; display: flex; flex: 1 1 0; flex-direction: column; justify-content: center; min-height: 440px; overflow: hidden; padding: 10px; position: relative; }
@@ -200,6 +202,7 @@ export function createInspectionCardDetailHtml(card = {}) {
         A: { label: "A:緊急", cls: "urgency-A" },
         B: { label: "B:一般", cls: "urgency-B" },
         C: { label: "C:較輕", cls: "urgency-C" },
+        D: { label: "D:當場處理", cls: "urgency-D" },
       };
       const uInfo = urgencyMeta[card.urgency] || urgencyMeta.C;
 
@@ -549,6 +552,7 @@ export function createInspectionCardHtml(payload, legacyFolders = []) {
       --urg-a: #dc2626;
       --urg-b: #d97706;
       --urg-c: #059669;
+      --urg-d: #0284c7;
     }
     * { box-sizing: border-box; }
     body {
@@ -979,6 +983,7 @@ export function createInspectionCardHtml(payload, legacyFolders = []) {
     .urgency-A { background: var(--urg-a); color: #fff; }
     .urgency-B { background: var(--urg-b); color: #fff; }
     .urgency-C { background: var(--urg-c); color: #fff; }
+    .urgency-D { background: var(--urg-d); color: #fff; }
     .insp-corr-bar {
       align-items: center;
       background: #fffbeb;
@@ -1446,6 +1451,7 @@ export function createInspectionCardHtml(payload, legacyFolders = []) {
                 <option value="A">A:緊急</option>
                 <option value="B">B:一般</option>
                 <option value="C">C:較輕</option>
+                <option value="D">D:當場處理</option>
                 <option value="CORR">⚠️ 需圖資修正</option>
               </select>
             </label>
@@ -1459,7 +1465,7 @@ export function createInspectionCardHtml(payload, legacyFolders = []) {
               <span>排序</span>
               <select id="inspSortSelect">
                 <option value="orig">原資料夾序</option>
-                <option value="urgency">緩急 A→C</option>
+                <option value="urgency">緩急 A→D</option>
                 <option value="code">依圖號</option>
                 <option value="time_asc">先拍先印</option>
                 <option value="time_desc">後拍先印</option>
@@ -1576,13 +1582,14 @@ export function createInspectionCardHtml(payload, legacyFolders = []) {
       const dataEl = document.getElementById("inspectionInitialData");
       const INITIAL_DATA = JSON.parse(dataEl ? dataEl.textContent : "{}");
 
-      const URGENCY_LABELS = { A: "A:緊急", B: "B:一般", C: "C:較輕" };
-      const URGENCY_ORDER = { A: 0, B: 1, C: 2 };
+      const URGENCY_LABELS = { A: "A:緊急", B: "B:一般", C: "C:較輕", D: "D:當場處理" };
+      const URGENCY_ORDER = { A: 0, B: 1, C: 2, D: 3 };
 
       function normUrgency(v) {
         const s = String(v || "C").trim().toUpperCase();
         if (s.startsWith("A")) return "A";
         if (s.startsWith("B")) return "B";
+        if (s.startsWith("D")) return "D";
         return "C";
       }
 

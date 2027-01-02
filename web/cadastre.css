@@ -125,6 +125,13 @@
     font-size: 12px !important;
   }
 }
+@media (max-width: 420px) {
+  .v2-bookmark-toolbar button.v2-bookmark-drive {
+    font-size: 10.5px;
+    padding: 4px 2px;
+    letter-spacing: -0.2px;
+  }
+}
 /* 粗指針（手機直橫向/平板）：圖示鈕放大好點，列高仍遠小於改前 */
 @media (pointer: coarse) {
   .v2-bookmark-item-actions button {
@@ -1272,7 +1279,7 @@
   bottom: 18px;
   left: 50%;
   transform: translateX(-50%);
-  z-index: 1050;
+  z-index: 950;
   background: rgba(255, 255, 255, 0.97);
   border: 1.5px solid #10b981;
   border-radius: 12px;

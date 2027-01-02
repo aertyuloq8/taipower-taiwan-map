@@ -43,7 +43,7 @@
   }
 
   function closeCadastreMatches() {
-    const matches = document.getElementById("v2CadastreSectionMatches");
+    const matches = document.getElementById("v2CadastreMatches");
     if (matches) matches.hidden = true;
   }
 

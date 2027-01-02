@@ -41,7 +41,8 @@
   let addressBookmarkLayers = new Map();
   let addressSelectedIds = new Set();
   let addressLayerMasterVisible = true;
-  window.addEventListener("bookmarksRestored", () => {
+  window.addEventListener("bookmarksRestored", (e) => {
+    if (e?.detail?.type && e.detail.type !== "address") return;
     // Try IndexedDB first, fallback to localStorage
     if (window.__bookmarkDB) {
       window.__bookmarkDB.loadBookmarks("address").then(data => {
@@ -162,48 +163,47 @@
   }
 
   // ---- 國土測繪精確門牌清單（經 GAS 代理，全台版維持全臺 22 縣市自然排序）----
+  let addressSearchSeq = 0;
   async function fetchNLSC(q){
     const addr = cleanAddrWord(q);
     if(!addr) return [];
-    try{
-      const data = await gasJsonp({ action: "addr", word: addr });
-      const list = (data && Array.isArray(data.results)) ? data.results.slice().reverse() : [];
-      if(list.length){
-        const seen = new Set();
-        const deduped = [];
-        for(const s of list){
-          const text = String(s || "").trim();
-          if(!text || seen.has(text)) continue;
-          seen.add(text);
-          deduped.push(text);
-        }
-        return deduped.map((addrStr, i)=>{
-          const key = `nlsc_${i}_${addrStr}`;
-          const plate = { r: addrStr, d: "", la: null, ln: null, k: key, addr: addrStr };
+    const data = await gasJsonp({ action: "addr", word: addr });
+    const list = (data && Array.isArray(data.results)) ? data.results.slice().reverse() : [];
+    if(list.length){
+      const seen = new Set();
+      const deduped = [];
+      for(const s of list){
+        const text = String(s || "").trim();
+        if(!text || seen.has(text)) continue;
+        seen.add(text);
+        deduped.push(text);
+      }
+      return deduped.map((addrStr, i)=>{
+        const key = `nlsc_${i}_${addrStr}`;
+        const plate = { r: addrStr, d: "", la: null, ln: null, k: key, addr: addrStr };
+        state.platesByKey.set(key, plate);
+        return plate;
+      });
+    }
+    // 智慧雙軌補強：若 action=addr 清單查無結果，且使用者輸入的是具體門牌號碼，自動升級以 action=addrGeo 定位
+    if(/\d+號?$/.test(addr)){
+      let geoData = await gasJsonp({ action: "addrGeo", word: addr });
+      let geoList = (geoData && Array.isArray(geoData.results)) ? geoData.results.slice() : [];
+      if(!geoList.length && (addr.includes("台") || addr.includes("臺"))){
+        const altAddr = addr.includes("台") ? addr.replace(/台/g, "臺") : addr.replace(/臺/g, "台");
+        geoData = await gasJsonp({ action: "addrGeo", word: altAddr });
+        geoList = (geoData && Array.isArray(geoData.results)) ? geoData.results.slice() : [];
+      }
+      if(geoList.length){
+        return geoList.map((item, i)=>{
+          const addrStr = item.address || addr;
+          const key = `nlsc_geo_${i}_${addrStr}`;
+          const plate = { r: addrStr, d: "", la: item.y, ln: item.x, k: key, addr: addrStr };
           state.platesByKey.set(key, plate);
           return plate;
         });
       }
-      // 智慧雙軌補強：若 action=addr 清單查無結果，且使用者輸入的是具體門牌號碼，自動升級以 action=addrGeo 定位
-      if(/\d+號?$/.test(addr)){
-        let geoData = await gasJsonp({ action: "addrGeo", word: addr });
-        let geoList = (geoData && Array.isArray(geoData.results)) ? geoData.results.slice() : [];
-        if(!geoList.length && (addr.includes("台") || addr.includes("臺"))){
-          const altAddr = addr.includes("台") ? addr.replace(/台/g, "臺") : addr.replace(/臺/g, "台");
-          geoData = await gasJsonp({ action: "addrGeo", word: altAddr });
-          geoList = (geoData && Array.isArray(geoData.results)) ? geoData.results.slice() : [];
-        }
-        if(geoList.length){
-          return geoList.map((item, i)=>{
-            const addrStr = item.address || addr;
-            const key = `nlsc_geo_${i}_${addrStr}`;
-            const plate = { r: addrStr, d: "", la: item.y, ln: item.x, k: key, addr: addrStr };
-            state.platesByKey.set(key, plate);
-            return plate;
-          });
-        }
-      }
-    }catch(e){ console.warn("NLSC(GAS) 失敗", e.message); }
+    }
     return [];
   }
 
@@ -226,10 +226,19 @@
   // ---- 主搜尋：GAS 代理門牌清單 ----
   async function performSearch(){
     const raw = controls.input.value.trim();
-    if(!raw){ controls.results.innerHTML=""; setStatus(""); return; }
+    if(!raw){
+      addressSearchSeq += 1;
+      state.platesByKey.clear();
+      controls.results.innerHTML="";
+      setStatus("");
+      return;
+    }
+    const seq = ++addressSearchSeq;
+    state.platesByKey.clear();
     setStatus("搜尋中…");
     try{
       const plates = await fetchNLSC(raw);
+      if (seq !== addressSearchSeq) return;
       if(!plates.length){
         controls.results.innerHTML = `<p class="v2-address-empty">查無「${escapeHtml(raw)}」，請試完整門牌如「竹子脚247之228」或「洋子20號」。</p>`;
         setStatus("查無結果");
@@ -237,8 +246,9 @@
       }
       renderResults(raw, plates);
     }catch(e){
+      if (seq !== addressSearchSeq) return;
       console.error(e);
-      controls.results.innerHTML = `<p class="v2-address-empty">搜尋失敗：${escapeHtml(e.message)}</p>`;
+      controls.results.innerHTML = `<p class="v2-address-empty">搜尋失敗：${escapeHtml(e?.message || "連線逾時或服務暫時異常")}</p>`;
       setStatus("搜尋失敗");
     }
   }
@@ -406,7 +416,7 @@
         const detailHtml = detail ? `<div style="font-size:12px;color:#64748b;margin-top:2px;">${escapeHtml(detail)}</div>` : "";
         const icon = L.divIcon({ className: "address-bookmark-icon", html: '<div style="width:14px;height:14px;background:#ef4444;border:2px solid #991b1b;border-radius:50%;box-shadow:0 1px 3px rgba(0,0,0,0.3);"></div>', iconSize: [32,32], iconAnchor: [16,16], popupAnchor: [0,-16] });
         const layer = L.marker([latVal, lngVal], { icon, interactive:true, bubblingMouseEvents:true, zIndexOffset: 500 }).addTo(map);
-        layer.bindPopup(`<div class="v2-cadastre-popup"><strong>${escapeHtml(title)}</strong>${detailHtml}<div class="v2-cadastre-popup-actions" style="margin-top:6px;"><a class="popup-navigation-link" href="${googleNavUrl(latVal,lngVal)}" target="_blank" rel="noopener" style="margin-right:6px;">🗺️ 導航</a><button type="button" data-address-bookmark-hide="${escapeHtml(b.id)}" style="background:#f8fafc;color:#64748b;border:1px solid #cbd5e1;border-radius:5px;min-height:28px;padding:4px 8px;font-weight:800;cursor:pointer;">🙈 隱藏</button></div></div>`);
+        layer.bindPopup(`<div class="v2-cadastre-popup"><strong>${escapeHtml(title)}</strong>${detailHtml}<div class="v2-cadastre-popup-actions" style="margin-top:6px;display:flex;gap:6px;flex-wrap:wrap;align-items:center;"><a class="popup-navigation-link" href="${googleNavUrl(latVal,lngVal)}" target="_blank" rel="noopener">🗺️ 導航</a><button type="button" data-address-bookmark-hide="${escapeHtml(b.id)}" style="background:#f8fafc;color:#64748b;border:1px solid #cbd5e1;border-radius:5px;min-height:28px;padding:4px 8px;font-weight:800;cursor:pointer;">🙈 隱藏</button><button type="button" data-address-bookmark-remove="${escapeHtml(b.id)}" style="background:#fef2f2;color:#dc2626;border:1px solid #fecaca;border-radius:5px;min-height:28px;padding:4px 8px;font-weight:800;cursor:pointer;">🗑️ 移除</button></div></div>`);
         addressBookmarkLayers.set(b.id, layer);
       } catch {}
     });
@@ -536,14 +546,42 @@
     });
     document.addEventListener("click", (e) => {
       const hideBtn = e.target.closest("[data-address-bookmark-hide]");
-      if (!hideBtn) return;
-      const id = hideBtn.getAttribute("data-address-bookmark-hide");
+      if (hideBtn) {
+        const id = hideBtn.getAttribute("data-address-bookmark-hide");
+        const bm = addressBookmarks.find(b => b.id === id);
+        if (!bm) return;
+        bm.visible = false;
+        saveAddressBookmarks();
+        renderAddressBookmarks();
+        getMap()?.closePopup();
+        return;
+      }
+      const removeBtn = e.target.closest("[data-address-bookmark-remove]");
+      if (!removeBtn) return;
+      const id = removeBtn.getAttribute("data-address-bookmark-remove");
       const bm = addressBookmarks.find(b => b.id === id);
       if (!bm) return;
-      bm.visible = false;
-      saveAddressBookmarks();
-      renderAddressBookmarks();
-      getMap()?.closePopup();
+      const label = bm.addr || bm.address || bm.custNo || "門牌標記";
+      const doRemove = () => {
+        getMap()?.closePopup();
+        addressBookmarks = addressBookmarks.filter(b => b.id !== id);
+        addressSelectedIds.delete(id);
+        saveAddressBookmarks();
+        renderAddressBookmarks();
+        if (currentAddressPlate && (currentAddressPlate.r === bm.addr || currentAddressPlate.addr === bm.addr || currentAddressPlate.r === bm.address || currentAddressPlate.addr === bm.address)) {
+          window.__v2AddressClearMarker();
+          currentAddressPlate = null;
+        }
+        showToast(`已移除收藏：${label}`);
+      };
+      if (window.GlobalModal?.confirm) {
+        window.GlobalModal.confirm(
+          `確定要移除此筆門牌收藏（<strong>${escapeHtml(label)}</strong>）嗎？`,
+          () => doRemove()
+        );
+      } else if (window.confirm(`確定要移除此筆門牌收藏（${label}）嗎？`)) {
+        doRemove();
+      }
     });
     document.addEventListener("click", (e) => {
       const clearBtn = e.target.closest("[data-clear-address-marker]");
@@ -570,10 +608,18 @@
     });
     document.getElementById("v2AddressBookmarksDelete")?.addEventListener("click", () => {
       if (!addressSelectedIds.size) return;
+      const removedList = addressBookmarks.filter(b => addressSelectedIds.has(b.id));
       addressBookmarks = addressBookmarks.filter(b => !addressSelectedIds.has(b.id));
       addressSelectedIds.clear();
       saveAddressBookmarks();
       renderAddressBookmarks();
+      if (currentAddressPlate && removedList.some(b =>
+        currentAddressPlate.r === b.addr || currentAddressPlate.addr === b.addr ||
+        currentAddressPlate.r === b.address || currentAddressPlate.addr === b.address
+      )) {
+        window.__v2AddressClearMarker();
+        currentAddressPlate = null;
+      }
     });
     document.getElementById("v2AddressDriveUpload")?.addEventListener("click", () => {
       window.__bookmarkDrive?.upload("address");

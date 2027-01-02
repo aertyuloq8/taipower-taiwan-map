@@ -162,7 +162,6 @@
         setStatus("連線失敗：" + (err.type || "未知錯誤"), "error");
         conn = null;
       });
-      c.on("close", handleConnClose);
     });
     clientPeer.on("error", (err) => {
       console.error("PeerJS client error:", err);
@@ -241,19 +240,32 @@
       }
       const total = Math.ceil(archive.blob.size / CHUNK_SIZE);
       c.send({ t: "meta", size: archive.blob.size, total, records: archive.recordCount, photos: archive.photoCount });
-      sending = { total, sent: 0, conn: c };
+      const session = { total, sent: 0, conn: c, aborted: false };
+      sending = session;
       setStatus("傳送中…");
       setProgress(true, 0, "準備傳送");
       const u8 = new Uint8Array(await archive.blob.arrayBuffer());
       for (let i = 0; i < total; i++) {
+        if (!sending || sending !== session || session.aborted || !c.open) {
+          if (sending === session) sending = null;
+          return;
+        }
         const slice = u8.subarray(i * CHUNK_SIZE, Math.min((i + 1) * CHUNK_SIZE, archive.blob.size));
         c.send({ t: "chunk", i, d: slice });
-        sending.sent += slice.byteLength;
+        session.sent += slice.byteLength;
         if (i % 32 === 0) {
-          const pct = Math.round((sending.sent / archive.blob.size) * 100);
-          setProgress(true, pct, `傳送中 ${fmtMB(sending.sent)} / ${fmtMB(archive.blob.size)}（${pct}%）`);
+          const pct = Math.round((session.sent / archive.blob.size) * 100);
+          setProgress(true, pct, `傳送中 ${fmtMB(session.sent)} / ${fmtMB(archive.blob.size)}（${pct}%）`);
           await new Promise((r) => setTimeout(r, 0));
+          if (!sending || sending !== session || session.aborted || !c.open) {
+            if (sending === session) sending = null;
+            return;
+          }
         }
+      }
+      if (!sending || sending !== session || session.aborted || !c.open) {
+        if (sending === session) sending = null;
+        return;
       }
       c.send({ t: "done" });
       setProgress(true, 100, `傳送完成：${archive.recordCount} 筆紀錄、${archive.photoCount} 張照片`);
@@ -326,6 +338,8 @@
   }
 
   function onAbort(c, msg) {
+    if (sending) sending.aborted = true;
+    sending = null;
     receiving = null;
     setProgress(false);
     setStatus("對方已取消傳輸：" + (msg.reason || ""), "error");
@@ -358,15 +372,17 @@
     setStatus("正在掃描 QR…（對準對方裝置上的 QR 碼，再按一次「掃 QR」可停止）");
     const detector = new BarcodeDetector({ formats: ["qr_code"] });
     const loop = async () => {
-      scanRaf = requestAnimationFrame(loop);
+      if (!scanStream) return;
       try {
         const codes = await detector.detect(scanVideo);
         if (codes && codes.length && codes[0].rawValue) {
           stopScan();
           const code = normalizeCode(codes[0].rawValue);
           if (code) join(code);
+          return;
         }
       } catch (e) {}
+      if (scanStream) scanRaf = requestAnimationFrame(loop);
     };
     loop();
   }
@@ -445,8 +461,6 @@
     }
   });
 
-  document.addEventListener("v2-address-open", closePanel);
-  document.addEventListener("v2-cadastre-open", closePanel);
   document.addEventListener("map-panel-open", closePanel);
   document.addEventListener("layer-panel-open", closePanel);
 
