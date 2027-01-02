@@ -2110,17 +2110,11 @@
     return res.geo;
   }
 
-  function parseOriginalSeqNo(val) {
-    const s = String(val ?? "").trim().replace(/^#\s*/, "").replace(/,/g, "");
-    if (!/^\d{1,7}$/.test(s)) return null;
-    const n = Number(s);
-    return Number.isFinite(n) && n > 0 ? n : null;
-  }
-
-  function extractOriginalSeqFromExtra(extra) {
-    if (!extra || typeof extra !== "object") return null;
+  function getOriginalImportedSeqText(r) {
+    const extra = r?.extra;
+    if (!extra || typeof extra !== "object") return "";
     const raw = extra["序號"] ?? extra["原序號"] ?? extra["編號"] ?? extra["項次"] ?? extra["流水號"] ?? extra["No"] ?? extra["NO"] ?? extra["no"] ?? extra["Seq"] ?? extra["seq"];
-    return parseOriginalSeqNo(raw);
+    return String(raw ?? "").trim();
   }
 
   // 自動解析 Excel 複製出來的文字 (TSV/CSV/Tab 分隔)
@@ -2171,8 +2165,6 @@
 
     const dataRows = headerIdx !== -1 ? rows.slice(headerIdx + 1) : rows;
     const records = [];
-    let autoSeq = 0;
-    const usedSeqs = new Set();
 
     for (const r of dataRows) {
       if (!r || !r.length) continue;
@@ -2260,15 +2252,7 @@
       if (inspectTerm && !extra["檢定期限"]) extra["檢定期限"] = inspectTerm;
 
       if (custNo || addr || code) {
-        const origSeq = (seqCol !== -1 && r[seqCol] !== undefined) ? parseOriginalSeqNo(r[seqCol]) : null;
-        let seq = null;
-        if (origSeq !== null && !usedSeqs.has(origSeq)) {
-          seq = origSeq;
-        } else {
-          do { autoSeq += 1; } while (usedSeqs.has(autoSeq));
-          seq = autoSeq;
-        }
-        usedSeqs.add(seq);
+        const seq = records.length + 1;
         records.push({
           seqNo: seq,
           uid: "bm_" + Date.now() + "_" + Math.random().toString(36).slice(2, 8) + "_" + seq,
@@ -3448,7 +3432,7 @@
   function buildSelectedTsvText(records) {
     const recs = Array.isArray(records) ? records : [];
     const skipExtra = new Set([
-      "序號", "編號", "電號", "用電地址", "地址", "addr", "address",
+      "序號", "原序號", "編號", "項次", "流水號", "電號", "用電地址", "地址", "addr", "address",
       "土木設備", "土木設備(桿名)", "桿名", "設備", "pole",
       "圖號座標", "圖號", "code", "定位型態",
       "電表表號", "電表號碼", "表號", "檢定期限", "檢驗期別"
@@ -3478,7 +3462,8 @@
 
     const lines = [headers.map(cleanTsvCell).join("\t")];
     recs.forEach(r => {
-      const cols = [r.seqNo ?? "", r.custNo || ""];
+      const exportSeq = getOriginalImportedSeqText(r) || (r.seqNo ?? "");
+      const cols = [exportSeq, r.custNo || ""];
       extraKeys.forEach(k => cols.push(r.extra?.[k] ?? ""));
       if (hasMeterNo) cols.push(r.meterNo || "");
       if (hasInspectTerm) cols.push(r.inspectTerm || r.extra?.["檢定期限"] || "");
@@ -3672,9 +3657,12 @@
 
     const showTerm = recs.some(r => Boolean(r.inspectTerm || r.extra?.["檢定期限"]));
     const showType = recs.some(r => Boolean(r.extra?.["型式"]));
-    const rowsHtml = recs.map(r => `
+    const rowsHtml = recs.map(r => {
+      const origSeq = getOriginalImportedSeqText(r);
+      const origSeqHtml = (origSeq && origSeq !== String(r.seqNo ?? "")) ? `<span class="bm-orig-seq-sub" title="原始匯入序號">原${escapeHtml(origSeq)}</span>` : "";
+      return `
       <tr>
-        <td class="col-seq">#${r.seqNo ?? ""}${r.dispatchBatch ? `<span class="bm-dispatch-row-tag" title="派工批次：${escapeHtml(r.dispatchBatch)}">${escapeHtml(r.dispatchBatch)}</span>` : ""}</td>
+        <td class="col-seq">#${r.seqNo ?? ""}${origSeqHtml}${r.dispatchBatch ? `<span class="bm-dispatch-row-tag" title="派工批次：${escapeHtml(r.dispatchBatch)}">${escapeHtml(r.dispatchBatch)}</span>` : ""}</td>
         <td class="col-cust">${escapeHtml(formatCustNo(r.custNo) || r.custNo || "")}</td>
         ${showType ? `<td class="col-mini">${escapeHtml(r.extra?.["型式"] || "")}</td>` : ""}
         ${showTerm ? `<td class="col-mini">${escapeHtml(r.inspectTerm || r.extra?.["檢定期限"] || "")}</td>` : ""}
@@ -3683,7 +3671,8 @@
         <td class="col-code">${escapeHtml(r.code || "")}</td>
         <td class="col-del"><button type="button" class="bm-dispatch-row-del" data-dispatch-remove-uid="${escapeHtml(r.uid)}" title="從圈選清單剔除此筆" aria-label="剔除 #${r.seqNo ?? ""}">✕</button></td>
       </tr>
-    `).join("");
+    `;
+    }).join("");
 
     tableWrap.innerHTML = `
       <table class="bm-dispatch-table">
@@ -4048,10 +4037,12 @@
             : (r.notFound
               ? `<span class="bm-mgr-status-pill is-nf">❓ 找不到</span>`
               : `<span class="bm-mgr-status-pill is-pending">待跑</span>`);
+          const origSeq = getOriginalImportedSeqText(r);
+          const origSeqHtml = (origSeq && origSeq !== String(r.seqNo ?? "")) ? `<span class="bm-orig-seq-sub" title="原始匯入序號">原${escapeHtml(origSeq)}</span>` : "";
           return `
             <tr>
               <td class="col-chk"><input type="checkbox" data-mgr-check-uid="${escapeHtml(r.uid)}" data-mgr-check-batch="${escapeHtml(b.name)}" ${sel.has(r.uid) ? "checked" : ""} aria-label="選取 #${r.seqNo ?? ""}" /></td>
-              <td class="col-seq">#${r.seqNo ?? ""}</td>
+              <td class="col-seq">#${r.seqNo ?? ""}${origSeqHtml}</td>
               <td class="col-cust">${escapeHtml(formatCustNo(r.custNo) || r.custNo || "")}</td>
               ${showType ? `<td class="col-mini">${escapeHtml(r.extra?.["型式"] || "")}</td>` : ""}
               ${showTerm ? `<td class="col-mini">${escapeHtml(r.inspectTerm || r.extra?.["檢定期限"] || "")}</td>` : ""}
@@ -5710,22 +5701,15 @@
         const normCust = String(r.custNo || "").replace(/[^0-9A-Za-z]/g, "");
         return normCust || `${r.addr || ""}|${r.code || ""}`;
       }));
-      const usedSeqs = new Set(state.records.map(r => Number(r.seqNo)).filter(n => Number.isFinite(n) && n > 0));
-      let maxSeq = Math.max(0, ...usedSeqs);
+      let maxSeq = state.records.reduce((m, r) => Math.max(m, Number(r.seqNo) || 0), 0);
       const toAppend = [];
       geocodedRecords.forEach((r) => {
         const key = String(r.custNo || "").replace(/[^0-9A-Za-z]/g, "") || `${r.addr || ""}|${r.code || ""}`;
         if (existingKeys.has(key)) return;
         existingKeys.add(key);
-        const origSeq = extractOriginalSeqFromExtra(r.extra);
-        if (origSeq !== null && !usedSeqs.has(origSeq)) {
-          r.seqNo = origSeq;
-        } else {
-          do { maxSeq += 1; } while (usedSeqs.has(maxSeq));
-          r.seqNo = maxSeq;
-        }
-        usedSeqs.add(r.seqNo);
-        r.uid = "bm_" + Date.now() + "_" + Math.random().toString(36).slice(2, 8) + "_" + r.seqNo;
+        maxSeq += 1;
+        r.seqNo = maxSeq;
+        r.uid = "bm_" + Date.now() + "_" + Math.random().toString(36).slice(2, 8) + "_" + maxSeq;
         toAppend.push(r);
       });
       addedCount = toAppend.length;
@@ -10715,7 +10699,7 @@
         if (r.extra && typeof r.extra === "object") {
           Object.keys(r.extra).forEach(k => {
             const cleanK = String(k || "").trim();
-            if (cleanK && !["序號", "原序號", "編號", "電號", "用電地址", "地址", "土木設備", "桿名", "設備", "圖號座標", "圖號", "定位型態", "電表表號", "檢定期限"].includes(cleanK)) {
+            if (cleanK && !["序號", "原序號", "編號", "項次", "流水號", "電號", "用電地址", "地址", "土木設備", "桿名", "設備", "圖號座標", "圖號", "定位型態", "電表表號", "檢定期限"].includes(cleanK)) {
               allExtraKeys.add(cleanK);
             }
           });
@@ -10733,8 +10717,10 @@
       const exportRows = [headerRow];
 
       targetRecords.forEach((r) => {
+        const exportSeqRaw = getOriginalImportedSeqText(r);
+        const exportSeq = exportSeqRaw ? (/^\d+$/.test(exportSeqRaw) ? Number(exportSeqRaw) : exportSeqRaw) : r.seqNo;
         const row = [
-          r.seqNo,
+          exportSeq,
           r.custNo || "",
           r.addr || "",
           r.pole || "",
@@ -10772,24 +10758,20 @@
 
   function normalizeImportedRecords(records) {
     if (!Array.isArray(records)) return [];
-    // 若原始匯入欄位帶有不重複的「序號／編號／項次」，自動無損升級 seqNo（不動 uid 與相片關聯）
-    const origSeqList = records.map(r => extractOriginalSeqFromExtra(r?.extra));
-    const nonNullOrigSeqs = origSeqList.filter(n => n !== null);
-    const canUpgradeFromExtra = nonNullOrigSeqs.length > 0 && new Set(nonNullOrigSeqs).size === nonNullOrigSeqs.length;
-    const upgradedUsedSeqs = new Set(canUpgradeFromExtra ? nonNullOrigSeqs : []);
-    let fallbackSeq = 0;
-
     records.forEach((r, idx) => {
-      if (canUpgradeFromExtra && origSeqList[idx] !== null) {
-        r.seqNo = origSeqList[idx];
-      } else if (!r.seqNo || typeof r.seqNo !== "number") {
-        if (canUpgradeFromExtra) {
-          do { fallbackSeq += 1; } while (upgradedUsedSeqs.has(fallbackSeq));
-          r.seqNo = fallbackSeq;
-          upgradedUsedSeqs.add(fallbackSeq);
-        } else {
-          r.seqNo = idx + 1;
+      // 若曾被 v2.8.91 將 seqNo 覆寫為原始匯入序號（如 4639），自動從 uid 尾端無損還原系統流水號（如 753）
+      const origSeq = getOriginalImportedSeqText(r).replace(/^#\s*/, "").replace(/,/g, "");
+      if (origSeq && String(r.seqNo) === origSeq) {
+        const m = String(r.uid || "").match(/_(\d+)$/);
+        if (m) {
+          const sysSeq = Number(m[1]);
+          if (Number.isFinite(sysSeq) && sysSeq > 0 && String(sysSeq) !== String(r.seqNo)) {
+            r.seqNo = sysSeq;
+          }
         }
+      }
+      if (!r.seqNo || typeof r.seqNo !== "number") {
+        r.seqNo = idx + 1;
       }
       if (!r.uid) {
         r.uid = "bm_" + Date.now() + "_" + Math.random().toString(36).slice(2, 8) + "_" + r.seqNo;

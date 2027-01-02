@@ -2362,6 +2362,17 @@
   color: #0f766e;
   white-space: nowrap;
 }
+.bm-orig-seq-sub {
+  display: inline-block;
+  margin-left: 4px;
+  padding: 0 4px;
+  border-radius: 4px;
+  background: #f1f5f9;
+  color: #64748b;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1.4;
+}
 .bm-dispatch-table .col-cust,
 .bm-dispatch-table .col-code {
   font-family: monospace;
